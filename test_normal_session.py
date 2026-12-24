@@ -39,6 +39,29 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(self.click("TFT 配對確認","接受"))
         self.assertIsNone(self.s.stage("1-1"))
 
+    def test_mid_queue_and_mid_match_takeover(self):
+        # 情況 1：啟動時已在一般對戰配對中（計時器），應切換 queued 並接受配對
+        s1 = NormalSession()
+        s1.arm("TFT 一般對戰配對中", {}, {"width": 1920}, 1.0)
+        self.assertEqual(s1.state, "queued")
+        self.s = s1
+        self.assertEqual(self.click("TFT 配對確認", "接受"), "接受")
+        self.assertEqual(s1.stage("1-1"), "new")
+
+        # 情況 2：啟動時已彈出配對確認，可直接點接受並進場
+        s2 = NormalSession()
+        self.s = s2
+        self.assertEqual(self.click("TFT 配對確認", "接受"), "接受")
+        self.assertEqual(s2.state, "queued")
+        self.assertEqual(s2.stage("1-1"), "new")
+
+        # 情況 3：未帶 --resume-stage 直接於對局中啟動，可自動接管並於完賽離場
+        s3 = NormalSession()
+        self.assertEqual(s3.stage("3-2"), "new")
+        self.assertEqual(s3.stage("3-2"), "active")
+        self.s = s3
+        self.assertEqual(self.click("TFT 完賽", "現在離開"), "現在離開")
+
     def test_normal_results(self):
         frame = np.zeros((1417,2560,3),np.uint8)
         def row(text):
@@ -80,7 +103,6 @@ class GameplayTest(unittest.TestCase):
         correct_teams(self.frame,dets)
         self.assertEqual(dets,dict(my_unit=[ally],enemy_unit=[enemy]))
 
-    @unittest.skipUnless((ROOT/"tft_yolo_dataset/raw_images/tft_0127_manual.jpg").exists(),"需本機金幣截圖")
     def test_coin_on_board_and_edges(self):
         import cv2
         for num,x,y in [(127,605,272),(128,606,270),(129,570,294)]:

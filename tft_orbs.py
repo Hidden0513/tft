@@ -10,21 +10,21 @@ ROOT = Path(__file__).resolve().parent
 def coins(frame):
     """只找場內旋轉金幣的亮黃核心，排除 HUD、邊緣利息和火盆。"""
     small = cv2.resize(frame,(1280,720),interpolation=cv2.INTER_AREA)
-    roi = small[90:493,300:982]
+    roi = small[90:506,290:992]
     b,g,r = cv2.split(roi)
-    gate = ((g>=211)&(r>=248)&(b<108)).astype(np.uint8)
+    gate = ((g>=196)&(r>=232)&(b<115)&((r.astype(np.int16)-b.astype(np.int16))>=132)).astype(np.uint8)
     hits = []
     count,labels,stats,centers = cv2.connectedComponentsWithStats(gate)
     for idx in range(1,count):
         x,y,w,h,n = stats[idx]
-        if not (8<=w<=45 and 20<=h<=49 and .20<=w/h<=1.45 and 88<=n<=1420):
+        if not (6<=w<=48 and 15<=h<=52 and .18<=w/h<=1.55 and 60<=n<=1500):
             continue
         patch = labels[y:y+h,x:x+w]==idx
-        bright = np.count_nonzero(patch & (g[y:y+h,x:x+w]>=242))
-        if bright<38 or bright/n<.19:
+        bright = np.count_nonzero(patch & (g[y:y+h,x:x+w]>=228) & (r[y:y+h,x:x+w]>=242))
+        if bright<24 or bright/n<.16:
             continue
         a,c = centers[idx]
-        hits.append(((float(a)+300)/1280,(float(c)+90)/720,float(bright/n)))
+        hits.append(((float(a)+290)/1280,(float(c)+90)/720,float(bright/n)))
     return hits
 
 

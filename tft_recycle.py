@@ -4,10 +4,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from tft_board import bench_slot, roster
+from tft_board import COMPONENT_ITEMS, DEFENSIVE_COMPONENTS, bench_slot, roster
 
 
-ITEMS = {1:"反曲弓", 2:"負極斗篷", 3:"鎖子甲"}
+ITEMS = dict(COMPONENT_ITEMS)
 ROWS = (277,330,383,436,489,542,595,647,700,753)
 
 
@@ -73,16 +73,23 @@ def returned(before,after,ref):
 
 def recipient_score(plan,name,kind):
     stats = plan.stats.get(name)
-    if not stats:
+    if not stats or kind not in ITEMS:
         return 0
     fit = plan.guide.fit(ITEMS[kind],name)
     ranged = stats["range"]>2
     role=plan.labels.get(name,"")
-    preferred="射手" if kind==1 else "坦克"
-    if not fit and ranged!=(kind==1):
+    want_ranged = kind not in DEFENSIVE_COMPONENTS
+    if not fit and ranged != want_ranged:
         return 0
-    bonus = 6*plan.guide.learned_fit(ITEMS[kind],name,role)
-    return 30*fit+12*(preferred in role)+3*(name in plan.targets)+int(stats["cost"])+bonus
+    if kind in DEFENSIVE_COMPONENTS:
+        role_hit = "坦克" in role
+    elif kind in (5,6):
+        role_hit = "法師" in role or "魔攻" in role
+    elif kind == 8:
+        role_hit = any(t in role for t in ("射手","法師","刺客"))
+    else:
+        role_hit = "射手" in role
+    return 30*fit+12*role_hit+3*(name in plan.targets)+int(stats["cost"])
 
 
 def disposable(plan,name):
@@ -281,7 +288,7 @@ class RecycleTrial:
                      if n not in self.ignored and p in board and recipient_score(plan,n,self.kind)>0]
             unscanned=[p for p in board if p not in plan.roles]
             if unscanned and used.count("RECOVER_INFO")<2 and (not options or max(options)[0]<12):
-                x,y=unscanned[-1 if self.kind==1 else 0]
+                x,y=unscanned[-1 if self.kind not in DEFENSIVE_COMPONENTS else 0]
                 used.append("RECOVER_INFO")
                 inspect(x,y+48,True)
                 return True

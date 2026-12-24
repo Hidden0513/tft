@@ -9,28 +9,11 @@ import re
 @lru_cache(maxsize=1)
 def source():
     path = Path(__file__).with_name("choko_s19_source.json")
-    if not path.exists():
-        path = path.parent / "models" / "guide.json"
     return json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
 
 
 def clean(name):
     return re.sub(r"[\s·．.]", "", name).casefold()
-
-
-def current_cards(data):
-    path = Path(__file__).parent / "models" / "items" / "rankings.json"
-    try:
-        model = json.loads(path.read_text(encoding="utf8"))
-        stamp, patch = model["updated"], model["patch"]
-        if "times" in data:
-            if stamp != data["times"]["dataUpdatedAt"] or "正式服 "+patch not in data["times"]["dataStatus"]:
-                return {}
-        elif not data.get("version","").startswith(f"choko-s19-{patch}-{stamp}-"):
-            return {}
-        return {k:v for k,v in model["cards"].items() if v["samples"] and v["versions"]==patch}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {}
 
 
 def reserve(stage, gold, hp, streak=0):
@@ -66,11 +49,21 @@ class Guide:
         self.items = {clean(i["zh"]):i for group in ("components","items","extraItems")
                       for i in game.get(group,[]) if i.get("zh")}
         self.comps = {c["name"]:c for c in data.get("comps",[])}
-        self.cards = current_cards(data)
         self.artifacts = {r["key"]:r["uses"] for r in data.get("artifacts19",{}).get("rows",[]) if r.get("uses")}
         self.comp = {}
         self.recommended = {}
         self.augments = {}
+        self.global_augments = {}
+        for comp in data.get("comps", []):
+            for row in (comp.get("augPicks") or {}).get("rows", []):
+                key = clean(row.get("name", ""))
+                if not key:
+                    continue
+                sc = float(row.get("score", 0) or 0)
+                st = row.get("stage")
+                for bucket in ((st, key), (None, key)):
+                    if sc > self.global_augments.get(bucket, -1e9):
+                        self.global_augments[bucket] = sc
 
     def choose(self,name):
         if self.comp.get("name")==name:
@@ -119,30 +112,94 @@ class Guide:
                         for prefs in wanted),default=0)
         return max((prefs.get(key,0) for prefs in wanted),default=0)
 
-    def learned_fit(self,item,name,label=""):
-        """同陣容分數下，依相對於該棋子首選裝備的分數排序。"""
-        key = self.champs.get(name,{}).get("key")
-        card = self.cards.get(key)
-        entry = self.items.get(clean(item))
-        if not card or not entry:
-            return 0.
-        if not label:
-            label = next((m.get("role","") for m in self.comp.get("itemModel") or []
-                          if m["key"]==key),"")
-        role = ("tank" if "坦" in label else "carry") if label else card["default"]
-        scores = card["scores"].get(role,{})
-        best = max(scores.values(),default=0)
-        if not best:
-            return 0.
-        if entry.get("kind")=="radiant":
-            entry = self.items.get(clean(item.removeprefix("聖光")),entry)
-        item_key = entry["key"]
-        if entry.get("kind")=="component" or entry in source()["gamedata"]["components"]:
-            return max((scores.get(i["key"],0) for i in self.items.values()
-                        if item_key in (i.get("recipe") or [])),default=0)/best
-        return scores.get(item_key,0)/best
+    def traits_of(self, name):
+        c = self.champs.get(name) or {}
+        raw = c.get("traits") or c.get("traitKeys") or []
+        return [str(t) for t in raw if t]
 
-    def augment(self,stage,labels):
-        hits = [(row.get("score",0),i) for i,t in enumerate(labels)
-                if (row:=self.augments.get(clean(t))) and row.get("stage")==stage]
-        return max(hits)[1] if hits else None
+    @staticmethod
+    def _fuzzy_key(q, keys):
+        if not q or len(q) < 3:
+            return None
+
+    def augment_reroll_slots(self, stage, labels):
+        """回傳值得免費重抽的海克斯索引清單（保留已命中陣容或高分通用卡）。"""
+        reroll = []
+        if self.augments:
+            stage_keys = [k for k, r in self.augments.items() if r.get("stage") == stage]
+            for i, t in enumerate(labels):
+                q = clean(t)
+                row = self.augments.get(q)
+                hit = bool(row and row.get("stage") == stage)
+                if not hit and q:
+                    hit = bool(self._fuzzy_key(q, stage_keys))
+                if not hit:
+                    reroll.append(i)
+            return reroll
+
+        # 尚未鎖陣：以全域海克斯池該階段第 60 百分位為保留門檻
+        pool = {k: sc for (st, k), sc in self.global_augments.items() if st == stage}
+        if not pool:
+            pool = {k: sc for (st, k), sc in self.global_augments.items() if st is None}
+        if not pool:
+            return []
+        vals = sorted(pool.values())
+        threshold = vals[int(0.60 * (len(vals) - 1))]
+        for i, t in enumerate(labels):
+            q = clean(t)
+            sc = pool.get(q)
+            if sc is None and q:
+                fk = self._fuzzy_key(q, pool.keys())
+                if fk:
+                    sc = pool[fk]
+            if sc is None or sc < threshold:
+                reroll.append(i)
+        return reroll
+        matches = []
+        for k in keys:
+            if abs(len(q) - len(k)) > 1:
+                continue
+            if len(q) == len(k):
+                if sum(a != b for a, b in zip(q, k)) <= 1:
+                    matches.append(k)
+            else:
+                s, l = (q, k) if len(q) < len(k) else (k, q)
+                i = j = diff = 0
+                while i < len(s) and j < len(l):
+                    if s[i] == l[j]:
+                        i += 1
+                        j += 1
+                    else:
+                        diff += 1
+                        if diff > 1:
+                            break
+                        j += 1
+                if diff <= 1:
+                    matches.append(k)
+        return matches[0] if len(matches) == 1 else None
+
+    def augment(self, stage, labels, *, fallback=False):
+        hits = [(row.get("score", 0), i) for i, t in enumerate(labels)
+                if (row := self.augments.get(clean(t))) and row.get("stage") == stage]
+        if hits or not fallback:
+            return max(hits)[1] if hits else None
+        stage_keys = [k for k, r in self.augments.items() if r.get("stage") == stage]
+        for i, t in enumerate(labels):
+            fk = self._fuzzy_key(clean(t), stage_keys)
+            if fk:
+                hits.append((self.augments[fk].get("score", 0), i))
+        if hits:
+            return max(hits)[1]
+        for target_stage in (stage, None):
+            pool = {k: sc for (st, k), sc in self.global_augments.items() if st == target_stage}
+            for i, t in enumerate(labels):
+                q = clean(t)
+                if q in pool:
+                    hits.append((pool[q], i))
+                else:
+                    fk = self._fuzzy_key(q, pool.keys())
+                    if fk:
+                        hits.append((pool[fk], i))
+            if hits:
+                return max(hits)[1]
+        return None

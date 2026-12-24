@@ -1,33 +1,61 @@
-# Dependencies and local state
-/.cuda/
-/.deps/
-/.onnx_gpu/
-/.venv/
+# Python 與本地相依套件（太大不上傳）
+.deps/
+.venv/
+venv/
 __pycache__/
 *.py[cod]
-.env*
+*.egg-info/
+
+# 實戰日誌、巡檢暫存與歷次本機備份
 *.log
-*.tmp
-*.bak
-*.key
-*.pem
-/.idea/
-/.vscode/
-/.pytest_cache/
-/fly_population*/
-/runs/
-/pc_fly_evo_log.csv
-/yolov8n.pt
-# Captures, reports, upstream bundles
-/tft_yolo_dataset/*
-!/tft_yolo_dataset/classes.txt
-!/tft_yolo_dataset/data.yaml
-!/tft_yolo_dataset/README.dataset.txt
-/recycle_proof/
-/debug_*.png
-/orb_samples.png
-/orb_examples.npz
-/choko_app_source.js
-/choko_s19_source.json
-/一般連戰*.csv
-/連戰實測紀錄.md
+reports/
+backup_before_*/
+*.backup.npz
+fly_population_choko/
+_apply_*.py
+_upgrade_*.py
+_tmp_*
+
+# YOLO 訓練過程只保留最終權重 best.pt
+runs/*
+!runs/tft_yolo/
+runs/tft_yolo/*
+!runs/tft_yolo/weights/
+runs/tft_yolo/weights/*
+!runs/tft_yolo/weights/best.pt
+
+# 系統與編輯器雜檔
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+# 本機臨時補丁、除錯圖與實測紀錄
+apply_patch*.py
+arch_context.txt
+debug_*.png
+orb_samples.png
+fly_population/
+recycle_proof/
+pc_fly_evo_log.csv
+*2026*.csv
+*實測紀錄*.md
+
+# 大型訓練圖片與預訓練底模（只保留練好的 best.pt 與 commander_best.npz）
+tft_yolo_dataset/**/*.png
+tft_yolo_dataset/**/*.jpg
+tft_yolo_dataset/**/*.jpeg
+orb_examples.npz
+yolov8n.pt
+choko_app_source.js
+
+.cuda/
+.cache/
+.torch/
+
+
+.onnx_gpu/onnxruntime/capi/onnxruntime.dll
+
+.onnx_gpu/onnxruntime/capi/onnxruntime_providers_cuda.dll
+
+tft_yolo_dataset/
+

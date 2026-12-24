@@ -1,0 +1,106 @@
+# TFT 自動化視覺與果蠅代理 — 專案交接文件 (HANDOFF)
+
+> 最後更新：2026-12-24 14:15
+> 主工作目錄（唯一活的開發與執行目錄）：`C:\Users\Admin\Downloads\tft\tft`
+> **嚴禁在根目錄 `C:\Users\Admin\Downloads\tft\` 執行任何腳本**：根目錄皆為早期過渡快照，且根目錄 `tft_auto_queue.py` 曾被誤覆寫並含自我循環匯入。
+
+---
+
+## 1. 專案總覽與環境狀態
+- **目標遊戲：** 《聯盟戰棋》S19 Windows **獨立版客戶端**（`TFTClient-Win64-Shipping.exe`，視窗標題 `TFT`），備戰座標以 `1920×1057` 內容區校準。
+- **系統硬體：** Windows 64-bit + NVIDIA GeForce RTX 3070（8 GB VRAM，預設 `cuda:0`，支援 `--device cpu` 診斷）。
+- **Python 雙版本與內嵌 GPU 環境（已就緒）：**
+  - **主力環境 — Python 3.12.10（`py -3.12`）：** `Start-Normal.ps1` / `Start-Normal.cmd` 預設自動選用；透過 `tft_runtime.py` ABI 驗證掛載 `tft/` 內嵌的 4.88 GB 套件 `.cuda`（`torch 2.11.0+cu128`、`torchvision`）、`.onnx_gpu`（`onnxruntime-gpu 1.26.0`）與 `.deps`（`rapidocr-onnxruntime 1.4.4`、`opencv-python`、`numpy`、`pillow`、`pyyaml` 等），並於 Python 3.12 補裝輕量相依（`ultralytics`、`ultralytics-thop`、`ultralytics-platform`、`mss`、`psutil`、`requests`、`nvidia-ml-py`）。**YOLO（`cuda:0`）與 RapidOCR（3 個 session 全 `CUDAExecutionProvider`）皆於 GPU 執行。**
+  - **備援環境 — Python 3.14.7（`py -3.14`）：** `tft_runtime.py` 自動檢查 wheel ABI tag 並略過 `cp312` 內嵌目錄，避免 DLL 衝突（YOLO 走 `cuda:0`，OCR 退回 CPU）。
+  - **重要提醒：** PATH 裡的 `python.exe` 是 WindowsApps 佔位檔，請一律使用 `.\Start-Normal.cmd` 或 `py -3.12 -X utf8`（勿裸打 `python`）；**非 Git 專案**，亦無 `requirements.txt`。
+
+---
+
+## 2. 系統架構（`tft/` 主目錄四層模組）
+
+1. **啟動與環境層**
+   - `Start-Normal.cmd`：以 `powershell.exe -NoProfile -ExecutionPolicy Bypass` 呼叫 `Start-Normal.ps1`，繞過 Windows 預設 `Restricted` 原則，支援 `.\Start-Normal.cmd -CheckOnly`。
+   - `Start-Normal.ps1`：以 `py -0p` 優先選用 Python 3.12 並透過 `tft_runtime.py cuda` 探測環境；檢查唯一獨立版 TFT 視窗取得 HWND，背景隱藏啟動 `tft_flylock_ui.py --no-yolo`（零顯存被動模式）與 `pc_tft_fly_v3_yolo.py --device cuda --normal-session <HWND>`，輸出時間戳 `.log` / `.err.log`。
+   - `tft_runtime.py`：讀取各內嵌資料夾 `*.dist-info/WHEEL` Tag，只掛載與當前 CPython ABI 相容之 `.cuda` / `.onnx_gpu` / `.deps` 並提供 `probe()` 與 `resolve_device()`。
+
+2. **感知與資料層**
+   - `runs/tft_yolo/weights/best.pt`：YOLOv8n 模型（Roboflow v1，39 張標註圖、512×512 Stretch、60 epochs、`mAP50 ≈ 0.52`），偵測 `augment_card`、`carousel_unit`、`my_unit`、`enemy_unit`、`item_component`、`loot_orb`（另有多餘類別 `tft-fly`）。
+   - `tft_auto_queue.py`：RapidOCR（GPU CUDA + Windows `LCMapStringEx` 簡轉繁）、大廳／模式卡片／配對確認／出局灰幕 `read_end_dialog()`／戰績頁辨識、`NormalSession`（初始 `'init'` 狀態機，支援 `'TFT 一般對戰配對中'`、直接接管配對確認與中途對局，並嚴格封鎖非一般模式）與 `AutoQueueManager`（舊版 LoL 續排）。
+   - `tft_orbs.py`：`coins()` 抓場內金幣；`OrbDetector` 載入 `orb_model.npz` 偵測藍色晶球並以 `crossing()` 規劃雙點繞障拾取。
+   - `sync_choko_meta.py`：由 `https://www.chokomkp.com/data/s19/site-data.json` 篩選無條件 S19 陣容並依 **`S > A > B > C`** 穩定排序寫入 `choko_meta.json`（現版 `choko-s19-19.2-2026-12-21T05:21:01+00:00-62f27f45fa68`，30 套：1 S / 15 A / 5 B / 9 C），線上下載時驗證成功後一併原子更新 `choko_s19_source.json`（保留 `--source-json` 離線模式）。
+   - `match_items_1381420.json`：13 列 `6×6×3` BGR 道具特徵表 — `0` 拆卸器（排除）、`1..8` 全部 8 種基礎散裝（反曲弓／負極斗篷／鎖子甲／暴風之劍／巨型魔棒／女神之淚／巨人腰帶／格鬥手套）、`9..12` 非組件干擾項；8 散裝彼此最小距離 ≥ 40.0、36 件成裝零誤判。
+
+3. **決策、學習與執行層**
+   - `pc_tft_fly_v3_yolo.py`：主程式（支援 `--normal-session`、`--play-match`、`--test-match`、`--observe-only`、`--recycle-test`、`--resume-stage`、`--image`、`--baseline`）。
+     - `ChokoMetaGuard`：自然進牌鎖單一陣容（同分優先 `S > A > B > C`）、版本指紋隔離權重至 `fly_population_choko/<sha256前16碼>/`（現版 `192718bdf124931e/`）。
+     - `DrosophilaBrain`（`24 PN → 512 KC top-48 → 15 MBON`）與 `FlyPopulationManager`（4 隻族群演化）：`forward()` 傳未遮罩 `raw_mbon` 給 `_readout()` 保留真實連續放電；`commit()` 僅在實際送出且通過前景防呆後記入 eligibility；`activity()` 供非決策畫面即時讀出。
+     - `extract_yolo_detections()`：維持 `dets` 3-tuple `(cx, cy, conf)` 並同步 `correct_teams` 校正後陣營外框與 TFT `capture_region` 推送至 FLYLOCK。
+     - `parse_shop_and_hud()`：商店裁切校準為 `y = 0.958..0.999`、`w = 0.082`；`filter_shop_slots_for_match()` 支援滿席三合一買牌；`execute_action()`、`tap_key()`、`drag_unit()` 統一傳遞 `guard` 並回傳明確 `bool`。
+   - `tft_fly_learning.py`：`NormalSessionLearner` 串接獨立版一般連戰學習與演化 — 客觀 `fitness = 名次獎勵 + 存活回合數`，回合間扣血／未扣血僅作多巴胺 `learn()` 不進 `fitness`；`awaiting_rank()` 在結算／完賽頁等待連續兩次一致名次才放行點擊離開（6 秒逾時防死鎖）；每場 `begin()` 快照 `W_kc_mbon` 與 `steps`，未完賽／決策不足 `MIN_COMMITS`／中途 `F9` `abort()` 均自動還原不汙染存檔。
+   - `tft_board.py`：`BoardPlan`（`COMPONENT_ITEMS` 1..8、`build_craft_recipes()` 由 `choko_s19_source.json` 動態建立全部 36 件成裝配方、HSV 隊伍血條校正 `correct_teams`、9 格候補血條補驗、前排滿格仍可上後排／空列之 `plan()`、`can_merge_buy()`、`shop()` 括號變體名與 3 字以上中文英雄 1 字模糊容錯、`equip()` 攻略優先＋前後排與物攻／法師分流）。
+   - `tft_strategy.py`：`Guide` 讀取 `choko_s19_source.json`（4.92 MB），提供 `reserve()` 利息預算、各等級棋盤站位、裝備／神器／聖光適配度與海克斯評分。
+   - `tft_carousel.py`：選秀介面確認、小小英雄離巢判定、兩幀角速度估算與提前攔截右鍵點擊。
+   - `tft_recycle.py`：`RecycleTrial` 賣棋裝備回收與轉交狀態機，已擴充支援全部 8 種基礎散裝與防裝／法師／射手／手套適配評分（實測證據存 `recycle_proof/`）。
+
+4. **視覺化與離線測試層**
+   - `tft_flylock_ui.py`：本機 `http://127.0.0.1:8765/` Three.js 儀表板；已啟用 `SetProcessDPIAware()`、新增 `--no-yolo` 零顯存被動模式，透過 `/api/update` 接收主程式 `capture_region` 與校正後 `boxes`，由 `resolve_capture_region()` 只擷取 TFT 客戶區並精準疊框（獨立啟動未帶 `--no-yolo` 時仍保留本地推論與 Demo 模式）。
+   - **6 支離線測試共 70 項單元測試：** `test_fly_learning.py`、`test_normal_session.py`、`test_tft_board.py`、`test_tft_strategy.py`、`test_tft_carousel.py`、`test_tft_recycle.py` — 於 `py -3.12` 與 `py -3.14` 皆 **70 / 70 全數通過（OK）**。
+
+---
+
+## 3. 已完成修復紀錄（原 HANDOFF P0-1～P0-6、P1-7～P1-10 全數結案）
+- [x] **P0-1（路線 B 果蠅演化＋3D 腦波）：** 完成 `tft_fly_learning.py` 串接、`awaiting_rank()` 雙幀名次防搶點、未完賽權重／步數快照還原、`raw_mbon` 連續 VNC 讀出、`pn[7]`／`controlling` 狀態同步與 verified `guide_hits` 統計（不混入 `fitness`）。
+- [x] **P0-2（前排滿卡死後排）：** 修正 `BoardPlan.plan()` 外層 `and dest` 條件並補上滿列自動尋位備援。
+- [x] **P0-3／P0-4（攻略排序與來源同步）：** `sync_choko_meta.py` 依 `S > A > B > C` 排序（已重建 `choko_meta.json`）且下載時原子更新 `choko_s19_source.json`；`ChokoMetaGuard` 同分優先高階 tier。
+- [x] **P0-5（滿席三合一＋商店 OCR 容錯）：** 補上 `can_merge_buy()`、`filter_shop_slots_for_match()`、`merge_failed` 防死循環；商店裁切調整為 `y=0.958..0.999, w=0.082` 並加入 3 字以上中文英雄 1 字編輯距離唯一匹配（實圖驗證 `卡特趣娜` → `卡特蓮娜`）。
+- [x] **P0-6（狀態機中途接管）：** `NormalSession` 改採 `'init'` 初始狀態並新增 `'TFT 一般對戰配對中'` 雙驗證，支援配對中／配對確認／中途對局／完賽頁接管，且 `test_excludes_other_modes` 持續封鎖積分。
+- [x] **P1-7（路線 C 全 8 散裝與 36 成裝配方）：** 擴充 `match_items_1381420.json` 至全部 8 散裝（已以實圖 `tft_0051` / `tft_0096` / `tft_0114` 驗證），`tft_board.py` 動態載入全 36 件成裝配方，`tft_recycle.py` 擴充至 8 散裝評分與前後排掃描方向。
+- [x] **P1-8（雙開顯存與疊框對齊）：** `tft_flylock_ui.py --no-yolo` 零顯存被動模式＋DPI 感知＋TFT 客戶區裁切與主程式校正後外框同步。
+- [x] **P1-9（Python 3.12 環境與 ABI 防護）：** 已安裝 Python 3.12.10 並驗證 `Start-Normal.cmd -CheckOnly` 自動啟用 `torch cuda:0` + `OCR GPU`。
+- [x] **P1-10（程式一致性）：** `execute_action()` / `tap_key()` / `drag_unit()` 統一 `guard` 與 `bool` 回傳；修齊 `test_tft_recycle.py` 模擬 `inspect()` 4 參數並補測試。
+
+---
+
+## 4. 下一階段待辦與優化清單
+
+### 優先項目 1 — 新版實戰連戰驗收（高價值驗證）
+- 目標：啟動 `.\Start-Normal.cmd` 跑一輪（至少 4～8 場）獨立版一般連戰，實地驗證：
+  1. 新版排序陣容鎖陣、滿席三合一、商店模糊匹配、8 散裝／36 成裝合成在實戰日誌中的行為與零崩潰（`*.err.log` 維持 0 bytes）。
+  2. `NormalSessionLearner` 完整結算 4 隻果蠅並生成第 2 代權重於 `fly_population_choko/192718bdf124931e/`。
+  3. 記錄新版平均名次並與舊版 26 場基線（平均 `5.38`，見 `連戰實測紀錄.md`）對照。
+
+### 優先項目 2 — YOLO 模型 v2 資料補標與重訓
+- `tft_yolo_dataset/raw_images/` 已有 **130 張**原圖，但目前僅標註 39 張（`mAP50 ≈ 0.52`），且 `tft_yolo_dataset/data.yaml` 仍含多餘類別 `'tft-fly'`（`data_fixed.yaml` 殘留舊路徑 `E:\tft\tft_yolo_dataset`，執行 `train_tft_yolo.py` 時會自動覆寫 `path`，但類別表需於標註同步清理）。
+- 重點補標 `enemy_unit`、`item_component`、`loot_orb`（並過濾 `raw_images/` 內誤截到的瀏覽器非遊戲圖如 `tft_0045_auto.jpg`），重訓 `best.pt` v2。
+
+### 優先項目 3 — 進階對局感知與決策（P2 延伸）
+- **星級直讀：** 目前 `can_merge_buy()` 依當場已記錄之 `known` + `roles` 同名數推算三合一，尚未直接由血條左側銅／銀／金星徽辨識二星棋，若補上星級偵測可更精準判斷追三星與避免滿席誤估。
+- **高階裝備辨識：** 目前道具欄比對涵蓋 8 種基礎散裝；若實戰中鐵砧／野怪直接掉落成裝、轉職徽章、神器或聖光裝備，尚待補充道具欄高階裝備分配邏輯。
+
+---
+
+## 5. 必須保留的安全與防汙染原則
+1. **防汙染隔離：** `choko_meta.json` 維持按陣容分組（單套上限 12 關鍵字、單場只鎖 1 套）；外部攻略權重隔離於 `fly_population_choko/<sha256前16碼>/`，不覆寫純基準 `fly_population/`；`fitness` 只看客觀名次＋存活回合，絕不灌入攻略命中微賞；未完賽／決策不足均須還原權重快照。
+2. **輸入與前景防護：** 維持 64-bit `SendInput` `INPUT_UNION`（同時含 `MOUSEINPUT` 與 `KEYBDINPUT`，40 bytes）；所有點擊／拖曳／賣棋維持雙幀驗證與前景視窗（`HWND` + `client_bounds`）防呆；`F6` 立即停止接管、`F9` 安全退出。
+3. **測試守門：** 任何修改後必須在 `C:\Users\Admin\Downloads\tft\tft` 執行 `py -3.12 -X utf8 -m unittest discover`（並建議兼測 `py -3.14`）全數通過，且補上對應離線測試案例。
+4. **帳號風險提醒：** 自動連戰與無人看守測試僅限一般對戰或測試帳號，切勿用於本尊積分排位。
+
+---
+
+## 6. 常用指令速查（皆於 `C:\Users\Admin\Downloads\tft\tft` 執行）
+- **檢查視窗與 GPU 環境：** `.\Start-Normal.cmd -CheckOnly`
+- **一般連戰一鍵啟動：** `.\Start-Normal.cmd`（儀表板 `http://127.0.0.1:8765/`；`F6` 停控、`F9` 結束）
+- **離線單元測試（主力 3.12）：** `py -3.12 -X utf8 -m unittest discover -v`
+- **離線單元測試（備援 3.14）：** `py -3.14 -X utf8 -m unittest discover -v`
+- **離線單圖 CUDA 冒煙測試：** `py -3.12 -X utf8 pc_tft_fly_v3_yolo.py --image tft_yolo_dataset/raw_images/tft_0096_auto.jpg --device cuda`
+- **觀察最新日誌：** `Get-Content (Get-ChildItem ".\pc_tft_fly_v3_yolo.*.log" | Sort-Object LastWriteTime -Desc | Select-Object -First 1) -Wait`
+- **接回中途對局：** `py -3.12 -X utf8 pc_tft_fly_v3_yolo.py --normal-session <HWND> --resume-stage <回合如3-2> --device cuda`
+- **同步 S19 最新攻略與來源檔：** `py -3.12 -X utf8 sync_choko_meta.py`
+
+---
+
+## 7. 給下一個 AI 的第一件事
+請先於 `C:\Users\Admin\Downloads\tft\tft` 執行 `py -3.12 -X utf8 -m unittest discover` 確認 **70 / 70** 基線通過，並確認使用者這輪想優先處理哪一項：
+- **路線 1（實戰連戰驗收與調優）：** 以最新 `.\Start-Normal.cmd` 跑實戰一般連戰，檢視最新 `.log` 的鎖陣、滿席三合一、8 散裝／36 成裝合成、以及 `NormalSessionLearner` 跨場演化紀錄，針對實戰新出現的邊界問題微調。
+- **路線 2（YOLO v2 清理與重訓）：** 過濾 `tft_yolo_dataset/raw_images/` 雜圖、清理 `data.yaml` 多餘 `'tft-fly'` 類別，補標 `enemy_unit` / `item_component` / `loot_orb` 並重訓 `best.pt` v2。
+- **路線 3（進階感知 P2）：** 實作棋子血條星級（1／2／3 星）視覺偵測以強化 `can_merge_buy()` 與賣棋判斷，或擴充道具欄成裝／神器／聖光裝備識別與分配。

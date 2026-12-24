@@ -32,13 +32,23 @@ def load_ocr_engine(device="cuda"):
         import torch
         import onnxruntime as ort
         if "CUDAExecutionProvider" not in ort.get_available_providers():
-            raise RuntimeError("ONNX Runtime CUDAExecutionProvider 無法使用")
-        if hasattr(ort, "preload_dlls"):
+            # 例如以 Python 3.14 執行時內嵌的 cp312 onnxruntime-gpu 無法掛載，系統只有 CPU 版。
+            # OCR 只處理小裁切，退回 CPU 仍可運作；YOLO 依舊走 CUDA。
+            print(f"[OCR] 警告：ONNX Runtime {ort.__version__} 無 CUDAExecutionProvider，OCR 改用 CPU。"
+                  "安裝 Python 3.12（使用內嵌 onnxruntime-gpu）可恢復 GPU OCR。")
+            gpu = False
+        elif hasattr(ort, "preload_dlls"):
             ort.preload_dlls(directory=str(Path(torch.__file__).resolve().parent / "lib"))
     for module_name in ("rapidocr_onnxruntime", "rapidocr"):
         try:
             module = __import__(module_name, fromlist=["RapidOCR"])
-            if module_name == "rapidocr_onnxruntime":
+            if module_name == "rapidocr_onnxruntime" and not gpu:
+                try:
+                    engine = module.RapidOCR(det_use_cuda=False, cls_use_cuda=False, rec_use_cuda=False)
+                except (TypeError, KeyError):
+                    engine = module.RapidOCR()  # 舊版 1.2.x 不接受 *_use_cuda 參數
+                providers = ["CPUExecutionProvider"]
+            elif module_name == "rapidocr_onnxruntime":
                 engine = module.RapidOCR(det_use_cuda=gpu, cls_use_cuda=gpu, rec_use_cuda=gpu)
                 sessions = (
                     engine.text_det.infer.session,
@@ -268,27 +278,39 @@ def observe_lobby(frame, engine):
             tile = frame[int(.899*h):int(.962*h),int(.87*w):int(.967*w)]
             if any(re.fullmatch(r"\d{1,2}[:：][0-5]\d",normalize(t)) and p>=.8
                    for t,_,p in read_ocr(engine,tile)):
-                page = "TFT 配對中"
+                header = frame[:int(.055*h),int(.03*w):int(.12*w)]
+                is_normal_timer = any(
+                    normalize(t) in ("一般對戰","一般對") and p>=.75
+                    for scale in (1,2)
+                    for t,_,p in read_ocr(engine,cv2.resize(header,None,fx=scale,fy=scale) if scale>1 else header)
+                )
+                page = "TFT 一般對戰配對中" if is_normal_timer else "TFT 配對中"
     return page, menu, buttons, rank
 
 
-def end_dialog(frame, engine):
+def read_end_dialog(frame, engine):
+    """出局灰幕：回傳 ({"現在離開": (x, y)} 或 {}, 名次或 None)。"""
     h,w = frame.shape[:2]
     x0,y0 = int(.33*w), int(.18*h)
     rows = [(normalize(t), box.reshape(-1,2).mean(0)+(x0,y0))
             for t,box,p in read_ocr(engine,frame[y0:int(.65*h),x0:int(.67*w)]) if p>=.70]
     texts = [t for t,_ in rows]
-    if parse_rank(texts) or any("完賽成績" in t or "繼續觀看" in t for t in texts):
+    rank = parse_rank(texts)
+    if rank or any("完賽成績" in t or "繼續觀看" in t for t in texts):
         for t,(x,y) in rows:
             if t in ("現在離開","立即離開","立刻離開") and .43<x/w<.57 and .35<y/h<.60:
-                return {"現在離開":(round(float(x)),round(float(y)))}
-    return {}
+                return {"現在離開":(round(float(x)),round(float(y)))}, rank
+    return {}, None
+
+
+def end_dialog(frame, engine):
+    return read_end_dialog(frame, engine)[0]
 
 
 class NormalSession:
-    """只接受出自已辨識頁面的操作。配對確認及遊戲必須由一般大廳開始。"""
+    """只接受出自已辨識頁面的操作。支援一般對戰中途配對與對局接管，同時封鎖非一般模式。"""
     def __init__(self):
-        self.state = 'menu'
+        self.state = 'init'
         self.last = None
         self.until = 0.
         self.games = 0
@@ -296,15 +318,30 @@ class NormalSession:
         self.attempts = 0
 
     def arm(self, page, buttons, bounds, now):
+        if page == "TFT 一般對戰配對中":
+            self.state = "queued"
+            self.last = None
+            return
+        if page == "TFT 配對中":
+            if self.state == "init":
+                self.state = "menu"
+            self.last = None
+            return
+        if page == "TFT 模式選擇" and "一般" not in buttons:
+            if self.state == "init":
+                self.state = "menu"
+        if page.endswith("配對大廳") and page != "TFT 一般對戰配對大廳":
+            if self.state == "init":
+                self.state = "menu"
         label = {"TFT 首頁":"遊玩", "TFT 模式選擇":"一般","TFT 一般對戰配對大廳":"開始",
                  "TFT 配對逾時":"返回組隊房間"}.get(page)
-        if page=="TFT 配對確認" and self.state=="queued":
+        if page=="TFT 配對確認" and self.state in ("queued","init"):
             label = "接受"
         if page=="TFT 一般戰績":
             label = "再來一場" if "再來一場" in buttons else "再玩一場"
-        if page=="TFT 完賽" and self.state in ("match","end"):
+        if page=="TFT 完賽" and self.state in ("init","match","end"):
             label = "現在離開"
-        if page=="TFT 戰績" and self.state in ("match","end"):
+        if page=="TFT 戰績" and self.state in ("init","match","end"):
             label = "繼續" if "繼續" in buttons else "再玩一場"
         if not label or label not in buttons or not bounds:
             self.last = None
@@ -322,7 +359,7 @@ class NormalSession:
         self.attempts = self.attempts+1 if label==self.prev_label else 1
         self.prev_label = label
         self.until = now + (30 if self.attempts>=3 else 4 if label=="開始" else 1.2)
-        if label in ("開始","再來一場","再玩一場"):
+        if label in ("開始","再來一場","再玩一場","接受"):
             self.state = "queued"
         elif label in ("遊玩","一般"):
             self.state = "menu"
@@ -331,7 +368,9 @@ class NormalSession:
 
     def stage(self,stage):
         self.last = None
-        if self.state=="queued" and stage.startswith("1-"):
+        if (self.state=="queued" and stage.startswith("1-")) or (
+            self.state=="init" and bool(re.fullmatch(r"[1-9]-[1-7]", str(stage)))
+        ):
             self.state = "match"
             self.games += 1
             return "new"

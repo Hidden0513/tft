@@ -7,6 +7,91 @@ import cv2
 import numpy as np
 from tft_auto_queue import read_ocr, normalize
 
+COMPONENT_ITEMS = {
+    1: "反曲弓",
+    2: "負極斗篷",
+    3: "鎖子甲",
+    4: "暴風之劍",
+    5: "巨型魔棒",
+    6: "女神之淚",
+    7: "巨人腰帶",
+    8: "格鬥手套",
+}
+COMPONENT_KEYS = {
+    1: "RecurveBow",
+    2: "NegatronCloak",
+    3: "ChainVest",
+    4: "BFSword",
+    5: "NeedlesslyLargeRod",
+    6: "TearOfTheGoddess",
+    7: "GiantsBelt",
+    8: "SparringGloves",
+}
+KEY_TO_COMPONENT = {v: k for k, v in COMPONENT_KEYS.items()}
+DEFENSIVE_COMPONENTS = {2, 3, 7}
+UNIVERSAL_SLAM_ITEMS = {
+    "石像鬼磐核", "好戰者鎧甲", "日炎斗篷", "龍之爪", "刺藤胸甲",
+    "均等法衣", "離子星火", "堅定之心", "保衛者之誓", "適性神盔",
+    "鬼索的狂暴之刃", "紅Buff", "無盡之刃", "珠光護手", "精進之矛",
+    "朔極之矛", "海妖之怒", "泰坦的決意", "巨人殺手", "最後耳語",
+    "海克斯科技槍刃", "嗜血者", "史特拉克手套",
+}
+FRONTLINE_ITEMS = {
+    "石像鬼磐核", "刺藤胸甲", "龍之爪", "好戰者鎧甲", "日炎斗篷", "均等法衣",
+    "振奮盔甲", "堅定之心", "保衛者之誓", "皇冠守衛", "離子星火", "泰坦的決意",
+    "嗜血者", "史特拉克手套", "夜色緣界", "水銀兜帽", "竊賊手套",
+}
+DEFAULT_CRAFT_PAIRS = (
+    (3, 2, True, "石像鬼磐核"),
+    (1, 1, False, "紅Buff"),
+    (3, 3, True, "刺藤胸甲"),
+    (2, 2, True, "龍之爪"),
+    (1, 2, False, "海妖之怒"),
+    (3, 1, True, "泰坦的決意"),
+)
+
+
+def build_craft_recipes(guide):
+    """由 choko_s19_source.json 動態建立全 36 件可合成成裝配方表。"""
+    recipes = list(DEFAULT_CRAFT_PAIRS)
+    seen = {frozenset((a, b)) for a, b, _, _ in recipes}
+    for entry in getattr(guide, "items", {}).values():
+        recipe = entry.get("recipe")
+        if not isinstance(recipe, list) or len(recipe) != 2:
+            continue
+        a = KEY_TO_COMPONENT.get(recipe[0])
+        b = KEY_TO_COMPONENT.get(recipe[1])
+        zh = entry.get("zh")
+        if not a or not b or not zh or frozenset((a, b)) in seen:
+            continue
+        front = zh in FRONTLINE_ITEMS or (a in DEFENSIVE_COMPONENTS and b in DEFENSIVE_COMPONENTS)
+        recipes.append((a, b, front, zh))
+        seen.add(frozenset((a, b)))
+    return recipes
+
+
+def _edit_distance_le1(a: str, b: str) -> bool:
+    """快速判斷兩字串 Levenshtein 編輯距離是否 <= 1。"""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(ca != cb for ca, cb in zip(a, b)) <= 1
+    short, long_s = (a, b) if la < lb else (b, a)
+    i = j = diffs = 0
+    while i < len(short) and j < len(long_s):
+        if short[i] == long_s[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+    return True
+
 
 def canonical(frame):
     if frame.shape[:2]==(1057,1920):
@@ -109,22 +194,34 @@ def preparation(frame):
 
 
 def find_anvil(frame):
-    """辨識鐵砧的金屬頂面和深色支架，限本場校準過的候補區。"""
+    """辨識鐵砧（支援 anvil_sample.png 與目錄內額外 anvil_*.png 範本）。"""
     if frame.shape[:2] != (1057,1920):
         return None
-    path = Path(__file__).with_name("anvil_sample.png")
-    if not path.exists():
-        return None
-    template = cv2.imread(str(path))[10:96,15:71]
+    base_dir = Path(__file__).resolve().parent
+    paths = [p for p in (base_dir / "anvil_sample.png", *sorted(base_dir.glob("anvil_*.png"))) if p.exists()]
+    seen = set()
     strip = frame[680:814,363:1465]
-    _,score,_,(x,y) = cv2.minMaxLoc(cv2.matchTemplate(strip,template,cv2.TM_CCOEFF_NORMED))
-    if score < .86:
-        return None
-    for a,b in ((0,37),(40,86)):
-        sub = strip[y+a:y+b,x:x+56]
-        if cv2.matchTemplate(sub, template[a:b],cv2.TM_CCOEFF_NORMED)[0,0] < .77:
-            return None
-    return (x+391,y+723)
+    best = None
+    for path in paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        raw = cv2.imread(str(path))
+        if raw is None or raw.shape[0] < 96 or raw.shape[1] < 71:
+            continue
+        template = raw[10:96,15:71]
+        _,score,_,(x,y) = cv2.minMaxLoc(cv2.matchTemplate(strip,template,cv2.TM_CCOEFF_NORMED))
+        if score < .74:
+            continue
+        ok = True
+        for a,b in ((0,37),(40,86)):
+            sub = strip[y+a:y+b,x:x+56]
+            if cv2.matchTemplate(sub, template[a:b],cv2.TM_CCOEFF_NORMED)[0,0] < .66:
+                ok = False
+                break
+        if ok and (best is None or score > best[0]):
+            best = (score, (x+391,y+723))
+    return best[1] if best else None
 
 
 def anvil_choice(frame, engine, guide=None):
@@ -141,7 +238,7 @@ def anvil_choice(frame, engine, guide=None):
         text = normalize(raw)
         x,y = box.reshape(-1,2).mean(0)
         x,y = left+int(x), top+int(y)
-        if abs(x/w-.5)<.04 and .78<=y/h<.824 and text in ("擇一","摔一","選擇一件","選一個"):
+        if abs(x/w-.5)<.04 and .78<=y/h<.824 and text in ("擇一","摔一","擇一項","選擇一件","選一個","選擇一個","選擇裝備"):
             heading = True
         elif .89<y/h<.95 and .18<x/w<.82 and 2<=len(text)<=12 and not text.isnumeric():
             cards.append((aliases.get(text,text),x,y))
@@ -166,6 +263,7 @@ class BoardPlan:
         self.refs = np.asarray(json.loads(path.read_text()), dtype=np.float32) if path.exists() else None
         self.guide = Guide()
         self.stats = self.guide.champs
+        self.recipes = build_craft_recipes(self.guide)
         self.known = {}
         self.roles = {}
         self.labels = {}
@@ -177,14 +275,55 @@ class BoardPlan:
         self.free_reads = 0
         self.pending_pair = None
         self.failed = {}
+        self.merge_failed = set()
         self.inspected = {}
+        self.board_inspected = {}
+        self.itemized = set()
+        self.swap_failed = set()
+        self.special_cache = []
+        self.special_failed = set()
+        self.board_unknown_misses = {}
+        self.bench_unknown_misses = {}
+        self.ghost_bench_slots = set()
+        self.bench_failed_slots = set()
+        self.anvil_probed = {}
         self.bad_shop = 0
         self.observed_stage = None
 
-    def shop(self,names):
+    def _match_champ_name(self, raw):
         from tft_strategy import clean
-        lookup = {clean(k):k for k in self.stats}
-        result = [lookup.get(clean(n),"") for n in names]
+        q = clean(raw)
+        if not q:
+            return ""
+        lookup = {clean(k): k for k in self.stats}
+        if q in lookup:
+            return lookup[q]
+        # 處理附括號變體名稱（例如「阿卡莉（K/DA）」在商店顯示為「阿卡莉」）
+        base_map = {}
+        for k in self.stats:
+            base = clean(re.sub(r"[（(].*?[）)]", "", k))
+            if base:
+                base_map.setdefault(base, []).append(k)
+        if q in base_map:
+            variants = base_map[q]
+            return next((v for v in variants if v in self.targets), variants[0])
+        # 針對 3 字以上且含至少 2 個中文字的英雄提供 1 字編輯距離模糊容錯，且要求唯一命中
+        if len(q) >= 3 and sum("\u4e00" <= ch <= "\u9fff" for ch in q) >= 2:
+            hits = []
+            for ck, orig in lookup.items():
+                if len(ck) >= 3 and _edit_distance_le1(q, ck):
+                    hits.append(orig)
+            if not hits:
+                for base, variants in base_map.items():
+                    if len(base) >= 3 and _edit_distance_le1(q, base):
+                        hits.append(next((v for v in variants if v in self.targets), variants[0]))
+            unique_hits = list(dict.fromkeys(hits))
+            if len(unique_hits) == 1:
+                return unique_hits[0]
+        return ""
+
+    def shop(self,names):
+        result = [self._match_champ_name(n) for n in names]
         self.bad_shop = self.bad_shop+1 if any(names) and not any(result) else 0
         if self.bad_shop in (1,5,15):
             print(f"[商店遮擋] 連續 {self.bad_shop} 次未辨識有效棋名，略過消費")
@@ -205,8 +344,8 @@ class BoardPlan:
             label = normalize(raw)
             if p>=.80 and len(label)<=7 and any(t in label for t in ("射手","坦克","法師","鬥士","專家","刺客")):
                 labels.add(label)
-            name = lookup.get(clean(normalize(raw)))
-            if not name or p<.82:
+            name = lookup.get(clean(normalize(raw))) or self._match_champ_name(normalize(raw))
+            if not name or p<.80:
                 continue
             x,y,w,h = cv2.boundingRect(box.astype(np.int32))
             if h<11 or w<16 or cv2.absdiff(img[y:y+h,x:x+w],old[y:y+h,x:x+w]).mean()<18:
@@ -228,6 +367,7 @@ class BoardPlan:
             return False
         if self.collapsed(bench) and (not stage or stage==self.observed_stage or len(bench)<3):
             return False
+        prev_stage = self.observed_stage
         if stage:
             self.observed_stage = stage
         self.capacity = len(bench)
@@ -236,8 +376,16 @@ class BoardPlan:
             self.blocked = True
         elif self.free_reads>=2:
             self.blocked = False
+        if self.capacity < 9 or (stage and stage != prev_stage):
+            self.merge_failed.clear()
+        if stage and stage != prev_stage:
+            self.swap_failed.clear()
+            self.anvil_probed.clear()
+            self.bench_failed_slots.clear()
+            self.special_failed.clear()
         self.known = {u:name for x,name in self.known.items() for u,_ in bench if abs(x-u)<22}
         self.roles = {new:name for pos,name in self.roles.items() if (new:=self.same_tile(pos,board))}
+        self.itemized = {new for pos in self.itemized if (new:=self.same_tile(pos,board))}
         return True
 
     @staticmethod
@@ -256,15 +404,32 @@ class BoardPlan:
 
     def next_inspection(self,bench,stage):
         # 空格換棋及辨識失敗都可在下一回合重新查詢，先查沒看過的格子。
-        unknown = [(x,y) for x,y in bench if x not in self.known and self.inspected.get(bench_slot(x))!=stage]
+        unknown = [
+            (x,y) for x,y in bench
+            if x not in self.known
+            and self.inspected.get(bench_slot(x))!=stage
+            and self.bench_unknown_misses.get(bench_slot(x), 0) < 2
+        ]
         if unknown:
             pos = min(unknown,key=lambda p:self.inspected.get(bench_slot(p[0]),""))
             self.inspected[bench_slot(pos[0])] = stage
             return pos
 
-    def verify_sale(self,frame,x):
+    def next_board_inspection(self,board,stage):
+        unknown = [
+            p for p in board
+            if p not in self.roles
+            and self.board_inspected.get((round(p[0]/40), round(p[1]/40))) != stage
+            and self.board_unknown_misses.get((round(p[0]/40), round(p[1]/40)), 0) < 2
+        ]
+        if unknown:
+            pos = min(unknown, key=lambda p: (self.board_inspected.get((round(p[0]/40), round(p[1]/40)), ""), p[1], p[0]))
+            self.board_inspected[(round(pos[0]/40), round(pos[1]/40))] = stage
+            return pos
+
+    def verify_sale(self,frame,x,expected_len=8):
         board,bench = roster(frame)
-        return bool(board) and len(bench)==8 and all(bench_slot(u)!=bench_slot(x) for u,_ in bench)
+        return bool(board) and len(bench)==expected_len and all(bench_slot(u)!=bench_slot(x) for u,_ in bench)
 
     @staticmethod
     def returned_slots(before,after):
@@ -276,10 +441,30 @@ class BoardPlan:
                 added.append(slot)
         return added
 
+    def synergy_bonus(self, name):
+        if not name or not self.roles:
+            return 0
+        traits = set(self.guide.traits_of(name))
+        if not traits:
+            return 0
+        board_traits = set()
+        for champ in self.roles.values():
+            if champ != name:
+                board_traits.update(self.guide.traits_of(champ))
+        return len(traits & board_traits)
+
     def priority(self,name):
         copies = list(self.known.values()).count(name)+list(self.roles.values()).count(name)
         merge = bool(copies) and len(merged_stars([1]*(copies+1))) < len(merged_stars([1]*copies))
-        return 5*(name in self.targets)+2*(copies>0)+4*merge+int(self.stats.get(name,{}).get("cost",0))
+        synergy = 2 * min(2, self.synergy_bonus(name)) if name else 0
+        return 5*(name in self.targets)+2*(copies>0)+4*merge+synergy+int(self.stats.get(name,{}).get("cost",0))
+
+    def can_merge_buy(self, name):
+        """滿席時若場上與候補已累計可觸發三合一（單位總數減少）的同名棋，仍允許直接購買合成。"""
+        if not name or name in self.merge_failed:
+            return False
+        copies = list(self.known.values()).count(name) + list(self.roles.values()).count(name)
+        return copies >= 2 and len(merged_stars([1] * (copies + 1))) < len(merged_stars([1] * copies))
 
     def can_fit(self, name, level, board):
         occupied = sum(self.stats.get(self.roles.get(p),{}).get("slots",1) for p in board)
@@ -304,20 +489,192 @@ class BoardPlan:
             return result
         for y in (277,330,383,436,489,542,595,647,700,753):
             tile = frame[y-15:y+15,17:47]
-            if tile.std() < 45:
+            if tile.std() < 34:
                 continue
             feat = cv2.resize(tile,(6,6),interpolation=cv2.INTER_AREA).flatten()
             dist = np.abs(self.refs-feat).mean(1)
             idx = int(dist.argmin())
-            # 排除首格拆卸器、重鑄器和未見過的道具。
-            if idx in (1,2,3) and dist[idx] < 23:
+            # 排除首格拆卸器、重鑄器和非基礎組件的特殊道具。
+            if idx in COMPONENT_ITEMS and dist[idx] < 26:
                 result.append((idx,(32,y)))
         return result
 
     def items(self,frame):
         return dict(self.components(frame))
 
-    def equip(self,frame,board):
+    def anvil_probe_slots(self, frame, bench, stage):
+        """免範本偵測備戰席上「無英雄血條、卻有立體物件（鐵砧）」的候選格。"""
+        if frame.shape[:2] != (1057, 1920):
+            return []
+        champ_slots = {bench_slot(x) for x, _ in bench}
+        non_champ = [s for s in range(9) if s not in champ_slots]
+        if not non_champ:
+            return []
+        candidates = [s for s in non_champ if self.anvil_probed.get(s) != stage]
+        if not candidates:
+            return []
+        patches = {}
+        for s in non_champ:
+            cx = 408 + 121 * s
+            patches[s] = frame[695:785, cx - 38:cx + 38].astype(np.float32)
+        scored = []
+        if len(non_champ) >= 3:
+            med = np.median(np.stack([patches[s] for s in non_champ], axis=0), axis=0)
+            for s in candidates:
+                diff = float(np.abs(patches[s] - med).mean())
+                if diff >= 13.0:
+                    scored.append((diff, s))
+        else:
+            for s in candidates:
+                cx = 408 + 121 * s
+                gray = cv2.cvtColor(frame[695:785, cx - 38:cx + 38], cv2.COLOR_BGR2GRAY)
+                edge = float(cv2.Canny(gray, 60, 150).mean())
+                if edge >= 12.0:
+                    scored.append((edge, s))
+        scored.sort(reverse=True)
+        return [(s, 408 + 121 * s, 738) for _, s in scored]
+
+    def is_anvil_tooltip(self, ocr_rows):
+        """以 OCR 確認該備戰格為任一種鐵砧（散裝／成裝／神器／輔助／聖光），並排除英雄。"""
+        texts = [normalize(t) for t, _, p in ocr_rows if p >= 0.45 and normalize(t)]
+        if not texts:
+            return False, ""
+        joined = " ".join(texts)
+        for t in texts:
+            if len(t) >= 2 and self._match_champ_name(t):
+                return False, ""
+        anvil_kws = (
+            "鐵砧", "鍛造", "軍械庫", "裝備砧",
+            "組件砧", "成裝砧", "神器砧", "輔助砧",
+            "出售以開啟", "出售以打開", "賣出以開啟", "賣出以打開",
+            "出售此", "選擇一件",
+        )
+        if any(kw in joined for kw in anvil_kws):
+            return True, texts[0]
+        return False, ""
+
+    def special_item_slots(self, frame):
+        """找出裝備欄內非空白、且非 1~8 號基礎散裝的格子（聖光裝／神器／成裝／屬性強化／拆卸器）。"""
+        result = []
+        if frame.shape[:2] != (1057, 1920):
+            return result
+        basic_ys = {pos[1] for _, pos in self.components(frame)}
+        for y in (277, 330, 383, 436, 489, 542, 595, 647, 700, 753):
+            if y in basic_ys:
+                continue
+            tile = frame[y - 15:y + 15, 17:47]
+            if tile.std() < 34:
+                continue
+            sig = cv2.resize(tile, (6, 6), interpolation=cv2.INTER_AREA).astype(np.float32).flatten()
+            result.append((y, (32, y), sig))
+        return result
+
+    def lookup_special_cache(self, sig):
+        for cached_sig, info in self.special_cache:
+            if float(np.abs(cached_sig - sig).mean()) < 14.0:
+                return info
+        return None
+
+    def remember_special(self, sig, info):
+        for i, (cached_sig, _) in enumerate(self.special_cache):
+            if float(np.abs(cached_sig - sig).mean()) < 14.0:
+                self.special_cache[i] = (cached_sig, info)
+                return
+        self.special_cache.append((sig.copy(), info))
+
+    def classify_special_tooltip(self, ocr_rows):
+        """由懸停提示 OCR 判斷該特殊道具應略過（拆卸／重鑄）還是穿給主力／坦克。"""
+        from tft_strategy import clean
+        texts = [normalize(t) for t, _, p in ocr_rows if p >= 0.45 and normalize(t)]
+        if not texts:
+            return {"kind": "unknown", "name": "", "role": "carry"}
+        joined = " ".join(texts)
+        joined_clean = clean(joined)
+        # 嚴格排除功能型消耗品，避免誤消耗拆卸器／重鑄器／複製器
+        ignore_kws = ("拆卸", "重鑄", "複製", "移除", "分解", "假人", "魔像", "黃金收集", "裝備重", "訓練假人")
+        if any(kw in joined for kw in ignore_kws):
+            return {"kind": "ignore", "name": texts[0], "role": "none"}
+
+        # 1. 優先比對攻略庫已知成裝／聖光裝／神器／紋章
+        matched_item = None
+        for t in texts:
+            ct = clean(t)
+            if not ct:
+                continue
+            if ct in self.guide.items:
+                matched_item = self.guide.items[ct]
+                break
+            for prefix in ("聖光", "光明"):
+                if t.startswith(prefix) and clean(t[len(prefix):]) in self.guide.items:
+                    matched_item = {"zh": t, "key": self.guide.items[clean(t[len(prefix):])]["key"], "kind": "radiant"}
+                    break
+            if matched_item:
+                break
+        if matched_item is None:
+            for ck, entry in self.guide.items.items():
+                if len(ck) >= 3 and ck in joined_clean and entry.get("kind") != "component":
+                    matched_item = entry
+                    break
+
+        def infer_role(text, zh_name=""):
+            if zh_name in FRONTLINE_ITEMS or any(k in text for k in ("護甲", "物理防禦", "魔防", "魔法防禦", "最大生命", "生命值", "護盾", "雙防", "坦")):
+                if not any(k in text for k in ("攻擊速度", "攻速", "法術強度", "魔攻", "暴擊")):
+                    return "front"
+            if any(k in text for k in ("法術強度", "魔攻", "魔法攻擊", "魔力", "法力")):
+                return "ap"
+            if any(k in text for k in ("攻擊速度", "攻速", "物理攻擊", "物攻", "攻擊力", "暴擊")):
+                return "ad"
+            return "carry"
+
+        if matched_item is not None:
+            zh = matched_item.get("zh") or texts[0]
+            return {"kind": "equip", "name": zh, "role": infer_role(joined, zh)}
+
+        # 2. S19 屬性強化消耗品（物攻／魔攻／攻速／生命／雙防等）
+        if any(k in joined for k in ("攻擊速度", "攻速")):
+            return {"kind": "boost", "name": texts[0] or "攻速強化", "role": "ad"}
+        if any(k in joined for k in ("物理攻擊", "物攻", "攻擊力", "暴擊")):
+            return {"kind": "boost", "name": texts[0] or "物攻強化", "role": "ad"}
+        if any(k in joined for k in ("法術強度", "魔攻", "魔法攻擊", "魔力")):
+            return {"kind": "boost", "name": texts[0] or "魔攻強化", "role": "ap"}
+        if any(k in joined for k in ("最大生命", "生命值", "生命", "護甲", "物理防禦", "魔防", "魔法防禦", "護盾")):
+            return {"kind": "boost", "name": texts[0] or "防禦強化", "role": "front"}
+        if any(k in joined for k in ("鐵砧", "軍械庫", "裝備砧")):
+            return {"kind": "anvil", "name": texts[0] or "鐵砧", "role": "none"}
+        if any(k in joined for k in ("傷害增幅", "增傷", "全能吸血", "吸血", "聖光", "神器", "紋章")):
+            return {"kind": "boost", "name": texts[0] or "特殊道具", "role": infer_role(joined)}
+        return {"kind": "unknown", "name": texts[0], "role": "carry"}
+
+    def pick_special_target(self, info, board, exclude=()):
+        """依道具類型與攻略契合度挑選場上最佳配戴單位。"""
+        candidates = [p for p in board if p not in exclude]
+        if not candidates:
+            return None
+        role = info.get("role", "carry")
+        name = info.get("name", "")
+        is_equip = info.get("kind") == "equip"
+
+        def score_unit(p):
+            champ = self.roles.get(p)
+            fit = self.guide.fit(name, champ) if (is_equip and champ) else 0
+            lbl = self.labels.get(champ, "") if champ else ""
+            is_front = p[1] < 475
+            role_bonus = 0
+            if role == "front":
+                role_bonus = (2 if "坦克" in lbl else 1 if "鬥士" in lbl else 0) + (2 if is_front else 0)
+            elif role == "ap":
+                role_bonus = (2 if ("法師" in lbl or "魔攻" in lbl) else 0) + (2 if not is_front else 0)
+            elif role == "ad":
+                role_bonus = (2 if ("射手" in lbl or "刺客" in lbl) else 1 if "鬥士" in lbl else 0) + (1 if not is_front else 0)
+            else:
+                role_bonus = 1 if not is_front else 0
+            is_target = 1 if (champ and champ in self.targets) else 0
+            cost = int(self.stats.get(champ, {}).get("cost", 0)) if champ else 0
+            return (fit, role_bonus, is_target, cost, self.priority(champ) if champ else 0)
+
+        return max(candidates, key=score_unit)
+
+    def equip(self,frame,board,strict=False):
         """兩件已知組件交給同一隻棋子，第一件移出道具欄後才送第二件。"""
         parts = self.components(frame)
         if self.pending_pair:
@@ -329,28 +686,50 @@ class BoardPlan:
                 if kind==need:
                     return "EQUIP",src,(pos[0],pos[1]+48),(kind,None,sum(k==kind for k,_ in parts),result)
             return
-        pairs = ((3,2,True,"石像鬼磐核"),(1,1,False,"紅Buff"),(3,3,True,"刺藤胸甲"),
-                 (2,2,True,"龍之爪"),(1,2,False,"海妖之怒"),(3,1,True,"泰坦的決意"))
-        def learned(result,p):
-            name = self.roles.get(p)
-            return self.guide.learned_fit(result,name,self.labels.get(name,""))
-        def pair_priority(pair):
-            _,_,front,result = pair
-            return (self.guide.fit(result),
-                    max((learned(result,p) for p in board if (p[1]<475)==front),default=0))
-        for a,b,front,result in sorted(pairs,key=pair_priority,reverse=True):
-            count = sum(kind==a for kind,_ in parts)
-            if count<1 or sum(kind==b for kind,_ in parts)<1+(a==b) or self.failed.get(a,0)>=2:
+        for a,b,front,result in sorted(self.recipes,key=lambda t:(-self.guide.fit(t[3]), -(t[3] in UNIVERSAL_SLAM_ITEMS))):
+            if strict:
+                comp_fit = self.guide.fit(result)
+                if self.guide.comp:
+                    if comp_fit <= 0 and not (len(parts) >= 5 and result in UNIVERSAL_SLAM_ITEMS):
+                        continue
+                elif result not in UNIVERSAL_SLAM_ITEMS and len(parts) < 5:
+                    continue
+            count_a = sum(kind==a for kind,_ in parts)
+            count_b = sum(kind==b for kind,_ in parts)
+            if count_a<1 or count_b<1+(a==b):
                 continue
-            targets = [p for p in board if (p[1]<475)==front]
+            if self.failed.get(a,0)<2:
+                first,second,count = a,b,count_a
+            elif a!=b and self.failed.get(b,0)<2:
+                first,second,count = b,a,count_b
+            else:
+                continue
+            guide_targets = [p for p in board if p in self.roles and self.guide.fit(result,self.roles[p])>0]
+            targets = guide_targets or [p for p in board if (p[1]<475)==front]
             if targets:
+                def role_rank(p):
+                    lbl = self.labels.get(self.roles.get(p), "")
+                    if front:
+                        return 2 if "坦克" in lbl else 1 if "鬥士" in lbl else 0
+                    if first in (5, 6) and second in (5, 6):
+                        return 2 if ("法師" in lbl or "魔攻" in lbl) else 0
+                    return 2 if "射手" in lbl else 1 if ("法師" in lbl or "刺客" in lbl) else 0
+                def holder_rank(p):
+                    champ = self.roles.get(p)
+                    if not champ:
+                        return 0
+                    if self.guide.fit(result, champ) > 0:
+                        return 3
+                    if self.targets and champ not in self.targets and self.stats.get(champ, {}).get("cost", 9) <= 2:
+                        return 2
+                    return 1
                 x,y = max(sorted(targets),key=lambda p:(self.guide.fit(result,self.roles[p]) if p in self.roles else 0,
-                                                        learned(result,p),
-                                                        ("坦克" if front else "射手") in self.labels.get(self.roles.get(p),""),
+                                                        role_rank(p),
+                                                        holder_rank(p),
                                                         self.priority(self.roles.get(p))))
-                return "EQUIP",next(src for kind,src in parts if kind==a),(x,y+48),(a,b,count,result)
+                return "EQUIP",next(src for kind,src in parts if kind==first),(x,y+48),(first,second,count,result)
 
-    def plan(self, frame, level, used):
+    def plan(self, frame, level, used, allow_swap=False):
         board, bench = roster(frame)
         if not bench or not board or not level or len(board) > level:
             return
@@ -360,33 +739,60 @@ class BoardPlan:
             for x in (957, 1080, 836, 1195, 722, 1305, 607):
                 if all(abs(x-u)>85 for u,v in front):
                     return (x,441)
-        dest = target()
-        if len(board) < level and has_space(frame) and used.count("BENCH") < 2 and dest:
+        front_dest = target()
+        if len(board) < level and has_space(frame) and used.count("BENCH") < 2:
             candidates = [p for p in bench if self.can_fit(self.known.get(p[0]),level,board)]
-            if not candidates:
-                return
-            x,y = max(candidates,key=lambda p:self.priority(self.known.get(p[0])))
-            name = self.known.get(x)
-            suggested = self.guide.position(name,level)
-            ranged = self.stats.get(name,{}).get("range",4)>2
-            if ranged:
-                dest = next(((u,635) for u in (1305,607,1195,722,1080,836,957) if all(abs(u-v)>85 for v,_ in back)),None)
-            if suggested:
-                row,col = suggested
-                if ranged and row<2:
-                    row = 3
-                tx,ty = (607,722,836,957,1080,1195,1305)[col], (410,480,555,635)[row]
-                if all(abs(u-tx)>85 or abs(v+48-ty)>52 for u,v in board):
-                    dest = tx,ty
-            if not dest:
-                return
-            return "BENCH", (x,y+47), dest, len(board)
+            if candidates:
+                x,y = max(candidates,key=lambda p:self.priority(self.known.get(p[0])))
+                name = self.known.get(x)
+                suggested = self.guide.position(name,level)
+                ranged = self.stats.get(name,{}).get("range",4)>2
+                place_dest = front_dest
+                if ranged:
+                    place_dest = next(((u,635) for u in (1305,607,1195,722,1080,836,957) if all(abs(u-v)>85 for v,_ in back)),None)
+                if suggested:
+                    row,col = suggested
+                    if ranged and row<2:
+                        row = 3
+                    tx,ty = (607,722,836,957,1080,1195,1305)[col], (410,480,555,635)[row]
+                    if all(abs(u-tx)>85 or abs(v+48-ty)>52 for u,v in board):
+                        place_dest = tx,ty
+                if not place_dest:
+                    row_order = (635,555,480,410) if ranged else (441,480,555,635)
+                    col_order = (1305,607,1195,722,1080,836,957) if ranged else (957,1080,836,1195,722,1305,607)
+                    place_dest = next(
+                        ((tx,ty) for ty in row_order for tx in col_order
+                         if all(abs(u-tx)>85 or abs(v+48-ty)>52 for u,v in board)),
+                        None,
+                    )
+                if place_dest:
+                    return "BENCH", (x,y+47), place_dest, len(board)
         back = [p for p in back if self.stats.get(self.roles.get(p),{}).get("range",4)<=2]
-        if len(front) < min(3, level//2) and back and dest and used.count("POSITION") < 2:
+        if len(front) < min(3, level//2) and back and front_dest and used.count("POSITION") < 2:
             x,y = min(back, key=lambda p:abs(p[0]-1000))
-            return "POSITION", (x,y+48), dest, len(front)
+            return "POSITION", (x,y+48), front_dest, len(front)
+        if allow_swap and len(board) == level and not self.pending_pair and used.count("SWAP") < 1:
+            bench_targets = [
+                p for p in bench
+                if self.known.get(p[0]) in self.targets
+                and self.stats.get(self.known.get(p[0]), {}).get("slots", 1) == 1
+            ]
+            board_fillers = [
+                p for p in board
+                if p in self.roles and self.roles[p] not in self.targets
+                and p not in self.itemized
+                and self.stats.get(self.roles[p], {}).get("slots", 1) == 1
+                and self.stats.get(self.roles[p], {}).get("cost", 9) <= 2
+            ]
+            if bench_targets and board_fillers:
+                bx, by = max(bench_targets, key=lambda p: self.priority(self.known.get(p[0])))
+                fx, fy = min(board_fillers, key=lambda p: self.priority(self.roles[(p[0], p[1])]))
+                bn, fn = self.known[bx], self.roles[(fx, fy)]
+                pair_key = (bench_slot(bx), round(fx / 40), round(fy / 40))
+                if pair_key not in self.swap_failed and self.priority(bn) > self.priority(fn):
+                    return "SWAP", (bx, by + 47), (fx, fy + 48), ((fx, fy), bx, bn, fn)
         if used.count("EQUIP") < 4:
-            return self.equip(frame,board)
+            return self.equip(frame,board,strict=bool(self.observed_stage))
 
     def verify(self, plan, frame):
         kind, _, _, key = plan
@@ -398,6 +804,7 @@ class BoardPlan:
             if pos is None or not bench or remaining!=count-1:
                 self.failed[kind_id] = self.failed.get(kind_id,0)+1
                 return False
+            self.itemized.add(pos)
             self.pending_pair = (need,pos,result) if need else None
             return True
         if kind == "BENCH":
@@ -409,4 +816,14 @@ class BoardPlan:
                 if name and len(pts)==1:
                     self.roles[pts[0]]=name
             return ok
+        if kind == "SWAP":
+            board_pos, bench_x, bench_name, board_name = key
+            new_pos = self.same_tile(board_pos, board)
+            new_bench = [x for x, _ in bench if bench_slot(x) == bench_slot(bench_x)]
+            if new_pos is None or len(new_bench) != 1:
+                self.swap_failed.add((bench_slot(bench_x), round(board_pos[0] / 40), round(board_pos[1] / 40)))
+                return False
+            self.roles[new_pos] = bench_name
+            self.known[new_bench[0]] = board_name
+            return True
         return bool(bench) and sum(y<475 for x,y in board)>key

@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from tft_board import BoardPlan, roster
-from tft_recycle import RecycleTrial, returned, recipient_score, disposable, one_star, similarity, locate_equipped
+from tft_recycle import ITEMS, RecycleTrial, returned, recipient_score, disposable, one_star, similarity, locate_equipped
 
 
 class RecycleTests(unittest.TestCase):
@@ -85,7 +85,7 @@ class RecycleTests(unittest.TestCase):
                 self.plan.known={414:"法洛士"}
             self.plan.components=lambda frame:[(1,(32,542))]
             events=[]
-            def inspect(x,y,field):
+            def inspect(x,y,field=False,verify_only=False):
                 inspect.panel=np.zeros_like(self.frame)
                 inspect.panel[191,1802]=(27,86,160)
                 if (not field and (existing or events==["hold"]) and allow_equip) or (field and "give" in events and accept):
@@ -117,3 +117,45 @@ class RecycleTests(unittest.TestCase):
 
     def test_no_proof_if_destination_empty(self):
         self.assertEqual(self.simulate(accept=False),("stop",["hold","sell","give"]))
+
+    def test_verify_fallback_when_board_bar_shifts(self):
+        # 裝備戴上後場上血條消失（上移），verify 備援應以 4 參數呼叫 inspect 並成功驗證
+        trial = RecycleTrial(None)
+        trial.log = lambda *_: None
+        trial.state = "verify"
+        trial.kind = 1
+        trial.dest = (573, 570)
+        trial.recipient = "尤娜拉"
+        trial.ref = self.icon.copy()
+        trial.before = self.frame.copy()
+        trial.before[527:557, 17:47] = 0
+        after_frame = self.frame.copy()
+        after_frame[527:557, 17:47] = 0
+        # 清除原格血條以觸發 verify 備援分支，並在另一格保留至少一隻友軍讓 board 非空
+        after_frame[568:573, 542:604] = 0
+        after_frame[400:405, 900:962] = (0, 220, 0)
+        calls = []
+
+        def inspect(x, y, field=False, verify_only=False):
+            calls.append((x, y, field, verify_only))
+            inspect.panel = np.zeros_like(self.frame)
+            inspect.panel[534:582, 1707:1755] = cv2.resize(self.icon, (48, 48))
+            return "尤娜拉"
+
+        trial.run(self.plan, "3-2", after_frame, [], inspect, lambda: after_frame.copy(),
+                  lambda *_: True, lambda *_: None, lambda *_: True, lambda *_: None)
+        self.assertEqual(trial.state, "done")
+        self.assertTrue(any(v for _, _, _, v in calls))
+
+    def test_eight_component_recipient_scoring(self):
+        self.assertEqual(set(ITEMS.keys()), {1, 2, 3, 4, 5, 6, 7, 8})
+        self.plan.labels = {"尤娜拉": "物攻射手", "拉克絲": "魔攻法師", "歐拉夫": "物攻坦克", "賽特": "物攻鬥士"}
+        # 魔棒(5) / 水滴(6) 優先魔攻法師勝過物攻射手
+        self.assertGreater(recipient_score(self.plan, "拉克絲", 5), recipient_score(self.plan, "尤娜拉", 5))
+        self.assertGreater(recipient_score(self.plan, "拉克絲", 6), recipient_score(self.plan, "尤娜拉", 6))
+        # 巨人腰帶(7) 優先坦克且不給無推薦之遠程
+        self.assertGreater(recipient_score(self.plan, "歐拉夫", 7), recipient_score(self.plan, "賽特", 7))
+        self.assertEqual(recipient_score(self.plan, "尤娜拉", 7), 0)
+        # 暴風之劍(4) / 格鬥手套(8) 給遠程輸出正分
+        self.assertGreater(recipient_score(self.plan, "尤娜拉", 4), 0)
+        self.assertGreater(recipient_score(self.plan, "尤娜拉", 8), 0)

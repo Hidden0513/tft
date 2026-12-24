@@ -22,8 +22,9 @@ from ultralytics import YOLO
 
 from tft_auto_queue import AutoQueueManager, load_ocr_engine, normalize, observe_lobby, read_ocr, select_monitor
 from tft_carousel import carousel_visible, ring_units, intercept, tactician, contact, on_ring
-from tft_auto_queue import NormalSession, end_dialog
+from tft_auto_queue import NormalSession, read_end_dialog
 from tft_strategy import reserve as bank_reserve
+from tft_fly_learning import NormalSessionLearner, resting_pn
 
 # =========================
 # 0. DPI 感知與 Windows 原生虛擬輸入（適用 2K 全螢幕）
@@ -36,8 +37,6 @@ except Exception:
 
 BASE_DIR = Path(__file__).resolve().parent
 BEST_PT = BASE_DIR / "runs" / "tft_yolo" / "weights" / "best.pt"
-if not BEST_PT.is_file():
-    BEST_PT = BASE_DIR / "models" / "vision" / "best.pt"
 META_FILE = BASE_DIR / "choko_meta.json"
 FLYLOCK_URL = "http://127.0.0.1:8765/api/update"
 
@@ -139,12 +138,17 @@ def client_bounds(hwnd):
     return {"left": origin.x, "top": origin.y, "width": rect.right, "height": rect.bottom}
 
 
+def _ocr_scale(w):
+    return 1.5 if w >= 2400 else 2.0
+
+
 def match_stage(frame, engine):
     h, w = frame.shape[:2]
     strip = frame[:int(.043*h), int(.39*w):int(.465*w)]
     if not strip.size:
         return None
-    for raw, _, score in read_ocr(engine, cv2.resize(strip, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)):
+    sc = _ocr_scale(w)
+    for raw, _, score in read_ocr(engine, cv2.resize(strip, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)):
         if score >= .8 and re.fullmatch(r"[1-9][-－][1-9]", raw.strip()):
             return raw.strip().replace("－", "-")
     return None
@@ -153,7 +157,8 @@ def match_stage(frame, engine):
 def read_balance(frame,engine):
     h,w = frame.shape[:2]
     tile = frame[int(.812*h):int(.851*h),int(.493*w):int(.519*w)]
-    text = extract_ocr_text(engine,cv2.resize(tile,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)).strip()
+    sc = _ocr_scale(w)
+    text = extract_ocr_text(engine,cv2.resize(tile,None,fx=sc,fy=sc,interpolation=cv2.INTER_CUBIC)).strip()
     return int(text) if text.isdecimal() and int(text)<=999 else None
 
 
@@ -162,7 +167,8 @@ def shop_visible(frame, engine):
     area = frame[int(.805*h):, int(.145*w):int(.25*w)]
     if not area.size:
         return False
-    labels = {normalize(t) for t, _, p in read_ocr(engine, cv2.resize(area, None, fx=2, fy=2,
+    sc = _ocr_scale(w)
+    labels = {normalize(t) for t, _, p in read_ocr(engine, cv2.resize(area, None, fx=sc, fy=sc,
                                                         interpolation=cv2.INTER_CUBIC)) if p >= .75}
     return {"購買經驗值", "重抽"} <= labels
 
@@ -178,23 +184,23 @@ def observe_client(sct, hwnd, engine):
     h,w = frame.shape[:2]
     field = frame[int(.19*h):int(.70*h):6,int(.25*w):int(.75*w):6]
     if field.size and np.mean(np.ptp(field,axis=2)<12) > .68:
-        buttons = end_dialog(frame, engine)
+        buttons, rank = read_end_dialog(frame, engine)
         if buttons:
-            return None, "TFT 完賽", buttons
-        return None, "結算或等待載入", {}
+            return None, "TFT 完賽", buttons, rank
+        return None, "結算或等待載入", {}, None
     stage = match_stage(frame, engine)
     if stage:
-        return stage, frame, region
+        return stage, frame, region, None
     page, menu, buttons, rank = observe_lobby(frame, engine)
     print(f"[觀察] {page} 內容區 {region['width']}x{region['height']} 原點 ({region['left']}, {region['top']}) "
           f"選單 {menu} 按鈕 {buttons} 名次 {rank}", flush=True)
-    return None, page, buttons
+    return None, page, buttons, rank
 
 
 def tap_key(key_name: str, hold: float = 0.05):
     vk = VK_MAP.get(key_name.lower())
     if vk is None:
-        return
+        return False
     scan = user32.MapVirtualKeyW(vk, 0)
     extra = ctypes.pointer(ctypes.c_ulong(0))
     down = INPUT(INPUT_KEYBOARD, INPUT_UNION(ki=KEYBDINPUT(0, scan, KEYEVENTF_SCANCODE, 0, extra)))
@@ -226,22 +232,23 @@ def move_and_click(x: int, y: int, right: bool = False, guard=lambda: True):
 
 def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True):
     if not guard():
-        return
+        return False
     user32.SetCursorPos(int(x1), int(y1))
     time.sleep(0.09)
     if not guard():
-        return
+        return False
     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     try:
         time.sleep(.11)
         for step in range(1, 13):
             if not guard():
-                return
+                return False
             user32.SetCursorPos(round(x1+(x2-x1)*step/12), round(y1+(y2-y1)*step/12))
             time.sleep(.024)
         time.sleep(.10)
     finally:
         user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    return True
 
 
 # =========================
@@ -255,6 +262,9 @@ def _clean_kw(raw) -> str:
     s = re.sub(r"[\s·•\-_—:：,，。/]+", "", normalize(raw or ""))
     # 過濾單字元雜訊，避免 OCR 誤匹配汙染感官輸入
     return s if len(s) >= 2 else ""
+
+
+TIER_ORDER = {"S": 0, "A": 1, "B": 2, "C": 3}
 
 
 class ChokoMetaGuard:
@@ -338,7 +348,7 @@ class ChokoMetaGuard:
         c = self.comps[self.locked_idx]
         return f"[{c['tier']}] {c['name']}"
 
-    def match_shop(self, shop_names: list) -> list:
+    def match_shop(self, shop_names: list, owned_names=None, stage=None) -> list:
         hits = [0.0] * 5
         if not self.enabled:
             return hits
@@ -355,14 +365,56 @@ class ChokoMetaGuard:
                 for idx, comp in enumerate(self.comps):
                     self.comp_scores[idx] += sum(txt in comp["core"] for txt in cleaned if txt)
 
-            best_overall = int(np.argmax(self.comp_scores))
-            if self.comp_scores[best_overall] >= 2 or (self.ocr_reads >= 12 and self.comp_scores[best_overall] >= 1):
-                self.locked_idx = best_overall
-                c = self.comps[best_overall]
-                print(f"[META] 已依自然進牌鎖定單一陣容：[{c['tier']}] {c['name']}（目標牌 {len(c['keywords'])} 隻）")
-                target_idx = best_overall
+            if stage is not None:
+                # 實戰定陣：綜合實際持有棋子（加權 2 倍）與商店進牌，2-5 前不鎖低強度 C 陣
+                owned_clean = [_clean_kw(x) for x in (owned_names or ()) if x]
+                owned_core_hits = [
+                    sum(txt in comp["core"] for txt in owned_clean if txt)
+                    for comp in self.comps
+                ]
+                combined = [
+                    self.comp_scores[i] + 2 * owned_core_hits[i]
+                    for i in range(len(self.comps))
+                ]
+                early_stage = str(stage).startswith("1-") or str(stage) in ("2-1", "2-2", "2-3")
+                eligible = [
+                    i for i in range(len(self.comps))
+                    if TIER_ORDER.get(self.comps[i].get("tier"), 9) <= 1 or (not early_stage and owned_core_hits[i] >= 2)
+                ] or list(range(len(self.comps)))
+                best_overall = max(
+                    eligible,
+                    key=lambda i: (combined[i], owned_core_hits[i], -TIER_ORDER.get(self.comps[i].get("tier"), 9), -i),
+                )
+                can_lock = (
+                    (not str(stage).startswith("1-"))
+                    and (
+                        owned_core_hits[best_overall] >= 2
+                        or (combined[best_overall] >= 4 and not early_stage)
+                        or (str(stage) >= "2-5" and combined[best_overall] >= 2)
+                    )
+                )
+                if can_lock:
+                    self.locked_idx = best_overall
+                    c = self.comps[best_overall]
+                    print(
+                        f"[META] 已依持有+進牌鎖定單一陣容：[{c['tier']}] {c['name']}"
+                        f"（持有核心 {owned_core_hits[best_overall]} / 累計分 {combined[best_overall]} / 目標牌 {len(c['keywords'])} 隻）"
+                    )
+                    target_idx = best_overall
+                else:
+                    target_idx = None
             else:
-                target_idx = None
+                best_overall = max(
+                    range(len(self.comps)),
+                    key=lambda i: (self.comp_scores[i], -TIER_ORDER.get(self.comps[i].get("tier"), 9), -i),
+                )
+                if self.comp_scores[best_overall] >= 2 or (self.ocr_reads >= 12 and self.comp_scores[best_overall] >= 1):
+                    self.locked_idx = best_overall
+                    c = self.comps[best_overall]
+                    print(f"[META] 已依自然進牌鎖定單一陣容：[{c['tier']}] {c['name']}（目標牌 {len(c['keywords'])} 隻）")
+                    target_idx = best_overall
+                else:
+                    target_idx = None
         else:
             target_idx = self.locked_idx
 
@@ -415,17 +467,13 @@ class DrosophilaBrain:
         pn = torch.as_tensor(pn, dtype=torch.float32, device=self.device)
         valid_mask = torch.as_tensor(valid_mask, dtype=torch.float32, device=self.device) > 0.5
         coach_bias = torch.as_tensor(coach_bias, dtype=torch.float32, device=self.device)
-        kc_raw = torch.relu(self.W_pn_kc @ pn)
-
-        kc = torch.zeros_like(kc_raw)
-        top_values, top_idx = torch.topk(kc_raw, self.k_active)
-        kc[top_idx] = top_values
-        kc = kc / (torch.linalg.vector_norm(kc) + 1e-6)
+        kc = self._encode(pn)
+        self.last_kc = kc
 
         # 教練偏置隨步數指數遞減，避免永遠依賴攻略
         coach_weight = max(0.0, 0.65 * math.exp(-self.steps / 180.0))
-        logits = (self.W_kc_mbon @ kc) + coach_weight * coach_bias
-        logits = logits.masked_fill(~valid_mask, -1e4)
+        raw_mbon = self.W_kc_mbon @ kc
+        logits = (raw_mbon + coach_weight * coach_bias).masked_fill(~valid_mask, -1e4)
 
         if not valid_mask.any():
             action_id = ACT_IDX["WAIT"]
@@ -441,11 +489,37 @@ class DrosophilaBrain:
             self.eligibility[action_id] += kc
             self.steps += 1
 
-        pn_vis = pn[:8].clamp(0.05, 1.0)
-        kc_groups = (kc.reshape(8, -1).amax(dim=1) * 3.2).clamp(0.05, 1.0)
-        mbon_norm = ((logits - logits.min()) / (logits.max() - logits.min() + 1e-6)).clamp(0.05, 1.0)
-        neural_24 = torch.cat([pn_vis, kc_groups, mbon_norm[:8]]).cpu().tolist()
-        return action_id, neural_24
+        return action_id, self._readout(pn, kc, raw_mbon)
+
+    def _encode(self, pn):
+        kc_raw = torch.relu(self.W_pn_kc @ pn)
+        kc = torch.zeros_like(kc_raw)
+        top_values, top_idx = torch.topk(kc_raw, self.k_active)
+        kc[top_idx] = top_values
+        return kc / (torch.linalg.vector_norm(kc) + 1e-6)
+
+    @staticmethod
+    def _readout(pn, kc, logits):
+        pn_vis = (pn.reshape(8, 3).amax(dim=1) * 1.15).clamp(0.12, 1.0)
+        kc_groups = (kc.reshape(8, -1).amax(dim=1) * 5.2).clamp(0.10, 1.0)
+        mbon_norm = ((logits - logits.min()) / (logits.max() - logits.min() + 1e-6)).clamp(0.10, 1.0)
+        return torch.cat([pn_vis, kc_groups, mbon_norm[:8]]).cpu().tolist()
+
+    def commit(self, action_id: int):
+        """動作確實送出後才寫入 eligibility（獨立版一般連戰使用）。"""
+        kc = getattr(self, "last_kc", None)
+        if kc is None:
+            return
+        self.eligibility *= 0.72
+        self.eligibility[int(action_id)] += kc
+        self.steps += 1
+
+    def activity(self, pn: np.ndarray) -> list:
+        """不抽樣、不記錄的純讀出，供儀表板顯示非決策畫面的真實神經活化。"""
+        with torch.no_grad():
+            pn = torch.as_tensor(pn, dtype=torch.float32, device=self.device)
+            kc = self._encode(pn)
+            return self._readout(pn, kc, self.W_kc_mbon @ kc)
 
     def learn(self, reward: float, lr: float = 0.045):
         self.W_kc_mbon += lr * float(np.clip(reward, -2.0, 2.0)) * self.eligibility
@@ -585,7 +659,45 @@ class FlyPopulationManager:
 # =========================
 # 4. 畫面感知（YOLO + 商店 OCR）與動作執行
 # =========================
-def push_flylock(action_code: str, action_label: str, neural_24: list, hp, gold, gen: int, fly_id: int, *, controlling=False, lobby_buttons=None):
+def extract_yolo_detections(res, input_size=YOLO_INPUT_SIZE, frame_for_teams=None, team_corrector=None):
+    """解析 YOLO 偵測框；保留 dets 的 3-tuple 格式，同時產出歸一化外框供 FLYLOCK 同步繪製。"""
+    dets = {
+        "augment_card": [], "carousel_unit": [], "enemy_unit": [],
+        "item_component": [], "my_unit": [], "loot_orb": [],
+    }
+    raw_records = []
+    for b in res.boxes:
+        name = res.names[int(b.cls[0])]
+        if name in dets:
+            x1, y1, x2, y2 = b.xyxy[0].tolist()
+            conf = float(b.conf[0])
+            cx = ((x1 + x2) * 0.5) / input_size
+            cy = ((y1 + y2) * 0.5) / input_size
+            entry = (cx, cy, conf)
+            dets[name].append(entry)
+            raw_records.append((x1 / input_size, y1 / input_size, x2 / input_size, y2 / input_size, name, conf, entry))
+
+    if frame_for_teams is not None and team_corrector is not None:
+        team_corrector(frame_for_teams, dets)
+
+    my_ids = {id(item) for item in dets["my_unit"]}
+    enemy_ids = {id(item) for item in dets["enemy_unit"]}
+    norm_boxes = []
+    for x1_n, y1_n, x2_n, y2_n, name, conf, entry in raw_records:
+        final_name = name
+        if name in ("my_unit", "enemy_unit"):
+            if id(entry) in my_ids:
+                final_name = "my_unit"
+            elif id(entry) in enemy_ids:
+                final_name = "enemy_unit"
+        norm_boxes.append([round(x1_n, 4), round(y1_n, 4), round(x2_n, 4), round(y2_n, 4), final_name, round(conf, 3)])
+    counts = {k: len(v) for k, v in dets.items() if v}
+    return dets, norm_boxes, counts
+
+
+def push_flylock(action_code: str, action_label: str, neural_24: list, hp, gold, gen: int, fly_id: int,
+                 *, controlling=False, lobby_buttons=None, capture_region=None, boxes=None, detections=None,
+                 yolo_loaded=True):
     payload = {
         "action": action_code,
         "action_label": action_label,
@@ -596,7 +708,19 @@ def push_flylock(action_code: str, action_label: str, neural_24: list, hp, gold,
         "fly_id": int(fly_id),
         "controlling": controlling,
         "lobby_buttons": lobby_buttons or {},
+        "yolo_loaded": bool(yolo_loaded),
     }
+    if capture_region is not None:
+        payload["capture_region"] = {
+            "left": int(capture_region["left"]),
+            "top": int(capture_region["top"]),
+            "width": int(capture_region["width"]),
+            "height": int(capture_region["height"]),
+        }
+    if boxes is not None:
+        payload["boxes"] = boxes
+    if detections is not None:
+        payload["detections"] = detections
 
     def _send():
         try:
@@ -611,14 +735,16 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold):
     h, w = frame_bgr.shape[:2]
     shop_names = [""] * 5
 
+    sc = _ocr_scale(w)
+
     def crop(x1, y1, x2, y2):
         area = frame_bgr[int(y1 * h):int(y2 * h), int(x1 * w):int(x2 * w)]
-        return cv2.resize(area, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        return cv2.resize(area, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
 
     # 現有 1280×720 原始圖是等比例縮放自 2K；文字位於每格底端。
     for i in range(5):
         left = 0.250 + 0.105 * i
-        shop_names[i] = normalize(extract_ocr_text(ocr_engine, crop(left, 0.965, left + 0.078, 0.999)))
+        shop_names[i] = normalize(extract_ocr_text(ocr_engine, crop(left, 0.958, left + 0.082, 0.999)))
 
     gold_text = extract_ocr_text(ocr_engine, crop(0.493, 0.812, 0.519, 0.851)).strip()
     gold = int(gold_text) if gold_text.isdecimal() and int(gold_text) <= 999 else prev_gold
@@ -630,7 +756,7 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold):
         points = box.reshape(-1, 2)
         center_x = points[:, 0].mean()
         height = np.ptp(points[:, 1])
-        if text.isdigit() and 0 <= int(text) <= 100 and score >= 0.70 and center_x < hp_area.shape[1] * 0.80 and height >= h * 0.018 * 2:
+        if text.isdigit() and 0 <= int(text) <= 100 and score >= 0.70 and center_x < hp_area.shape[1] * 0.80 and height >= h * 0.018 * sc:
             hp_candidates.append(int(text))
     hp = hp_candidates[0] if len(hp_candidates) == 1 else prev_hp
 
@@ -646,37 +772,41 @@ def execute_action(action_code: str, dets: dict, mon_left: int, mon_top: int, sc
     shop_xs = [0.302, 0.407, 0.512, 0.617, 0.722]
     if action_code.startswith("SHOP_"):
         idx = int(action_code.split("_")[1]) - 1
-        return move_and_click(*to_xy(shop_xs[idx], 0.905),guard=guard)
+        return bool(move_and_click(*to_xy(shop_xs[idx], 0.905), guard=guard))
     elif action_code == "D_REROLL":
-        return tap_key("d")
+        return bool(guard() and tap_key("d"))
     elif action_code == "F_LEVEL":
-        return tap_key("f")
+        return bool(guard() and tap_key("f"))
     elif action_code == "AUGMENT" and dets["augment_card"]:
         best = max(dets["augment_card"], key=lambda b: b[2])
-        return move_and_click(*to_xy(best[0], best[1]),guard=guard)
+        return bool(move_and_click(*to_xy(best[0], best[1]), guard=guard))
     elif action_code == "CAROUSEL" and dets["carousel_unit"]:
         best = max(dets["carousel_unit"], key=lambda b: b[2])
-        move_and_click(*to_xy(best[0], best[1]), right=True)
+        return bool(move_and_click(*to_xy(best[0], best[1]), right=True, guard=guard))
     elif action_code == "LOOT_ORB" and dets["loot_orb"]:
         best = max(dets["loot_orb"], key=lambda b: b[2])
-        move_and_click(*to_xy(best[0], best[1]), right=True)
+        return bool(move_and_click(*to_xy(best[0], best[1]), right=True, guard=guard))
     elif action_code == "POSITION" and dets["my_unit"]:
         unit = random.choice(dets["my_unit"])
         tx = random.uniform(0.32, 0.66)
         ty = random.uniform(0.48, 0.68)
-        drag_unit(*to_xy(unit[0], unit[1]), *to_xy(tx, ty))
+        return bool(drag_unit(*to_xy(unit[0], unit[1]), *to_xy(tx, ty), guard=guard))
     elif action_code == "SCOUT":
-        tap_key(random.choice(["1", "3"]))
+        if not guard() or not tap_key(random.choice(["1", "3"])):
+            return False
         time.sleep(0.45)
-        tap_key("space")
+        return bool(guard() and tap_key("space"))
     elif action_code == "BENCH":
         user32.SetCursorPos(*to_xy(random.uniform(0.24, 0.68), 0.755))
         time.sleep(0.05)
-        tap_key("w")
+        return bool(guard() and tap_key("w"))
     elif action_code == "SELL":
         user32.SetCursorPos(*to_xy(0.68, 0.755))
         time.sleep(0.05)
-        tap_key("e")
+        return bool(guard() and tap_key("e"))
+    elif action_code == "WAIT":
+        return True
+    return False
 
 
 def streak_value(frame,engine):
@@ -692,7 +822,24 @@ def streak_value(frame,engine):
     return int(raw)*(1 if win>loss else -1) if raw.isdecimal() and int(raw)<=30 else 0
 
 
-def match_choices(valid, coach, stage, used, gold, hp, shop_names, dets, streak=0):
+def filter_shop_slots_for_match(valid, coach, shop_names, gold, savings, board_plan):
+    """套用一般連戰商店規則：滿席時允許直接購買可觸發三合一升星的同名棋。"""
+    for slot, name in enumerate(shop_names):
+        merge_buy = board_plan.can_merge_buy(name)
+        full_blocked = (board_plan.blocked or board_plan.capacity >= 9) and not merge_buy
+        off_target = board_plan.capacity >= 6 and board_plan.targets and name not in board_plan.targets and not merge_buy
+        if (not gold or name not in board_plan.stats or board_plan.stats[name]["cost"] > gold - savings
+                or full_blocked or off_target):
+            valid[slot] = 0
+        else:
+            coach[slot] += .5 * board_plan.priority(name)
+    if any(valid[i] and (name in board_plan.targets or board_plan.can_merge_buy(name)) for i, name in enumerate(shop_names)):
+        for i, name in enumerate(shop_names):
+            if name not in board_plan.targets and not board_plan.can_merge_buy(name):
+                valid[i] = 0
+
+
+def match_choices(valid, coach, stage, used, gold, hp, shop_names, dets, streak=0, *, allow_multi_roll=False):
     """單場接管只開放可辨識的操作，每回合限制花費與重試。"""
     choices = np.zeros_like(valid)
     choices[ACT_IDX["WAIT"]] = 1
@@ -713,9 +860,13 @@ def match_choices(valid, coach, stage, used, gold, hp, shop_names, dets, streak=
             if name and ACTIONS[i][0] not in used:
                 choices[i] = valid[i]
                 coach[i] += .6
-    if gold >= reserve + 4 and used.count("F_LEVEL") < (5 if gold >= 70 else 2 if gold >= 50 else 1):
+    tempo_level = stage in ("2-1", "2-5", "3-2", "4-1", "4-2") and streak >= 0 and gold >= reserve + 4
+    panic_level = stage.startswith(("2-", "3-")) and hp is not None and hp <= 30 and gold >= 12
+    rich_level = gold >= max(reserve, 50) + 4
+    if (rich_level or tempo_level or panic_level) and used.count("F_LEVEL") < (5 if gold >= 70 else 2 if gold >= 54 else 1):
         choices[ACT_IDX["F_LEVEL"]] = 1
-    if gold>=reserve+2 and (gold >= 52 or (hp is not None and hp < 30 and gold >= 4)) and "D_REROLL" not in used:
+    roll_limit = (6 if (hp is not None and hp <= 30) else 3 if gold >= 60 else 2 if gold >= 52 else 1) if allow_multi_roll else 1
+    if gold>=reserve+2 and (gold >= 52 or (hp is not None and hp < 30 and gold >= 4)) and used.count("D_REROLL") < roll_limit:
         choices[ACT_IDX["D_REROLL"]] = 1
     return choices
 
@@ -733,6 +884,7 @@ def main():
     parser.add_argument("--wait-opening", action="store_true", help="僅等待手動進入第一階段，限一場")
     parser.add_argument("--image", type=Path, help="離線單張截圖測試（不操作、不學習）")
     parser.add_argument("--baseline", action="store_true", help="忽略攻略，使用純基準族群")
+    parser.add_argument("--legacy-brain", action="store_true", help="停用統一評分＋離線果蠅指揮官，改回舊規則模式")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     args = parser.parse_args()
     recycle = None
@@ -777,6 +929,28 @@ def main():
     meta_guard = ChokoMetaGuard(None if args.baseline else META_FILE)
     pop = FlyPopulationManager(pop_dir=meta_guard.pop_dir, meta_version=meta_guard.meta_version, pop_size=4, device=device)
     queue_mgr = AutoQueueManager()
+    learner = NormalSessionLearner(pop) if session else None
+    last_pn = None
+    hp, gold = None, None
+    last_capture_region = None
+    last_yolo_boxes = []
+    last_det_counts = {}
+
+    live_bridge = None
+
+    def pulse(ctrl=False):
+        # 非決策畫面也以目前果蠅／指揮官的真實網路讀出，FLYLOCK 腦部不再全黑。
+        if live_bridge is not None and live_bridge.commander is not None:
+            return live_bridge.pulse(gold=gold, hp=hp, stage=previous_stage or "")
+        return pop.active_fly.activity(resting_pn(last_pn, hp, gold, controlling=ctrl))
+
+    def emit_flylock(action_code, action_label, neural_24, hp_val, gold_val, *, controlling=False, lobby_buttons=None):
+        push_flylock(
+            action_code, action_label, neural_24, hp_val, gold_val, pop.gen, pop.current_idx + 1,
+            controlling=controlling, lobby_buttons=lobby_buttons,
+            capture_region=last_capture_region, boxes=last_yolo_boxes, detections=last_det_counts,
+            yolo_loaded=True,
+        )
 
     if args.image:
         print(f"[運算] YOLO 與果蠅大腦：{device}")
@@ -785,6 +959,7 @@ def main():
             parser.error(f"無法開啟截圖：{args.image}")
         model_frame = cv2.resize(frame, (YOLO_INPUT_SIZE, YOLO_INPUT_SIZE))
         result = yolo.predict(model_frame, imgsz=640, conf=0.32, device=device, verbose=False)[0]
+        _, img_boxes, img_counts = extract_yolo_detections(result, YOLO_INPUT_SIZE)
         names, hp, gold = parse_shop_and_hud(frame, ocr_engine, None, None)
         print(f"[離線測試] YOLO：{[result.names[int(box.cls[0])] for box in result.boxes]}")
         print(f"[離線測試] 商店：{names} | HP：{hp} | 金幣：{gold}")
@@ -794,7 +969,8 @@ def main():
         valid = np.zeros(15, dtype=np.float32)
         valid[ACT_IDX["WAIT"]] = 1.0
         _, neural = pop.active_fly.forward(pn, valid, np.zeros(15), record=False)
-        push_flylock("WAIT", "IDLE", neural, hp, gold, pop.gen, pop.current_idx + 1)
+        push_flylock("WAIT", "IDLE", neural, hp, gold, pop.gen, pop.current_idx + 1,
+                     boxes=img_boxes, detections=img_counts, yolo_loaded=True)
         time.sleep(0.5)
         return
 
@@ -821,7 +997,6 @@ def main():
     control_enabled = False
     auto_queue_enabled = False
     key_state = {}
-    hp, gold = None, None
     last_shop_hits = [0.0] * 5
     shop_names = [""] * 5
     step_count = 0
@@ -866,12 +1041,16 @@ def main():
                     return
 
     if playing:
-        from tft_board import canonical, correct_teams, BoardPlan, get_level, roster, preparation, has_space, find_anvil, anvil_choice
+        from tft_board import canonical, correct_teams, BoardPlan, get_level, roster, preparation, has_space, find_anvil, anvil_choice, bench_slot
         from tft_orbs import OrbDetector, crossing, coins
+        if not args.legacy_brain:
+            from tft_live_bridge import LiveCommanderBridge
+            live_bridge = LiveCommanderBridge(BASE_DIR)
         board_plan = BoardPlan(args.play_match)
-        print(f"[配裝] 本版可用模型資料共 {len(board_plan.guide.cards)} 位棋子")
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
         orb_tries = {}
+        orb_ignore = []
+        orb_stuck = {}
         anvil_pending = False
         opening_hits = 0
         if args.wait_opening:
@@ -888,8 +1067,13 @@ def main():
 
             # 快捷鍵偵測
             if quit_requested.is_set() or key_pressed_once(VK_F9, key_state):
-                if dirty:
+                if learner and learner.active:
+                    learner.abort()
+                if dirty or (learner and learner.dirty):
                     pop.save_all()
+                    dirty = False
+                    if learner:
+                        learner.dirty = False
                 print("\n[系統] 安全結束。")
                 break
             if not locked and key_pressed_once(VK_F6, key_state):
@@ -928,7 +1112,7 @@ def main():
                         break
                     if hwnd!=args.play_match or window_kind!="tft":
                         session.last = None
-                        push_flylock("WAIT","切出暫停，等待 TFT",[0.0]*24,None,None,pop.gen,pop.current_idx+1)
+                        emit_flylock("WAIT","切出暫停，等待 TFT",pulse(),None,None)
                         time.sleep(.5)
                         continue
                     if interrupted.is_set():
@@ -949,7 +1133,7 @@ def main():
                                 opening = match_stage(snapshot,ocr_engine)
                         opening_hits = opening_hits+1 if opening and opening.startswith("1-") else 0
                         if opening_hits < 2:
-                            push_flylock("WAIT","等待手動進入新對局",[0.0]*24,None,None,pop.gen,pop.current_idx+1)
+                            emit_flylock("WAIT","等待手動進入新對局",pulse(),None,None)
                             time.sleep(.75)
                             continue
                         last_hud = time.monotonic()
@@ -959,7 +1143,7 @@ def main():
                         started.set()
                         print("[單場] 已連接指定 TFT 視窗，等待回合辨識")
                     elif time.monotonic() < last_hud + 60:
-                        push_flylock("WAIT", "等待本場 TFT 回到前景", [0.0] * 24, None, None, pop.gen, pop.current_idx + 1)
+                        emit_flylock("WAIT", "等待本場 TFT 回到前景", pulse(), None, None)
                         time.sleep(.4)
                         continue
                 if playing and not session and interrupted.is_set() and not stopped.is_set():
@@ -985,11 +1169,13 @@ def main():
                     trial.clear()
                     print("[觀察鎖定] 視窗變更或測試逾時")
                 if window_kind is None:
-                    push_flylock("WAIT", "等待遊戲視窗", [0.0] * 24, None, None, pop.gen, pop.current_idx + 1)
+                    emit_flylock("WAIT", "等待遊戲視窗", pulse(), None, None)
                     time.sleep(1)
                     continue
                 if window_kind == "tft":
                     bounds = client_bounds(hwnd)
+                    if bounds:
+                        last_capture_region = bounds
                     observation = observe_client(sct, hwnd, ocr_engine)
                     if observation is None:
                         if not session:
@@ -997,14 +1183,26 @@ def main():
                         trial.clear()
                         time.sleep(.25)
                         continue
-                    stage, frame, region = observation
+                    stage, frame, region, end_rank = observation
                     if not stage:
+                        last_yolo_boxes = []
+                        last_det_counts = {}
                         page, buttons = frame, region
                         if session:
+                            if learner and end_rank:
+                                learner.report(end_rank)
+                            waiting_rank = bool(learner and learner.awaiting_rank(page, time.monotonic()))
                             def menu_safe():
                                 return (playing and not stopped.is_set() and not interrupted.is_set()
                                         and bounds and bounds==client_bounds(hwnd) and tft_window_foreground(mon,hwnd)=="tft")
-                            action = session.arm(page,buttons,bounds,time.monotonic()) if menu_safe() else None
+                            if waiting_rank:
+                                session.last = None
+                                action = None
+                            elif page == "未辨識" and not buttons:
+                                # 2K 戰績頁偶發漏讀為「未辨識」時不重置防抖，避免永遠點不到「再來一場」
+                                action = None
+                            else:
+                                action = session.arm(page,buttons,bounds,time.monotonic()) if menu_safe() else None
                             if action:
                                 label,x,y = action
                                 if move_and_click(bounds["left"]+x,bounds["top"]+y,guard=menu_safe):
@@ -1012,7 +1210,8 @@ def main():
                                     print(f"[一般連戰] {page} 已送出 {label} ({x},{y})")
                                 else:
                                     session.until = time.monotonic()+10
-                            push_flylock("WAIT",page,[0.0]*24,None,None,pop.gen,pop.current_idx+1,
+                            label_text = f"{page}（確認名次中）" if waiting_rank else page
+                            emit_flylock("WAIT",label_text,pulse(playing),None,None,
                                          controlling=playing,lobby_buttons=buttons)
                             time.sleep(.28 if buttons else .52)
                             continue
@@ -1024,10 +1223,10 @@ def main():
                             meta_guard.reset_match()
                             hp, gold = None, None
                             previous_stage = None
-                        push_flylock("WAIT", page, [0.0] * 24, None, None, pop.gen, pop.current_idx + 1,
-                                     lobby_buttons=buttons)
+                        emit_flylock("WAIT", page, pulse(), None, None, lobby_buttons=buttons)
                         time.sleep(1.5)
                         continue
+                    last_capture_region = region
                     mon_left, mon_top = region["left"], region["top"]
                     scr_w, scr_h = region["width"], region["height"]
                     if session:
@@ -1041,6 +1240,7 @@ def main():
                                 continue
                             session.state,session.games = "match",1
                             resumed_stage = args.resume_stage
+                            learner.begin(1, stage, resumed=True)
                             args.resume_stage = None
                             print(f"[一般連戰] 已接回先前一般場 {stage}")
                         status = session.stage(stage)
@@ -1053,13 +1253,19 @@ def main():
                                     recycle=RecycleTrial(recycle.path)
                                 else:
                                     recycle.state="stop"
-                            resumed_stage = None
+                            mid_attach = not stage.startswith("1-")
+                            resumed_stage = stage if mid_attach else None
                             previous_stage = hp = gold = None
                             used.clear()
                             board_plan = BoardPlan(hwnd)
+                            orb_ignore.clear()
+                            orb_stuck.clear()
+                            if live_bridge is not None:
+                                live_bridge.reset_match()
                             meta_guard.reset_match()
                             anvil_pending = False
-                            print(f"[一般連戰] 第 {session.games} 場開始，回合 {stage}")
+                            learner.begin(session.games, stage, resumed=mid_attach)
+                            print(f"[一般連戰] 第 {session.games} 場開始，回合 {stage}{'（中途自動接管）' if mid_attach else ''}")
                     if previous_stage and stage < previous_stage:
                         if session:
                             time.sleep(.2)
@@ -1071,6 +1277,9 @@ def main():
                         carousel_heading = None
                         if playing:
                             orb_tries.clear()
+                            board_plan.merge_failed.clear()
+                            if live_bridge is not None:
+                                live_bridge.on_stage_change(stage, hp)
                     if resumed_stage and resumed_stage!=stage:
                         resumed_stage = None
                     last_hud = time.monotonic()
@@ -1088,6 +1297,9 @@ def main():
                                 return [],stamp
                             small = cv2.resize(raw_frame,(YOLO_INPUT_SIZE,YOLO_INPUT_SIZE),interpolation=cv2.INTER_AREA)
                             result = yolo.predict(small,imgsz=640,conf=.32,device=device,verbose=False)[0]
+                            _, last_yolo_boxes[:], c_counts = extract_yolo_detections(result, YOLO_INPUT_SIZE)
+                            last_det_counts.clear()
+                            last_det_counts.update(c_counts)
                             return ring_units(result, YOLO_INPUT_SIZE), stamp
 
                         before, first = carousel_sample()
@@ -1101,15 +1313,16 @@ def main():
                         if on_ring(player) and "RELEASED" not in used:
                             used.append("RELEASED")
                             print(f"[選秀] {stage} 已離開出生區")
-                        if ("RELEASED" in used and "PICK_DONE" not in used and
-                                "CAROUSEL" in used and contact(player,before)):
-                            used.append("PICK_DONE")
-                            print(f"[選秀] {stage} 已接近棋子，停止追選")
-                        if "RELEASED" in used and "PICK_DONE" not in used and "CAROUSEL" in used and carousel_heading is not None and now:
+                        if ("RELEASED" in used and "CAROUSEL" in used and contact(player,before)
+                                and second - last_carousel < 1.2):
+                            carousel_heading = None
+                            last_carousel = time.monotonic() + 0.9
+                            print(f"[選秀] {stage} 接近棋子，暫停確認是否已拿到（未拿到將追下一顆）")
+                        if "RELEASED" in used and "CAROUSEL" in used and carousel_heading is not None and now:
                             from tft_carousel import angle,delta
                             if min(abs(delta(angle(u),carousel_heading)) for u in now)>.56:
-                                used.append("PICK_DONE")
-                                print("[選秀] 目標消失，停止追選")
+                                carousel_heading = None
+                                print("[選秀] 原目標已消失或被搶，改鎖定下一顆棋子")
                         label = "選秀追蹤"
                         released = "RELEASED" in used
                         if (pick and second-last_carousel>=(.42 if released else 1.65)
@@ -1130,8 +1343,8 @@ def main():
                                 print(f"[選秀] {stage} 執行=CAROUSEL 右鍵=({px},{py}) 信心={target[2]:.2f} 已解鎖={released} 第{used.count('CAROUSEL' if released else 'APPROACH')}次")
                         if label == "選秀追蹤":
                             print(f"[選秀] {stage} 追蹤候選={len(before)}/{len(now)} 間隔={second-first:.2f}s")
-                        push_flylock("CAROUSEL" if label=="選秀移動" else "WAIT",stage+" "+label,
-                                     [0.0]*24,hp,None,pop.gen,pop.current_idx+1,controlling=not stopped.is_set())
+                        emit_flylock("CAROUSEL" if label=="選秀移動" else "WAIT",stage+" "+label,
+                                     pulse(not stopped.is_set()),hp,None,controlling=not stopped.is_set())
                         time.sleep(.15)
                         continue
                     if (playing and not shop_open and not anvil_pending and "AUGMENT" in used
@@ -1152,19 +1365,19 @@ def main():
                                     print(f"[鐵砧] 候選={cards} 已選={name}")
                                     time.sleep(.65)
                                     continue
-                            push_flylock("WAIT", "鐵砧：等待選擇裝備", [0.0]*24, hp,gold,pop.gen,pop.current_idx+1)
+                            emit_flylock("WAIT", "鐵砧：等待選擇裝備", pulse(playing), hp, gold, controlling=playing)
                             time.sleep(.5)
                             continue
                         print(f"[鐵砧] 商店已恢復，發出選擇={anvil_pending=='clicked'}")
                         anvil_pending = False
-                    if playing and not stopped.is_set() and (shop_open or stage=="1-2"):
+                    if playing and not stopped.is_set() and (shop_open or stage.startswith("1-") or stage.endswith("-7")):
                         original = frame
                         frame = canonical(original)
                         def screen(x,y):
                             return mon_left+round(x*scr_w/1920),mon_top+round(y*scr_h/1057)
                         def safe():
                             return (not stopped.is_set() and not interrupted.is_set() and client_bounds(hwnd) == region and
-                                    time.monotonic() < min(stop_at, last_hud + 8))
+                                    time.monotonic() < min(stop_at, last_hud + 25))
 
                         def current():
                             return canonical(cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR))
@@ -1173,8 +1386,7 @@ def main():
                             return abs(p[0]-q[0]) < .026 and abs(p[1]-q[1]) < .046
 
                         def indicate(code, label):
-                            push_flylock(code, stage+" "+label, [0.0]*24, hp, gold,
-                                         pop.gen, pop.current_idx+1, controlling=True)
+                            emit_flylock(code, stage+" "+label, pulse(True), hp, gold, controlling=True)
 
                         board, bench = roster(frame)
                         home = board_plan.observe(frame,stage)
@@ -1197,7 +1409,17 @@ def main():
                             if safe() and preparation(detail):
                                 move_and_click(*screen(955,235),guard=safe)
                             location = "場上詳情" if field else "候補詳情"
-                            print(f"[{location}] {stage} x={x} 棋名={name} 右欄差異={cv2.absdiff(detail[32:812,1390:],before[32:812,1390:]).mean():.1f}")
+                            panel_diff = float(cv2.absdiff(detail[32:812,1390:],before[32:812,1390:]).mean())
+                            print(f"[{location}] {stage} x={x} 棋名={name} 右欄差異={panel_diff:.1f}")
+                            if not name and not verify_only and safe():
+                                if field:
+                                    miss_key = (round(x / 40), round((y - 48) / 40))
+                                    board_plan.board_unknown_misses[miss_key] = board_plan.board_unknown_misses.get(miss_key, 0) + 1
+                                else:
+                                    bslot = bench_slot(x)
+                                    board_plan.bench_unknown_misses[bslot] = board_plan.bench_unknown_misses.get(bslot, 0) + 1
+                                    if panel_diff < 5.0:
+                                        board_plan.ghost_bench_slots.add(bslot)
                             if name and safe():
                                 if verify_only:
                                     return name
@@ -1214,30 +1436,93 @@ def main():
                                         else:
                                             board_plan.held.pop(name,None)
                                 return name
-                        anvil = find_anvil(frame) if shop_open and stage!=resumed_stage and "ANVIL" not in used and not board_plan.collapsed(bench) else None
-                        if anvil and safe() and find_anvil(current()) == anvil and safe():
-                            ax,ay = anvil
+                        def _sell_bench_anvil(ax, ay, reason):
                             indicate("SELL", "開啟鐵砧")
-                            user32.SetCursorPos(*screen(ax,ay))
-                            time.sleep(.15)
+                            user32.SetCursorPos(*screen(ax, ay))
+                            time.sleep(.16)
                             cursor = wintypes.POINT()
                             user32.GetCursorPos(ctypes.byref(cursor))
-                            if safe() and (cursor.x,cursor.y)==screen(ax,ay):
-                                used.append("ANVIL")
-                                tap_key("e")
-                                print(f"[鐵砧] {stage} 雙重確認 {anvil} 已送出 E")
-                                anvil_pending = True
-                                time.sleep(1)
-                                continue
-                        # 1-2 是己方開局野怪回合，當時還沒有商店。其餘回合要求己方備戰。
+                            if not safe() or (cursor.x, cursor.y) != screen(ax, ay):
+                                return False, False
+                            used.append("ANVIL")
+                            tap_key("e")
+                            time.sleep(.80)
+                            opened = False
+                            if safe():
+                                chk = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
+                                opened = (not shop_visible(chk, ocr_engine)) or bool(anvil_choice(chk, ocr_engine, board_plan.guide))
+                            print(f"[鐵砧] {stage} {reason} ({ax},{ay}) 已送出 E 開啟確認={opened}")
+                            return True, opened
+
+                        if shop_open and stage!=resumed_stage and used.count("ANVIL") < 3 and not board_plan.collapsed(bench) and safe():
+                            anvil = find_anvil(frame)
+                            anvil2 = find_anvil(current()) if (anvil and safe()) else None
+                            if anvil and anvil2 and abs(anvil[0]-anvil2[0]) <= 18 and abs(anvil[1]-anvil2[1]) <= 18:
+                                sent_a, opened_a = _sell_bench_anvil(anvil2[0], anvil2[1], "範本確認")
+                                if sent_a:
+                                    if opened_a:
+                                        anvil_pending = True
+                                    continue
+                            elif used.count("ANVIL_PROBE") < 2 and (hp is None or hp > 30):
+                                probe_list = board_plan.anvil_probe_slots(frame, bench, stage)
+                                if probe_list:
+                                    slot_i, px, py = probe_list[0]
+                                    used.append("ANVIL_PROBE")
+                                    board_plan.anvil_probed[slot_i] = stage
+                                    before_p = current()
+                                    if safe():
+                                        user32.SetCursorPos(*screen(px, py))
+                                        time.sleep(.30)
+                                    if safe():
+                                        hover_p = current()
+                                        y1, y2 = max(0, py - 390), min(1057, py - 10)
+                                        x1, x2 = max(0, px - 260), min(1920, px + 260)
+                                        ok_a, title_a = False, ""
+                                        if cv2.absdiff(hover_p[y1:y2, x1:x2], before_p[y1:y2, x1:x2]).mean() > 5.5:
+                                            rows_a = read_ocr(ocr_engine, hover_p[y1:y2, x1:x2])
+                                            ok_a, title_a = board_plan.is_anvil_tooltip(rows_a)
+                                        if not ok_a and safe():
+                                            # 若懸停未跳出提示，補右鍵讀右側詳情欄（英雄會被排除並自動記名）
+                                            if move_and_click(*screen(px, py), right=True, guard=safe):
+                                                time.sleep(.28)
+                                                if safe():
+                                                    det_p = current()
+                                                    if cv2.absdiff(det_p[32:812, 1390:1920], before_p[32:812, 1390:1920]).mean() > 9.0:
+                                                        cname = board_plan.inspect_name(before_p, det_p, ocr_engine)
+                                                        if cname:
+                                                            board_plan.known[px] = cname
+                                                        else:
+                                                            rows_r = read_ocr(ocr_engine, det_p[32:812, 1390:1920])
+                                                            ok_a, title_a = board_plan.is_anvil_tooltip(rows_r)
+                                                    if safe() and preparation(det_p):
+                                                        move_and_click(*screen(955, 235), guard=safe)
+                                        if ok_a and safe():
+                                            sent_a, opened_a = _sell_bench_anvil(px, py, f"自動偵測[{title_a}]")
+                                            if sent_a and opened_a:
+                                                anvil_pending = True
+                                                board_plan.anvil_probed.pop(slot_i, None)
+                                            continue
+                                        if safe():
+                                            user32.SetCursorPos(*screen(955, 235))
+                                        continue
+                        # 野怪回合（1-x 與 x-7）必為己方場地，無需強制要求備戰席有棋才撿錢／晶球。
                         def can_collect(img):
-                            return stage=="1-2" or (home and preparation(img) and not board_plan.collapsed(roster(img)[1]))
+                            if stage.startswith("1-") or stage.endswith("-7"):
+                                return True
+                            return home and preparation(img) and not board_plan.collapsed(roster(img)[1])
                         loot = []
                         transferring = board_plan.recovery or (recycle and recycle.state not in ("search","stop","done"))
-                        if not transferring and can_collect(frame) and used.count("LOOT_ORB")<7:
-                            loot.extend(("金幣",p,coins) for p in coins(frame))
+                        is_pve_stage = stage.startswith("1-") or stage.endswith("-7")
+                        orb_cap = 7 if is_pve_stage else 3
+                        if not transferring and can_collect(frame) and used.count("LOOT_ORB") < orb_cap:
+                            loot.extend(("金幣",p,coins) for p in coins(frame) if not any(near(ig, p) for ig in orb_ignore))
                             if orbs:
-                                loot.extend(("晶球",p,orbs.find) for p in orbs.find(frame))
+                                min_sim = 0.0 if is_pve_stage else 0.62
+                                loot.extend(
+                                    ("晶球",p,orbs.find)
+                                    for p in orbs.find(frame)
+                                    if p[2] >= min_sim and not any(near(ig, p) for ig in orb_ignore)
+                                )
                         moved = False
                         for kind,ball,detect in loot:
                             key = next((p for p in orb_tries if p[2]==kind and near(p,ball)), (*ball[:2],kind))
@@ -1292,6 +1577,12 @@ def main():
                                             gain = before_gold is not None and balance is not None and balance>before_gold
                                             print(f"[金幣] {stage} 餘額 {before_gold}→{balance} 增加確認={gain}")
                                         orb_tries[key] = 2
+                                elif not missing and kind in ("晶球", "金幣") and orb_tries.get(key, 0) >= 2 and not board_plan.blocked:
+                                    sk = next((p for p in orb_stuck if near(p, ball)), ball[:2])
+                                    orb_stuck[sk] = orb_stuck.get(sk, 0) + 1
+                                    if orb_stuck[sk] >= 2:
+                                        orb_ignore.append(ball[:2])
+                                        print(f"[晶球] {stage} 連續多回合未消失，將 ({x},{y}) 加入本場假目標略過名單")
                             break
                         else:
                             if shop_open and stage!=resumed_stage and home and bench and safe():
@@ -1336,61 +1627,158 @@ def main():
                                                 time.sleep(.18)
                                     if job.run(board_plan,stage,frame,used,inspect_slot,current,ready,handoff,sell_holder,tooltip):
                                         continue
-                                plan = board_plan.plan(frame, level, used)
+                                _core_now = meta_guard.comps[meta_guard.locked_idx]["core"] if meta_guard.locked_idx is not None else ()
+                                def _pick_board_plan(img):
+                                    if live_bridge is not None:
+                                        return live_bridge.choose_board_plan(
+                                            board_plan, img, level, used,
+                                            stage=stage, hp=hp, gold=gold,
+                                            core_names=_core_now, shop_names=shop_names,
+                                        )
+                                    return board_plan.plan(img, level, used, allow_swap=True)
+                                # 上棋前優先認名，避免未知棋亂擺角落或上重複棋
+                                if level and len(board) < level and has_space(frame) and used.count("INSPECT") < 2 and safe():
+                                    pre_unknown = board_plan.next_inspection(bench, stage)
+                                    if pre_unknown:
+                                        ux, uy = pre_unknown
+                                        used.append("INSPECT")
+                                        inspect_slot(ux, uy + 48)
+                                        continue
+                                plan = _pick_board_plan(frame)
                                 print(f"[備戰] 等級={level} 已上場={len(board)} 候補={len(bench)} 裝備={list(board_plan.items(frame))} 血條={bench}")
                                 if plan and plan[0]=="EQUIP" and recycle and not recycle.equipped_only and recycle.state=="search" and not stage.startswith(("4-","5-","6-","7-")):
                                     plan=None
                                 if plan and safe():
                                     fresh = current()
-                                    if plan != board_plan.plan(fresh,level,used) or not safe():
+                                    if plan != _pick_board_plan(fresh) or not safe():
                                         continue
                                     code,(x,y),(tx,ty),key = plan
-                                    label = {"BENCH":"上棋", "POSITION":"調整站位", "EQUIP":"分配裝備"}[code]
-                                    indicate(code if code!="EQUIP" else "WAIT", label)
+                                    label = {"BENCH":"上棋", "POSITION":"調整站位", "EQUIP":"分配裝備", "SWAP":"替換核心上陣"}[code]
+                                    indicate({"BENCH":"BENCH", "POSITION":"POSITION", "SWAP":"POSITION"}.get(code, "WAIT"), label)
                                     used.append(code)
                                     drag_unit(*screen(x,y),*screen(tx,ty),guard=safe)
                                     time.sleep(.65)
-                                    ok = safe() and board_plan.verify(plan,current())
+                                    after_act = current() if safe() else None
+                                    if code == "SWAP" and after_act is not None:
+                                        def _patch_diff(cx, cy):
+                                            x1, x2 = max(0, int(cx) - 24), min(1920, int(cx) + 24)
+                                            y1, y2 = max(0, int(cy) - 42), min(1057, int(cy) + 12)
+                                            return float(cv2.absdiff(fresh[y1:y2, x1:x2], after_act[y1:y2, x1:x2]).mean())
+                                        if _patch_diff(x, y) > 10.0 and _patch_diff(tx, ty) > 10.0:
+                                            ok = board_plan.verify(plan, after_act)
+                                        else:
+                                            board_plan.swap_failed.add((bench_slot(key[1]), round(key[0][0] / 40), round(key[0][1] / 40)))
+                                            ok = False
+                                    else:
+                                        ok = after_act is not None and board_plan.verify(plan, after_act)
+                                        if code == "BENCH" and not ok:
+                                            board_plan.bench_failed_slots.add(bench_slot(int(x)))
                                     print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                     continue
-                                if recycle and recycle.state=="search" and "FIELD_INFO" not in used and safe():
-                                    unscanned = [p for p in board if p not in board_plan.roles]
-                                    if unscanned:
-                                        prefer_back = any(k==1 for k,_ in board_plan.components(frame))
-                                        x,y = unscanned[-1 if prefer_back else 0]
+                                if used.count("SPECIAL_EQUIP") < 4 and board and preparation(frame) and not board_plan.collapsed(bench) and safe():
+                                    special_acted = False
+                                    for sy, (sx, sy_c), ssig in board_plan.special_item_slots(frame):
+                                        if not safe():
+                                            break
+                                        sinfo = board_plan.lookup_special_cache(ssig)
+                                        if sinfo is None:
+                                            if used.count("SPECIAL_SCAN") >= 3:
+                                                continue
+                                            used.append("SPECIAL_SCAN")
+                                            user32.SetCursorPos(*screen(sx, sy_c))
+                                            time.sleep(.38)
+                                            if not safe():
+                                                break
+                                            tip_frame = current()
+                                            user32.SetCursorPos(*screen(955, 235))
+                                            time.sleep(.14)
+                                            tip_crop = tip_frame[max(0, sy - 220):min(1057, sy + 180), 52:640]
+                                            ocr_rows = read_ocr(ocr_engine, tip_crop) if tip_crop.size else []
+                                            sinfo = board_plan.classify_special_tooltip(ocr_rows)
+                                            board_plan.remember_special(ssig, sinfo)
+                                            print(f"[特殊道具] {stage} 格y={sy} 類型={sinfo['kind']} 名稱={sinfo['name']} 定位={sinfo['role']}")
+                                            special_acted = True
+                                            break
+                                        if sinfo["kind"] == "anvil":
+                                            indicate("SELL", f"開啟{sinfo['name']}")
+                                            used.append("SPECIAL_EQUIP")
+                                            if move_and_click(*screen(sx, sy_c), guard=safe):
+                                                time.sleep(.75)
+                                                anvil_pending = True
+                                                print(f"[鐵砧] {stage} 裝備欄左鍵開啟 {sinfo['name']} y={sy}")
+                                                special_acted = True
+                                                break
+                                        if sinfo["kind"] not in ("equip", "boost"):
+                                            continue
+                                        tried_targets = {t for (fy, t) in board_plan.special_failed if fy == sy}
+                                        target_u = board_plan.pick_special_target(sinfo, board, exclude=tried_targets)
+                                        if target_u is None:
+                                            continue
+                                        tx, ty = target_u
+                                        before_tile = current()[sy - 15:sy + 15, 17:47]
+                                        indicate("WAIT", f"穿戴{sinfo['name']}")
+                                        used.append("SPECIAL_EQUIP")
+                                        drag_unit(*screen(sx, sy_c), *screen(tx, ty + 48), guard=safe)
+                                        time.sleep(.62)
+                                        ok_sp = False
+                                        if safe():
+                                            after_sp = current()
+                                            after_tile = after_sp[sy - 15:sy + 15, 17:47]
+                                            ok_sp = bool(after_tile.std() < 34 or cv2.absdiff(before_tile, after_tile).mean() > 8.5)
+                                            if ok_sp and sinfo["kind"] == "equip":
+                                                board_plan.itemized.add(target_u)
+                                            elif not ok_sp:
+                                                board_plan.special_failed.add((sy, target_u))
+                                        print(f"[特殊道具] {stage} 穿戴 {sinfo['name']}({sinfo['role']}) -> {board_plan.roles.get(target_u, target_u)} 成功={ok_sp}")
+                                        special_acted = True
+                                        break
+                                    if special_acted:
+                                        continue
+                                _urgent_econ = (hp is not None and hp <= 30) or (gold is not None and gold >= 70)
+                                if not _urgent_econ and used.count("FIELD_INFO") < (1 if recycle and recycle.state=="search" else 2) and not board_plan.collapsed(bench) and safe():
+                                    if recycle and recycle.state=="search":
+                                        unscanned = [p for p in board if p not in board_plan.roles]
+                                        if unscanned:
+                                            prefer_back = any(k not in (2, 3, 7) for k,_ in board_plan.components(frame))
+                                            target_b = unscanned[-1 if prefer_back else 0]
+                                        else:
+                                            target_b = None
+                                    else:
+                                        target_b = board_plan.next_board_inspection(board, stage)
+                                    if target_b:
+                                        x,y = target_b
                                         used.append("FIELD_INFO")
                                         inspect_slot(x,y+48,True)
                                         continue
-                                if len(bench)>=(3 if recycle and recycle.state=="search" else 5) and used.count("INSPECT")<2 and safe():
+                                if len(bench)>=1 and used.count("INSPECT")<(4 if len(bench)>=8 else 2) and safe():
                                     unknown = board_plan.next_inspection(bench,stage)
                                     if unknown:
                                         x,y = unknown
                                         used.append("INSPECT")
                                         inspect_slot(x,y+48)
                                         continue
+                            elif shop_open and stage!=resumed_stage and home and board and preparation(frame) and not board_plan.collapsed(bench) and used.count("FIELD_INFO")<2 and safe():
+                                target_b = board_plan.next_board_inspection(board, stage)
+                                if target_b:
+                                    x,y = target_b
+                                    used.append("FIELD_INFO")
+                                    inspect_slot(x,y+48,True)
+                                    continue
                         if moved:
                             continue
                         frame = original
             if not stage:
+                last_capture_region = mon
                 raw = np.array(sct.grab(mon))
                 frame = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
             disp = cv2.resize(frame, (YOLO_INPUT_SIZE, YOLO_INPUT_SIZE), interpolation=cv2.INTER_AREA)
 
             res = yolo.predict(disp, imgsz=640, conf=0.32, device=device, verbose=False)[0]
-            dets = {
-                "augment_card": [], "carousel_unit": [], "enemy_unit": [],
-                "item_component": [], "my_unit": [], "loot_orb": [],
-            }
-            for b in res.boxes:
-                name = res.names[int(b.cls[0])]
-                if name in dets:
-                    x1, y1, x2, y2 = b.xyxy[0].tolist()
-                    cx = ((x1 + x2) * 0.5) / YOLO_INPUT_SIZE
-                    cy = ((y1 + y2) * 0.5) / YOLO_INPUT_SIZE
-                    dets[name].append((cx, cy, float(b.conf[0])))
-
-            if playing and stage:
-                correct_teams(canonical(frame),dets)
+            dets, last_yolo_boxes, last_det_counts = extract_yolo_detections(
+                res, YOLO_INPUT_SIZE,
+                frame_for_teams=canonical(frame) if (playing and stage) else None,
+                team_corrector=correct_teams if (playing and stage) else None,
+            )
             # 2. 自動續排與結算偵測
             has_game_objs = sum(len(v) for v in dets.values()) > 0
             foreground = tft_window_foreground(mon)
@@ -1424,8 +1812,9 @@ def main():
                     hp, gold = None, None
                     shop_names = [""] * 5
                     last_shop_hits = [0.0] * 5
-                    push_flylock("WAIT", "IDLE", [0.0] * 24, None, None, pop.gen, pop.current_idx + 1,
-                                 lobby_buttons=queue_mgr.buttons)
+                    last_yolo_boxes = []
+                    last_det_counts = {}
+                    emit_flylock("WAIT", "IDLE", pulse(), None, None, lobby_buttons=queue_mgr.buttons)
                     step_count += 1
                     time.sleep(1.5)
                     continue
@@ -1445,7 +1834,10 @@ def main():
                         print(f"[選秀] {stage} 未通過選秀介面確認，略過移動")
                 if playing and shop_open:
                     shop_names = board_plan.shop(shop_names)
-                last_shop_hits = meta_guard.match_shop(shop_names)
+                if learner and playing:
+                    learner.observe(stage, hp)
+                _owned_now = (list(board_plan.roles.values()) + list(board_plan.known.values())) if playing else None
+                last_shop_hits = meta_guard.match_shop(shop_names, owned_names=_owned_now, stage=stage)
             acting = control_enabled and foreground == "game" and not queue_mgr.in_lobby and (has_game_objs or any(shop_names))
             if acting:
                 queue_mgr.mark_match_started()
@@ -1465,7 +1857,7 @@ def main():
             pn[0:5] = last_shop_hits
             pn[5] = min(1.0, (gold or 0) / 50.0)
             pn[6] = (hp or 0) / 100.0
-            pn[7] = 1.0 if control_enabled else 0.25
+            pn[7] = 1.0 if (control_enabled or playing) else 0.25
             pn[8] = min(1.0, len(dets["my_unit"]) / 8.0)
             pn[9] = min(1.0, len(dets["enemy_unit"]) / 8.0)
             pn[10] = min(1.0, len(dets["carousel_unit"]) / 6.0)
@@ -1474,7 +1866,20 @@ def main():
             pn[13] = min(1.0, len(dets["loot_orb"]) / 4.0)
             pn[14] = 1.0 if gold is not None and gold >= 50 else 0.0
             pn[15] = 1.0 if gold is not None and gold >= 10 else 0.0
-            pn[16:24] = np.clip(np.random.normal(0.15, 0.05, size=8), 0.0, 1.0)
+            pn[16] = int(stage[0]) / 7.0 if stage and stage[0].isdigit() else 0.0
+            pn[17] = int(stage[2]) / 7.0 if stage and len(stage) >= 3 and stage[2].isdigit() else 0.0
+            pn[18] = 1.0 if meta_guard.locked_idx is not None else 0.0
+            pn[19] = min(1.0, board_plan.capacity / 9.0) if playing else 0.0
+            pn[20] = min(1.0, len(board_plan.roles) / 8.0) if playing else 0.0
+            _tc = {}
+            if playing:
+                for _c in board_plan.roles.values():
+                    for _t in board_plan.guide.traits_of(_c):
+                        _tc[_t] = _tc.get(_t, 0) + 1
+            pn[21] = min(1.0, sum(1 for _v in _tc.values() if _v >= 2) / 5.0)
+            pn[22] = 1.0 if (playing and any(board_plan.can_merge_buy(n) for n in shop_names if n)) else 0.0
+            pn[23] = 1.0 if (hp is not None and hp <= 35) else (0.5 if (hp is not None and hp <= 60) else 0.0)
+            last_pn = pn
 
             # 5. 動作合法遮罩與漸退式教練偏置
             valid = np.ones(len(ACTIONS), dtype=np.float32)
@@ -1520,41 +1925,136 @@ def main():
             if gold is None or gold > 20:
                 valid[ACT_IDX["SELL"]] = 0.0
 
-            # 6. 果蠅大腦前向決策
-            fly = pop.active_fly
+            # 6. 果蠅大腦／統一指揮官前向決策
             if playing and stage:
+                last_hud = time.monotonic()
+            fly = pop.active_fly
+            live_decision = None
+            if playing and stage:
+                if live_bridge is not None:
+                    live_bridge.on_stage_change(stage, hp)
                 streak = streak_value(frame,ocr_engine) if shop_open and gold else 0
-                valid = match_choices(valid, coach, stage, used, gold, hp, shop_names, dets,streak)
+                valid = match_choices(valid, coach, stage, used, gold, hp, shop_names, dets, streak, allow_multi_roll=True)
                 if meta_guard.locked_idx is not None:
                     board_plan.guide.choose(meta_guard.comps[meta_guard.locked_idx]["name"])
-                if valid[ACT_IDX["AUGMENT"]] and board_plan.guide.augments:
-                    cards = dets["augment_card"]
+                if valid[ACT_IDX["AUGMENT"]]:
+                    cards = sorted(dets["augment_card"], key=lambda b: b[0])
                     labels = []
                     for cx,cy,_ in cards:
                         crop = frame[int(max(.08,cy-.21)*scr_h):int(min(.76,cy+.22)*scr_h),
                                      int((cx-.094)*scr_w):int((cx+.094)*scr_w)]
-                        words = [normalize(t) for t,_,p in read_ocr(ocr_engine,crop) if p>.78]
-                        labels.append(next((word for word in words if board_plan.guide.augment(stage,[word])==0),""))
-                    preferred = board_plan.guide.augment(stage,labels)
+                        if crop.size and scr_w < 2400:
+                            crop = cv2.resize(crop, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+                        words = [normalize(t) for t,_,p in read_ocr(ocr_engine,crop) if p>.45]
+                        hit_word = next((word for word in words if board_plan.guide.augment(stage,[word],fallback=True)==0),"")
+                        labels.append(hit_word or (words[0] if words else ""))
+                    reroll_slots = [
+                        i for i in board_plan.guide.augment_reroll_slots(stage, labels)
+                        if i < len(cards) and f"AUG_REROLL_{i}" not in used
+                    ]
+                    if reroll_slots and len(cards) >= 2 and not stopped.is_set() and not interrupted.is_set() and client_bounds(hwnd) == region:
+                        ri = reroll_slots[0]
+                        rx_n, ry_n, _ = cards[ri]
+                        btn_x = mon_left + int(rx_n * scr_w)
+                        btn_y = mon_top + int(min(0.835, max(0.775, ry_n + 0.305)) * scr_h)
+                        used.append(f"AUG_REROLL_{ri}")
+                        if move_and_click(btn_x, btn_y, guard=lambda: client_bounds(hwnd) == region and not interrupted.is_set() and not stopped.is_set()):
+                            print(f"[海克斯] 重抽第 {ri + 1} 格({stage}) 原卡={labels[ri]!r} 點擊=({btn_x - mon_left},{btn_y - mon_top})")
+                            time.sleep(.55)
+                            continue
+                    preferred = board_plan.guide.augment(stage,labels,fallback=True)
                     if preferred is not None:
                         dets["augment_card"] = [cards[preferred]]
-                        print(f"[海克斯] 攻略匹配 {labels[preferred]}")
+                        print(f"[海克斯] 攻略匹配({stage}) 候選={labels} -> 已選={labels[preferred]}")
+                    else:
+                        print(f"[海克斯] 未命中攻略表({stage}) 原始讀字={labels}")
                 if shop_open:
-                    board_plan.targets = set(meta_guard.comps[meta_guard.locked_idx]["keywords"]) if meta_guard.locked_idx is not None else set()
+                    if meta_guard.locked_idx is not None:
+                        from tft_strategy import clean as _clean_name
+                        _raw_kws = {_clean_name(k) for k in meta_guard.comps[meta_guard.locked_idx]["keywords"]}
+                        board_plan.targets = {k for k in board_plan.stats if _clean_name(k) in _raw_kws}
+                        _core_kws = meta_guard.comps[meta_guard.locked_idx]["core"]
+                    else:
+                        board_plan.targets = set()
+                        _core_kws = ()
+                if shop_open and board_plan.bad_shop>=3:
+                    emit_flylock("WAIT","商店文字受遮擋，暫停消費",pulse(playing),hp,gold,controlling=playing)
+                    time.sleep(.45)
+                    continue
+                if shop_open and live_bridge is not None and not valid[ACT_IDX["AUGMENT"]]:
+                    canon_now = canonical(frame)
+                    cur_board, cur_bench = roster(canon_now)
+                    cur_lv = get_level(canon_now, ocr_engine)
+                    safe_lv_now = live_bridge.sync_level(cur_lv, len(cur_board))
+                    has_open_now = has_space(canon_now)
+                    in_prep_now = bool(
+                        cur_board
+                        and not board_plan.collapsed(cur_bench)
+                    )
+                    blocked_orb = bool("FULL_ORB" in used and orbs and any(not any(near(ig, p) for ig in orb_ignore) for p in orbs.find(canon_now)))
+                    allow_sell = bool(in_prep_now and stage != resumed_stage and safe() and (not recycle or recycle.state in ("stop", "done", "search")))
+                    live_decision = live_bridge.decide_economy(
+                        board_plan, canon_now, shop_names, gold, cur_lv, used,
+                        board_positions=cur_board, bench_positions=cur_bench,
+                        stage=stage, hp=hp, streak=streak,
+                        core_names=_core_kws, shop_hits=last_shop_hits,
+                        blocked_orb=blocked_orb, allow_sell=allow_sell,
+                        in_prep=in_prep_now,
+                        board_full_ui=(not has_open_now),
+                    )
+                    if stage == resumed_stage:
+                        live_decision = None
+                    elif live_decision.sell_target is not None and safe():
+                        sx, sy, sname, sreason = live_decision.sell_target
+                        if inspect_slot(sx, sy) != sname or not safe():
+                            used.append("SELL_MISS")
+                            live_bridge.sell_failed_slots.add(bench_slot(sx))
+                            print(f"[賣出] {sname} 本格身分無法重認，略過本格（{sreason}）")
+                            continue
+                        time.sleep(.15)
+                        if not safe() or match_stage(current(), ocr_engine) != stage or not safe():
+                            continue
+                        user32.SetCursorPos(*screen(sx, sy))
+                        time.sleep(.16)
+                        cursor = wintypes.POINT()
+                        user32.GetCursorPos(ctypes.byref(cursor))
+                        before_sale = current() if safe() else None
+                        before_bench_len = len(roster(before_sale)[1]) if before_sale is not None else 0
+                        if (before_sale is not None and (cursor.x, cursor.y) == screen(sx, sy)
+                                and any(bench_slot(u) == bench_slot(sx) for u, _ in roster(before_sale)[1]) and safe()):
+                            used.append("SELL")
+                            tap_key("e")
+                            time.sleep(.5)
+                            if safe():
+                                after = current()
+                                board_plan.observe(after)
+                                exp_len = max(0, before_bench_len - 1)
+                                freed = board_plan.verify_sale(after, sx, expected_len=exp_len)
+                                if freed:
+                                    time.sleep(.35)
+                                    freed = safe() and board_plan.verify_sale(current(), sx, expected_len=exp_len)
+                                print(f"[賣出][指揮官] {sname} 空位確認={freed} 原因={sreason}")
+                                if freed:
+                                    if safe():
+                                        from tft_recycle import RecycleTrial
+                                        refreshed = current()
+                                        changes = board_plan.returned_slots(before_sale, refreshed)
+                                        if changes:
+                                            board_plan.recovery = RecycleTrial.from_sale(board_plan, inspect_slot.panel, before_sale, refreshed)
+                                        print(f"[賣出] 裝備欄新增候選格={changes}")
+                                    board_plan.blocked = False
+                                    board_plan.known.pop(sx, None)
+                                    if blocked_orb:
+                                        orb_tries.clear()
+                                        used[:] = [k for k in used if k not in ("LOOT_ORB", "FULL_ORB")]
+                        # SELL 驗證收尾防落空
+                        continue
+                elif shop_open:
                     savings = bank_reserve(stage,gold,hp,streak)
-                    for slot,name in enumerate(shop_names):
-                        if (not gold or name not in board_plan.stats or board_plan.stats[name]["cost"]>gold-savings or board_plan.blocked or
-                                board_plan.capacity>=9 or (board_plan.capacity>=6 and board_plan.targets and name not in board_plan.targets)):
-                            valid[slot] = 0
-                        else:
-                            coach[slot] += .5*board_plan.priority(name)
-                    if any(valid[i] and name in board_plan.targets for i,name in enumerate(shop_names)):
-                        for i,name in enumerate(shop_names):
-                            if name not in board_plan.targets:
-                                valid[i]=0
+                    filter_shop_slots_for_match(valid, coach, shop_names, gold, savings, board_plan)
                     if board_plan.blocked:
                         valid[ACT_IDX["D_REROLL"]]=0
-                    if (stage!=resumed_stage and board_plan.capacity>=9 and "SELL" not in used and safe()
+                    if (stage!=resumed_stage and board_plan.capacity>=9 and not any(valid[:5]) and "SELL" not in used and safe()
                             and (not recycle or recycle.state in ("stop","done","search"))):
                         blocked_orb = bool("FULL_ORB" in used and orbs and orbs.find(canonical(frame)))
                         budget = max(0,(gold or 0)-savings)
@@ -1599,10 +2099,6 @@ def main():
                                             orb_tries.clear()
                                             used[:] = [k for k in used if k not in ("LOOT_ORB","FULL_ORB")]
                                 continue
-                if shop_open and board_plan.bad_shop>=3:
-                    push_flylock("WAIT","商店文字受遮擋，暫停消費",[0.0]*24,hp,gold,pop.gen,pop.current_idx+1)
-                    time.sleep(.45)
-                    continue
                 if resumed_stage==stage:
                     # 無法復原舊程序已執行次數，接回的同一回合不重複花費。
                     valid[:ACT_IDX["AUGMENT"]] = 0
@@ -1615,8 +2111,16 @@ def main():
                 else:
                     valid[:] = 0
                     valid[ACT_IDX["F_LEVEL"]] = 1
-            act_id, neural_24 = fly.forward(pn, valid, coach, eps=0.12 if acting else 0.08, record=acting)
-            act_code, act_label = ACTIONS[act_id]
+            if live_decision is not None and not testing:
+                act_code = live_decision.act_code
+                act_id = ACT_IDX[act_code]
+                act_label = ACTIONS[act_id][1]
+                neural_24 = live_decision.neural_24
+                if act_code != "WAIT":
+                    print(f"[指揮官] {stage} {live_decision.summary}")
+            else:
+                act_id, neural_24 = fly.forward(pn, valid, coach, eps=0.12 if acting else 0.08, record=acting)
+                act_code, act_label = ACTIONS[act_id]
             if (testing or playing) and stage and act_code != "WAIT" and hwnd == (args.test_match or args.play_match) and client_bounds(hwnd) == region:
                 # 推論期間可能換回合或開啟遮罩，送出前再比較回合、金幣、商店三個區域。
                 recent = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
@@ -1627,20 +2131,27 @@ def main():
                                  (int(.25*scr_w), int(.965*scr_h), int(.76*scr_w), scr_h),
                                  (int(.15*scr_w), int(.86*scr_h), int(.206*scr_w), int(.92*scr_h))))
                 if not stable and playing and shop_open and act_code!="AUGMENT":
-                    # 商店閃光、升等提示動畫可能導致像素變動。再以文字核對。
-                    if (match_stage(recent,ocr_engine)==stage and shop_visible(recent,ocr_engine)
-                            and read_balance(recent,ocr_engine)==gold):
-                        current_names,_,_ = parse_shop_and_hud(recent,ocr_engine,None,None)
-                        stable = board_plan.shop(current_names)==shop_names and any(shop_names)
+                    # F_LEVEL / D_REROLL 不依賴商店像素穩定；SHOP 僅核對目標格
+                    st_now = match_stage(recent, ocr_engine)
+                    if st_now == stage and shop_visible(recent, ocr_engine):
+                        if act_code in ("F_LEVEL", "D_REROLL"):
+                            stable = True
+                        else:
+                            bal_now = read_balance(recent, ocr_engine)
+                            if bal_now is None or bal_now == gold:
+                                slot_chk = int(act_code[-1]) - 1
+                                current_names, _, _ = parse_shop_and_hud(recent, ocr_engine, None, None)
+                                mapped_now = board_plan.shop(current_names)
+                                stable = bool(shop_names[slot_chk]) and mapped_now[slot_chk] == shop_names[slot_chk]
                 if playing and act_code=="AUGMENT":
                     stable = False
                     if not shop_open and stage==match_stage(recent,ocr_engine) and not shop_visible(recent,ocr_engine):
                         aug = cv2.resize(recent,(512,512),interpolation=cv2.INTER_AREA)
-                        check = yolo.predict(aug,imgsz=640,conf=.6,device=device,verbose=False)[0]
+                        check = yolo.predict(aug,imgsz=640,conf=.38,device=device,verbose=False)[0]
                         cards = [b.xywh[0].tolist() for b in check.boxes if check.names[int(b.cls[0])]=="augment_card"]
                         cx,cy,_ = max(dets["augment_card"],key=lambda b:b[2])
                         stable = len(cards)>=2 and any(abs(x/512-cx)<.035 and abs(y/512-cy)<.05 for x,y,_,_ in cards)
-                if stable and time.monotonic() < (min(stop_at, last_hud+8) if playing else deadline) and tft_window_foreground(mon) == "tft":
+                if stable and time.monotonic() < (min(stop_at, last_hud+25) if playing else deadline) and tft_window_foreground(mon) == "tft":
                     if key_pressed_once(VK_F9, key_state):
                         break
                     if client_bounds(hwnd)!=region:
@@ -1651,7 +2162,7 @@ def main():
                             continue
                     else:
                         trial.pop(0)
-                    push_flylock(act_code, act_label, neural_24, hp, gold, pop.gen, pop.current_idx + 1, controlling=True)
+                    emit_flylock(act_code, act_label, neural_24, hp, gold, controlling=True)
                     if interrupted.is_set():
                         continue
                     if client_bounds(hwnd) != region or stopped.is_set():
@@ -1667,8 +2178,10 @@ def main():
                         continue
                     if playing:
                         used.append(act_code)
+                        if learner:
+                            learner.commit(act_id)
                         print(f"[單場] {stage} 執行={act_code} HP={hp} 金幣={gold} 商店={shop_names} 本回合={used}")
-                        time.sleep(.55)
+                        time.sleep(.20 if act_code == "F_LEVEL" else .35)
                         if not stopped.is_set() and not interrupted.is_set() and client_bounds(hwnd)==region:
                             after = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
                             if match_stage(after,ocr_engine)==stage:
@@ -1682,11 +2195,19 @@ def main():
                                         ok = ok and not names[slot]
                                         if ok:
                                             board_plan.bought(canonical(frame),canonical(after),shop_names[slot])
+                                            if last_shop_hits[slot] > 0.5 or shop_names[slot] in board_plan.targets:
+                                                pop.active_fly.guide_hits += 1
                                         else:
+                                            if live_bridge is not None:
+                                                live_bridge.failed_shop_slots.add(slot)
+                                            if board_plan.capacity >= 9 or board_plan.blocked:
+                                                board_plan.merge_failed.add(shop_names[slot])
                                             board_plan.blocked = True
                                             board_plan.free_reads = 0
                                     elif act_code=="D_REROLL":
                                         ok = ok and names!=shop_names
+                                        if ok and live_bridge is not None:
+                                            live_bridge.failed_shop_slots.clear()
                                     print(f"[驗證] {act_code} 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity}")
                         continue
                     time.sleep(.65)
@@ -1706,6 +2227,8 @@ def main():
                     if not trial:
                         print("[觀察鎖定] 測試結束，停用輸入")
                     continue
+                elif playing:
+                    print(f"[略過] {stage} {act_code} 未通過送出檢查 (stable={stable}, dt={time.monotonic()-last_hud:.1f}s, fg={tft_window_foreground(mon)})")
             if stage:
                 print(f"[對局] {stage} HP={hp} 金幣={gold} 商店={shop_names} 建議={act_code}")
 
@@ -1731,7 +2254,7 @@ def main():
             # 8. 推送真實神經放電與動作給 FLYLOCK 儀表板
             if playing:
                 act_code, act_label = "WAIT", f"{stage} 等待"
-            push_flylock(act_code, act_label, neural_24, hp, gold, pop.gen, pop.current_idx + 1, controlling=acting or playing)
+            emit_flylock(act_code, act_label, neural_24, hp, gold, controlling=acting or playing)
 
             det_summary = " ".join(f"{k}:{len(v)}" for k, v in dets.items() if len(v) > 0) or "無物件"
             mode_tag = "LIVE" if control_enabled or playing else "觀察"
@@ -1746,7 +2269,13 @@ def main():
                 pop.save_all()
 
             dt = time.time() - t0
-            time.sleep(max(0.08, (.65 if playing else 1.35) - dt))
+            time.sleep(max(0.04, (.28 if playing else 1.35) - dt))
+
+        if learner and learner.active:
+            learner.abort()
+        if dirty or (learner and learner.dirty):
+            pop.save_all()
+            print("[演化] 已儲存族群權重")
 
 
 if __name__ == "__main__":

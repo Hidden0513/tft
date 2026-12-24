@@ -78,3 +78,49 @@ class StrategyTest(unittest.TestCase):
         self.assertTrue(plan.blocked)
         plan.observe(frame)
         self.assertFalse(plan.blocked)
+
+    def test_sync_choko_meta_tier_sort_and_guard_tiebreak(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import sync_choko_meta
+        import pc_tft_fly_v3_yolo as main
+
+        mock_data = {
+            "schema": "choko-lab/site@1",
+            "patch": {"set": 19},
+            "times": {"dataUpdatedAt": "2026-12-24T00:00:00Z", "dataStatus": "正式服 19.2"},
+            "gamedata": {"champions": [
+                {"key": "A", "zh": "伊莉絲", "nameStatus": "verified"},
+                {"key": "B", "zh": "布郎姆", "nameStatus": "verified"},
+                {"key": "C", "zh": "姬亞娜", "nameStatus": "verified"},
+            ]},
+            "comps": [
+                {"id": "c1", "name": "C陣", "status": "ready", "tier": "C", "statsMeta": {"version": "19.2"},
+                 "core": ["A", "B"], "boards": {"lv8": {"status": "ok", "units": [{"key": "A"}, {"key": "B"}]}}},
+                {"id": "b1", "name": "B陣", "status": "ready", "tier": "B", "statsMeta": {"version": "19.2"},
+                 "core": ["A", "B"], "boards": {"lv8": {"status": "ok", "units": [{"key": "A"}, {"key": "B"}]}}},
+                {"id": "s1", "name": "S陣", "status": "ready", "tier": "S", "statsMeta": {"version": "19.2"},
+                 "core": ["A", "B"], "boards": {"lv8": {"status": "ok", "units": [{"key": "A"}, {"key": "B"}]}}},
+                {"id": "a1", "name": "A陣", "status": "ready", "tier": "A", "statsMeta": {"version": "19.2"},
+                 "core": ["A", "B"], "boards": {"lv8": {"status": "ok", "units": [{"key": "A"}, {"key": "B"}]}}},
+            ],
+        }
+        out, _ = sync_choko_meta.convert(mock_data)
+        self.assertEqual([c["tier"] for c in out["comps"]], ["S", "A", "B", "C"])
+
+        # 即使讀入未排序的外部 meta，ChokoMetaGuard 同分仍應鎖定較高階陣容
+        unsorted_meta = {
+            "meta_version": "test-unsorted",
+            "comps": [
+                {"name": "B陣", "tier": "B", "core": ["伊莉絲", "布郎姆"], "flex": []},
+                {"name": "S陣", "tier": "S", "core": ["伊莉絲", "布郎姆"], "flex": []},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "meta.json"
+            p.write_text(json.dumps(unsorted_meta, ensure_ascii=False), encoding="utf-8")
+            guard = main.ChokoMetaGuard(p)
+            guard.match_shop(["伊莉絲", "布郎姆", "", "", ""])
+            self.assertEqual(guard.locked_idx, 1)
+            self.assertIn("[S]", guard.active_comp_name)

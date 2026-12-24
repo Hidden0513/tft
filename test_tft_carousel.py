@@ -19,7 +19,6 @@ class CarouselTests(unittest.TestCase):
         self.assertFalse(on_ring(None))
         self.assertTrue(on_ring((.5,.587)))
 
-    @unittest.skipUnless((Path(__file__).parent/"tft_yolo_dataset/raw_images/tft_0081_manual.jpg").exists(),"需本機選秀截圖")
     def test_release_and_contact(self):
         folder = Path(__file__).parent / "tft_yolo_dataset/raw_images"
         spawn = tactician(cv2.imread(str(folder/"tft_0081_manual.jpg")))
@@ -30,7 +29,6 @@ class CarouselTests(unittest.TestCase):
         self.assertTrue(contact((.5,.54),[at(math.pi/2)]))
         self.assertFalse(contact(None,[at(math.pi/2)]))
 
-    @unittest.skipUnless((Path(__file__).parent/"tft_yolo_dataset/raw_images/tft_0081_manual.jpg").exists(),"需本機選秀截圖")
     def test_frame(self):
         raw = Path(__file__).parent / "tft_yolo_dataset/raw_images/tft_0081_manual.jpg"
         frame = cv2.imread(str(raw))

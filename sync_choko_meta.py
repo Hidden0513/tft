@@ -10,6 +10,13 @@ import requests
 
 BASE_DIR = Path(__file__).resolve().parent
 SOURCE_URL = "https://www.chokomkp.com/data/s19/site-data.json"
+TIER_ORDER = {"S": 0, "A": 1, "B": 2, "C": 3}
+
+
+def _atomic_write_text(path: Path, content: str):
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(content, encoding="utf-8")
+    temp.replace(path)
 
 
 def convert(data):
@@ -60,6 +67,7 @@ def convert(data):
         comps.append(dict(name=comp["name"], tier=comp["tier"], core=core[:12], flex=flex[:max(0, 12 - len(core))]))
     if not comps:
         raise ValueError("沒有符合條件的已評級陣容，停止寫入")
+    comps.sort(key=lambda comp: TIER_ORDER.get(comp["tier"], 9))
     digest = hashlib.sha256(json.dumps(comps, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12]
     return {
         "meta_version": f"choko-s19-{patch}-{update}-{digest}",
@@ -72,25 +80,22 @@ def convert(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-json", type=Path, help="使用既有來源快照，省略時下載最新版")
-    parser.add_argument("--save-source", type=Path, help="將已驗證的原始資料另存於本機，供訓練使用")
+    parser.add_argument("--source-output", type=Path, default=BASE_DIR / "choko_s19_source.json",
+                        help="下載最新資料時同步更新完整攻略來源檔")
     parser.add_argument("--output", type=Path, default=BASE_DIR / "choko_meta.json")
     args = parser.parse_args()
+    raw_source = None
     if args.source_json:
         data = json.loads(args.source_json.read_bytes())
     else:
         response = requests.get(SOURCE_URL, timeout=30)
         response.raise_for_status()
+        raw_source = response.text
         data = response.json()
     output, skipped = convert(data)
-    if args.save_source:
-        if args.save_source.resolve()==args.output.resolve():
-            parser.error("原始資料與分組攻略不可使用同一路徑")
-        snapshot=args.save_source.with_suffix(".tmp")
-        snapshot.write_text(json.dumps(data,ensure_ascii=False),encoding="utf8")
-        snapshot.replace(args.save_source)
-    temp = args.output.with_suffix(".tmp")
-    temp.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temp.replace(args.output)
+    if raw_source is not None and args.source_output:
+        _atomic_write_text(args.source_output, raw_source)
+    _atomic_write_text(args.output, json.dumps(output, ensure_ascii=False, indent=2) + "\n")
     print(f"版本：{output['meta_version']}｜陣容：{len(output['comps'])}")
     print(f"略過：{dict(skipped)}｜輸出：{args.output}")
 

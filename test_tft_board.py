@@ -104,7 +104,6 @@ class BoardTest(unittest.TestCase):
         item,_ = anvil_choice(self.frame,lambda _: (components,None))
         self.assertEqual(item[0],"反曲弓")
 
-    @unittest.skipUnless((ROOT/"orb_examples.npz").exists(), "需本機晶球訓練樣本")
     def test_orbs(self):
         with np.load(ROOT / "orb_examples.npz") as data:
             points = [(621,165),(988,180),(1308,507),(702,550)]
@@ -115,6 +114,81 @@ class BoardTest(unittest.TestCase):
         for x,y in points:
             self.assertTrue(any(abs(u*1920-x)<10 and abs(v*1057-y)<10 for u,v,_ in hits))
         self.assertFalse(preparation(self.frame))
+
+    def test_full_front_row_still_places_backline_and_overflow(self):
+        # 填滿前排全部 7 格（y=390 < 475）
+        frame = np.full((1057, 1920, 3), 65, np.uint8)
+        for x in (607, 722, 836, 957, 1080, 1195, 1305):
+            frame[388:393, x-31:x+31] = (0, 220, 0)
+        # 亮起缺人口藍燈 + 候補第 1 格
+        for x in (918, 1060):
+            frame[240:288, x:x+25] = (245, 145, 60)
+        frame[706:711, 377:439] = (0, 220, 0)
+        plan = BoardPlan(0)
+        # 遠程候補：前排全滿時仍應正常上後排（y=635）
+        plan.known[408] = "法洛士"
+        act_ranged = plan.plan(frame, 8, [])
+        self.assertIsNotNone(act_ranged)
+        self.assertEqual(act_ranged[0], "BENCH")
+        self.assertEqual(act_ranged[2][1], 635)
+        # 近戰候補：前排全滿時應退至次列空位而非卡死
+        plan.known[408] = "伊莉絲"
+        act_melee = plan.plan(frame, 8, [])
+        self.assertIsNotNone(act_melee)
+        self.assertEqual(act_melee[0], "BENCH")
+        self.assertIn(act_melee[2][1], (480, 555, 635))
+
+    def test_fuzzy_shop_and_merge_buy(self):
+        import pc_tft_fly_v3_yolo as main
+        plan = BoardPlan(0)
+        self.assertEqual(
+            plan.shop(["維爾戈", "妮可", "卡特趣娜", "睿娜妲格萊斯", "1RIXZNKURO"]),
+            ["維爾戈", "妮可", "卡特蓮娜", "睿娜妲．格萊斯克", ""],
+        )
+        # 2 字英雄不做模糊容錯，避免混淆相近字
+        self.assertEqual(plan.shop(["洛可", "艾可", "", "", ""]), ["", "", "", "", ""])
+        # 滿席三合一判斷
+        plan.capacity = 9
+        plan.blocked = True
+        plan.targets = {"婕莉"}
+        plan.known = {408: "布郎姆"}
+        self.assertFalse(plan.can_merge_buy("布郎姆"))
+        plan.roles[(957, 412)] = "布郎姆"
+        self.assertTrue(plan.can_merge_buy("布郎姆"))
+        valid = np.ones(15, np.float32)
+        coach = np.zeros(15, np.float32)
+        main.filter_shop_slots_for_match(valid, coach, ["布郎姆", "婕莉", "", "", ""], 30, 10, plan)
+        self.assertEqual(valid[0], 1.0)  # 滿席仍允許買第 3 張合成
+        self.assertEqual(valid[1], 0.0)  # 滿席無三合一之牌仍封鎖
+        plan.merge_failed.add("布郎姆")
+        self.assertFalse(plan.can_merge_buy("布郎姆"))
+
+    def test_all_eight_components_and_dynamic_recipes(self):
+        import cv2
+        plan = BoardPlan(0)
+        self.assertGreaterEqual(len(plan.recipes), 36)
+        frame = np.zeros((1057, 1920, 3), np.uint8)
+        rows = (277, 330, 383, 436, 489, 542, 595, 647, 700, 753)
+        # 第 1 格放拆卸器(0)、第 2..9 格放 8 種基礎組件(1..8)、第 10 格放干擾項(9)
+        for slot_y, ref_idx in zip(rows, (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)):
+            tile = cv2.resize(plan.refs[ref_idx].reshape(6, 6, 3).astype(np.uint8), (30, 30), interpolation=cv2.INTER_NEAREST)
+            frame[slot_y-15:slot_y+15, 17:47] = tile
+        found = [k for k, _ in plan.components(frame)]
+        self.assertEqual(found, [1, 2, 3, 4, 5, 6, 7, 8])
+
+        # 驗證 36 件成裝動態合成（無盡之刃 4+8、藍Buff 6+6、黑魔禁書 5+7）
+        board = [(957, 410), (957, 580)]
+        for parts, expect_item in (
+            ([(4, (32, 277)), (8, (32, 330))], "無盡之刃"),
+            ([(6, (32, 277)), (6, (32, 330))], "藍Buff"),
+            ([(5, (32, 277)), (7, (32, 330))], "黑魔禁書"),
+        ):
+            p = BoardPlan(0)
+            p.components = lambda _, pts=parts: pts
+            act = p.equip(frame, board)
+            self.assertIsNotNone(act)
+            self.assertEqual(act[0], "EQUIP")
+            self.assertEqual(act[3][3], expect_item)
 
 
 if __name__ == "__main__":

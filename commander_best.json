@@ -1,0 +1,13 @@
+{
+  "out_path": "commander_best.npz",
+  "baseline_val_rank": 5.0,
+  "baseline_val_fitness": 1.554,
+  "champion_val_rank": 1.0,
+  "champion_val_fitness": 15.944,
+  "improved_vs_baseline": true,
+  "elapsed_sec": 787.58,
+  "pop_size": 20,
+  "generations": 12,
+  "games_per_eval": 8,
+  "val_games": 20
+}
