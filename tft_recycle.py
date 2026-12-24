@@ -81,7 +81,8 @@ def recipient_score(plan,name,kind):
     preferred="射手" if kind==1 else "坦克"
     if not fit and ranged!=(kind==1):
         return 0
-    return 30*fit+12*(preferred in role)+3*(name in plan.targets)+int(stats["cost"])
+    bonus = 6*plan.guide.learned_fit(ITEMS[kind],name,role)
+    return 30*fit+12*(preferred in role)+3*(name in plan.targets)+int(stats["cost"])+bonus
 
 
 def disposable(plan,name):

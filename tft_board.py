@@ -331,13 +331,21 @@ class BoardPlan:
             return
         pairs = ((3,2,True,"石像鬼磐核"),(1,1,False,"紅Buff"),(3,3,True,"刺藤胸甲"),
                  (2,2,True,"龍之爪"),(1,2,False,"海妖之怒"),(3,1,True,"泰坦的決意"))
-        for a,b,front,result in sorted(pairs,key=lambda t:-self.guide.fit(t[3])):
+        def learned(result,p):
+            name = self.roles.get(p)
+            return self.guide.learned_fit(result,name,self.labels.get(name,""))
+        def pair_priority(pair):
+            _,_,front,result = pair
+            return (self.guide.fit(result),
+                    max((learned(result,p) for p in board if (p[1]<475)==front),default=0))
+        for a,b,front,result in sorted(pairs,key=pair_priority,reverse=True):
             count = sum(kind==a for kind,_ in parts)
             if count<1 or sum(kind==b for kind,_ in parts)<1+(a==b) or self.failed.get(a,0)>=2:
                 continue
             targets = [p for p in board if (p[1]<475)==front]
             if targets:
                 x,y = max(sorted(targets),key=lambda p:(self.guide.fit(result,self.roles[p]) if p in self.roles else 0,
+                                                        learned(result,p),
                                                         ("坦克" if front else "射手") in self.labels.get(self.roles.get(p),""),
                                                         self.priority(self.roles.get(p))))
                 return "EQUIP",next(src for kind,src in parts if kind==a),(x,y+48),(a,b,count,result)

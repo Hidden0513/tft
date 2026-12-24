@@ -28,7 +28,28 @@ python -X utf8 pc_tft_fly_v3_yolo.py --device cuda --observe-only
 | `tft_auto_queue.py`、`tft_carousel.py`、`tft_orbs.py` | 大廳、選秀與拾取 |
 | `models/vision/best.pt` | 可攜版 YOLO 權重。優先使用本機 `runs/tft_yolo/weights/best.pt` |
 | `models/guide.json`、`choko_meta.json` | S19 對局所需資料與 30 套分組攻略 |
+| [棋子與推薦裝備](models/items/champions.csv) | 每個定位各列一行，含費用、射程、人口、羈絆代號與前三件推薦裝備 |
+| [配裝訓練報告](models/items/report.json) | 資料摘要、驗證組、基準分數與缺少資料的棋子 |
 
 攻略欄位取自[巧克力 S19 資料](https://www.chokomkp.com/data/s19/site-data.json)。如需重建，先執行 `python sync_choko_meta.py --save-source choko_s19_source.json`，再執行 `python export_guide.py`。來源內容可能更新，請保留要重現的快照。
 
 視覺模型使用 [Ultralytics](https://github.com/ultralytics/ultralytics) 與 [tft-fly v1](https://universe.roboflow.com/lanpas-workspace/tft-fly/dataset/1)。重新訓練需要將授權資料置於 `tft_yolo_dataset` 後執行 `python train_tft_yolo.py --device cuda`。原始截圖、完整資料集、個人日誌、第三方網站程式及本機套件不納入儲存庫。缺少本機截圖或晶球訓練樣本時，四項相關測試會跳過。
+
+## 配裝訓練與驗證
+
+直接執行代理會讀取已訓練的 `models/items/rankings.json`。陣容攻略優先，模型協助同分時選擇裝備和接手棋子。回收組件時仍須通過原本的接手條件。模型評估 36 件可合成裝備，目前畫面辨識與拖曳流程支援 3 種組件、6 種合成配方。表格的前三名各自評分，未評估三件一起穿戴的效果。
+
+S19 19.2 快照有 94 位棋子，其中 88 位有本版配裝資料。銳空只有 19.1 資料，法洛士、卡蜜兒、睿娜妲．格萊斯克、煞蜜拉與索娜只有模型推估。代理會略過這六位的模型分數。攻略時間或版本與模型不符時，代理會沿用原有規則。
+
+如需從完整攻略重新訓練，請在專案根目錄執行下列指令。原始快照的 SHA-256 記錄在訓練報告中。
+
+```powershell
+python -X utf8 sync_choko_meta.py --save-source choko_s19_source.json
+python -X utf8 export_guide.py
+python -X utf8 train_tft_items.py --device cuda
+python -X utf8 -m unittest discover
+```
+
+訓練使用棋子身分、費用、射程、人口、解鎖條件、羈絆與定位。依攻略的推薦、樣本量、排名與名次變化計算各裝備權重，去除同棋子同定位的重複分布。模型分數佔 65%，同棋子同定位的平均分布佔 35%。缺少該組資料時只採模型推估。驗證後以全部 672 筆樣本重新訓練並儲存 `weights.npz`。
+
+以陣容主力棋子分組，保留 10 組共 132 筆驗證，其他 540 筆用於訓練。其他位置的棋子可跨組出現。模型前三名含攻略權重最高裝備的比例為 70.45%，同棋子同定位平均法為 69.70%，相差一筆。這項測試衡量與攻略的一致性，尚未驗證對實戰勝率的影響。

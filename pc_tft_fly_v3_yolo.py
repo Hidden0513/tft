@@ -869,6 +869,7 @@ def main():
         from tft_board import canonical, correct_teams, BoardPlan, get_level, roster, preparation, has_space, find_anvil, anvil_choice
         from tft_orbs import OrbDetector, crossing, coins
         board_plan = BoardPlan(args.play_match)
+        print(f"[配裝] 本版可用模型資料共 {len(board_plan.guide.cards)} 位棋子")
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
         orb_tries = {}
         anvil_pending = False
