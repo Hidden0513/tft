@@ -1,0 +1,33 @@
+# Dependencies and local state
+/.cuda/
+/.deps/
+/.onnx_gpu/
+/.venv/
+__pycache__/
+*.py[cod]
+.env*
+*.log
+*.tmp
+*.bak
+*.key
+*.pem
+/.idea/
+/.vscode/
+/.pytest_cache/
+/fly_population*/
+/runs/
+/pc_fly_evo_log.csv
+/yolov8n.pt
+# Captures, reports, upstream bundles
+/tft_yolo_dataset/*
+!/tft_yolo_dataset/classes.txt
+!/tft_yolo_dataset/data.yaml
+!/tft_yolo_dataset/README.dataset.txt
+/recycle_proof/
+/debug_*.png
+/orb_samples.png
+/orb_examples.npz
+/choko_app_source.js
+/choko_s19_source.json
+/一般連戰*.csv
+/連戰實測紀錄.md

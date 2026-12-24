@@ -1,0 +1,422 @@
+"""TFT 大廳與結算 OCR；單獨執行時僅辨識，不操作滑鼠。"""
+import argparse
+import ctypes
+import re
+import time
+from pathlib import Path
+
+import cv2
+import mss
+import numpy as np
+from tft_runtime import resolve_device
+
+BASE_DIR = Path(__file__).resolve().parent
+
+BUTTONS = ("立刻離開", "立即離開", "再玩一場", "尋找對戰", "接受", "繼續")
+OBSERVATION_BUTTONS = (*BUTTONS, "遊玩", "開始遊戲", "尋找對局", "開始配對", "開始對戰")
+RANK_REWARDS = {1: 8.0, 2: 6.0, 3: 4.0, 4: 2.0, 5: 0.0, 6: -1.0, 7: -2.0, 8: -4.0}
+RESULT_TEXT = ("對局結束", "遊戲結束", "最終排名", "最終名次", "結算", "立刻離開",
+               "立即離開", "再玩一場")
+
+
+def select_monitor(sct):
+    monitors = sct.monitors[1:]
+    return next((monitor for monitor in monitors if monitor.get("is_primary")),
+                monitors[0] if monitors else sct.monitors[0])
+
+
+def load_ocr_engine(device="cuda"):
+    gpu = device != "cpu"
+    if gpu:
+        resolve_device(device)
+        import torch
+        import onnxruntime as ort
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("ONNX Runtime CUDAExecutionProvider 無法使用")
+        if hasattr(ort, "preload_dlls"):
+            ort.preload_dlls(directory=str(Path(torch.__file__).resolve().parent / "lib"))
+    for module_name in ("rapidocr_onnxruntime", "rapidocr"):
+        try:
+            module = __import__(module_name, fromlist=["RapidOCR"])
+            if module_name == "rapidocr_onnxruntime":
+                engine = module.RapidOCR(det_use_cuda=gpu, cls_use_cuda=gpu, rec_use_cuda=gpu)
+                sessions = (
+                    engine.text_det.infer.session,
+                    engine.text_cls.infer.session,
+                    engine.text_rec.session.session,
+                )
+                if gpu:
+                    # 許多尺寸不同的小裁切，不為每種大小做完整的卷積演算法搜尋。
+                    for session in sessions:
+                        session.set_providers([("CUDAExecutionProvider", {
+                            "device_id": 0,
+                            "arena_extend_strategy": "kSameAsRequested",
+                            "cudnn_conv_algo_search": "HEURISTIC",
+                            "cudnn_conv_use_max_workspace": "0",
+                        }), "CPUExecutionProvider"])
+                providers = [session.get_providers()[0] for session in sessions]
+                if gpu and any(provider != "CUDAExecutionProvider" for provider in providers):
+                    raise RuntimeError(f"OCR 未全部載入 GPU：{providers}")
+            elif gpu:
+                continue
+            else:
+                engine = module.RapidOCR()
+                providers = ["CPUExecutionProvider"]
+        except Exception as exc:
+            print(f"[OCR] {module_name} 無法載入：{exc}")
+            continue
+        print(f"[OCR] 已啟用 {module_name} | {providers}")
+        return engine
+    return None
+
+
+def read_ocr(engine, image):
+    """統一兩款 RapidOCR 的文字、框座標與信心值格式。"""
+    if engine is None or image is None or image.size == 0:
+        return []
+    result = engine(image)
+    if isinstance(result, tuple):
+        rows = result[0]
+        if rows is None:
+            return []
+        return [(str(text), np.asarray(box), float(score)) for box, text, score in rows]
+    texts, boxes, scores = (getattr(result, key, None) for key in ("txts", "boxes", "scores"))
+    if texts is None or boxes is None or scores is None:
+        return []
+    return [(str(text), np.asarray(box), float(score))
+            for text, box, score in zip(texts, boxes, scores)]
+
+
+def normalize(text):
+    text = re.sub(r"\s+", "", str(text))
+    if not text:
+        return text
+    # RapidOCR 有時輸出簡體，使用 Windows 內建字形轉換與繁體介面對齊。
+    mapper = ctypes.windll.kernel32.LCMapStringEx
+    size = mapper("zh-TW", 0x04000000, text, len(text), None, 0, None, None, 0)
+    if not size:
+        return text
+    buffer = ctypes.create_unicode_buffer(size + 1)
+    mapper("zh-TW", 0x04000000, text, len(text), buffer, size, None, None, 0)
+    normalized = buffer.value or text
+    return "遊玩" if normalized == "游玩" else normalized.rstrip("!！")
+
+
+def parse_rank(texts):
+    for text in texts:
+        match = re.search(r"(?:第\s*([1-8一二三四五六七八])\s*名|(?:最終)?(?:名次|排名)\s*[:：]?\s*([1-8])(?:\D|$))", text)
+        if match:
+            rank = match.group(1) or match.group(2)
+            return int(rank) if rank.isdigit() else "一二三四五六七八".index(rank) + 1
+    return None
+
+
+def scan_screen(frame, engine, *, button_labels=BUTTONS):
+    h, w = frame.shape[:2]
+    scale = min(1.0, 1600 / w)
+    resized = cv2.resize(frame, None, fx=scale, fy=scale) if scale < 1 else frame
+    items = [(normalize(text), box / scale, score) for text, box, score in read_ocr(engine, resized)]
+    texts = [text for text, _, score in items if score >= 0.5 and text]
+    buttons = {}
+    for text, box, score in items:
+        if text in button_labels and score >= 0.70:
+            center = box.reshape(-1, 2).mean(axis=0)
+            buttons[text] = (int(center[0]), int(center[1]))
+    result = any(word in text for word in RESULT_TEXT for text in texts)
+    # 排名必須具有結算畫面上下文；不能把一般遊戲 HUD 的數字當成排名。
+    rank = parse_rank(texts) if result else None
+    return texts, buttons, result, rank
+
+
+def observe_mode_cards(frame, engine):
+    """以卡片標籤辨識模式選單，排除遮罩後方的首頁按鈕。"""
+    h, w = frame.shape[:2]
+    rows = (("一般", "積分對戰"), ("雙人搭檔", "滴答克的試煉"))
+    incomplete = {"積分對": "積分對戰", "分對": "積分對戰", "滴答克的試": "滴答克的試煉"}
+    matches = {}
+    partial = {}
+
+    def read_region(x1, y1, x2, y2, scale=1):
+        left, top = int(w * x1), int(h * y1)
+        area = frame[top:int(h * y2), left:int(w * x2)]
+        if not area.size:
+            return
+        if scale != 1:
+            area = cv2.resize(area, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        for raw, box, score in read_ocr(engine, area):
+            if score < 0.70:
+                continue
+            x, y = box.reshape(-1, 2).mean(axis=0) / scale + (left, top)
+            expected = rows[int(y > h * 0.6)][int(x > w / 2)]
+            text = normalize(raw)
+            point = (round(float(x)), round(float(y)))
+            if text == expected:
+                matches[text] = point
+            elif incomplete.get(text) == expected:
+                partial[expected] = point
+
+    read_region(0.36, 0.24, 0.64, 0.78, scale=2)
+    # 有卡片文字但辨識不全時，按原始解析度重讀標籤列，再決定是否為首頁。
+    if matches or partial:
+        for names, (top, bottom) in zip(rows, ((0.445, 0.49), (0.715, 0.762))):
+            if len(matches) < 2 or any(name not in matches and name not in partial for name in names):
+                read_region(0.375, top, 0.626, bottom)
+    if len(matches) < 2:
+        return {}
+    for name, point in partial.items():
+        matches.setdefault(name, point)
+    return {name: matches[name] for row in rows for name in row if name in matches}
+
+
+def observe_normal_lobby(frame, engine):
+    """只有模式標題及右下角開始按鈕相符時，才回報一般對戰。"""
+    h, w = frame.shape[:2]
+
+    def locate(bounds, labels):
+        x1, y1, x2, y2 = bounds
+        left, top = int(x1 * w), int(y1 * h)
+        area = frame[top:int(y2 * h), left:int(x2 * w)]
+        for raw, box, score in read_ocr(engine, area):
+            if score >= 0.75 and normalize(raw) in labels:
+                x, y = box.reshape(-1, 2).mean(axis=0)
+                return left + round(float(x)), top + round(float(y))
+
+    start = locate((.82, .86, 1, 1), {"開始"})
+    if not start:
+        return {}
+    if not any(locate((left,0,.12,.055), {"一般對戰","一般對"}) for left in (.032,.037,.03)):
+        return {}
+    buttons = {"開始": start}
+    # 此字型下 RapidOCR 可能將「隊」讀成「隧」。
+    team = locate((.84, .08, .99, .19), {"建立隊伍", "建立隧伍"})
+    if team:
+        buttons["建立隊伍"] = team
+    return buttons
+
+
+def normal_results(frame,engine):
+    """限定一般對戰戰績頁，要求名次與右下角再來一場同時成立。"""
+    h,w = frame.shape[:2]
+    x0,y0 = int(.84*w),int(.89*h)
+    for raw,box,score in read_ocr(engine,frame[y0:,x0:]):
+        label = normalize(raw)
+        if label not in ("再來一場","再玩一場") or score<.72:
+            continue
+        header = frame[:int(.06*h),int(.04*w):int(.22*w)]
+        for scale in (1,2):
+            words = [normalize(t) for t,_,p in read_ocr(engine,cv2.resize(header,None,fx=scale,fy=scale)) if p>=.68]
+            rank = parse_rank(words)
+            if rank and any("一般對" in t for t in words):
+                cx,cy = box.reshape(-1,2).mean(axis=0)
+                return "TFT 一般戰績",[],{label:(x0+int(cx),y0+int(cy))},rank
+            print("[戰績] 標題",words)
+
+
+def observe_lobby(frame, engine):
+    """獨立版首頁、模式卡片與配對大廳只供畫面辨識。"""
+    h,w = frame.shape[:2]
+    result_page = normal_results(frame,engine)
+    if result_page:
+        return result_page
+    dialog = frame[int(.445*h):int(.495*h),int(.402*w):int(.598*w)]
+    if dialog.size and dialog.mean()<85:
+        enlarged = cv2.resize(dialog,None,fx=2,fy=2)
+        msg = "".join(normalize(t) for t,_,p in read_ocr(engine,enlarged) if p>.55)
+        if not msg:
+            msg = "".join(normalize(t) for t,_,p in read_ocr(engine,cv2.convertScaleAbs(dialog,alpha=1.7)) if p>.55)
+        if msg and any(k in msg for k in ("否","準","組","房","回到")):
+            print("[配對視窗]",msg)
+        if sum(k in msg for k in ("準備","確認","房間","否決","回到","組隊"))>=3:
+            return "TFT 配對逾時",[],{"返回組隊房間":(w//2,round(.516*h))},None
+        # 深色通知框、金框按鈕和中央打勾圖示必須同時成立。
+        button = cv2.resize(frame[int(.5*h):int(.534*h),int(.472*w):int(.528*w)],(144,48))
+        b,g,r = cv2.split(button)
+        light = (r>159)&(g>135)&(b>78)&(r>b)
+        if (any(k in msg for k in ("準備","房間","否決","回到","組隊")) and
+                light[14:34,60:84].sum()>30 and light[:6,:].sum()>120):
+            return "TFT 配對逾時",[],{"返回組隊房間":(w//2,round(.516*h))},None
+    modes = observe_mode_cards(frame, engine)
+    if modes:
+        return "TFT 模式選擇", [], modes, None
+    texts, buttons, result, rank = scan_screen(frame, engine, button_labels=OBSERVATION_BUTTONS)
+    if any("接受" in t or "配對" in t or "找到" in t or "再玩" in t or "完賽" in t for t in texts):
+        print("[大廳辨識]",[t for t in texts if any(k in t for k in ("接受","配對","找到","對戰","對局","再玩","完賽","離開","繼續","拒絕","準備"))])
+    menu = sorted(set(texts).intersection({"巡演收藏", "商店", "配置", "排行榜", "傳送意見回饋"}))
+    if "接受" in buttons and any(any(k in t for k in ("對戰已找到","找到對戰","找到對局","配對成功","找到比賽","找到遊戲","對戰準備","找到一場","找到配對","已找到","找到對手","拒絕")) for t in texts):
+        return "TFT 配對確認", menu, buttons, None
+    if result and ("再玩一場" in buttons or "繼續" in buttons) and (rank or any("一般對戰" in t for t in texts)):
+        return "TFT 戰績",menu,buttons,rank
+    if len(menu) >= 2 and "遊玩" not in buttons:
+        h, w = frame.shape[:2]
+        left, top = int(w * 0.8), int(h * 0.8)
+        for text, box, score in read_ocr(engine, frame[top:, left:]):
+            if normalize(text) == "遊玩" and score >= 0.70:
+                x, y = box.reshape(-1, 2).mean(axis=0)
+                buttons["遊玩"] = (left + int(x), top + int(y))
+                break
+    if result:
+        page = "結算"
+    elif "遊玩" in buttons and len(menu) >= 2:
+        page = "TFT 首頁"
+    elif buttons:
+        page = "TFT 大廳"
+    else:
+        buttons = observe_normal_lobby(frame, engine)
+        page = "TFT 一般對戰配對大廳" if buttons else "未辨識"
+        if not buttons:
+            h,w = frame.shape[:2]
+            tile = frame[int(.899*h):int(.962*h),int(.87*w):int(.967*w)]
+            if any(re.fullmatch(r"\d{1,2}[:：][0-5]\d",normalize(t)) and p>=.8
+                   for t,_,p in read_ocr(engine,tile)):
+                page = "TFT 配對中"
+    return page, menu, buttons, rank
+
+
+def end_dialog(frame, engine):
+    h,w = frame.shape[:2]
+    x0,y0 = int(.33*w), int(.18*h)
+    rows = [(normalize(t), box.reshape(-1,2).mean(0)+(x0,y0))
+            for t,box,p in read_ocr(engine,frame[y0:int(.65*h),x0:int(.67*w)]) if p>=.70]
+    texts = [t for t,_ in rows]
+    if parse_rank(texts) or any("完賽成績" in t or "繼續觀看" in t for t in texts):
+        for t,(x,y) in rows:
+            if t in ("現在離開","立即離開","立刻離開") and .43<x/w<.57 and .35<y/h<.60:
+                return {"現在離開":(round(float(x)),round(float(y)))}
+    return {}
+
+
+class NormalSession:
+    """只接受出自已辨識頁面的操作。配對確認及遊戲必須由一般大廳開始。"""
+    def __init__(self):
+        self.state = 'menu'
+        self.last = None
+        self.until = 0.
+        self.games = 0
+        self.prev_label = None
+        self.attempts = 0
+
+    def arm(self, page, buttons, bounds, now):
+        label = {"TFT 首頁":"遊玩", "TFT 模式選擇":"一般","TFT 一般對戰配對大廳":"開始",
+                 "TFT 配對逾時":"返回組隊房間"}.get(page)
+        if page=="TFT 配對確認" and self.state=="queued":
+            label = "接受"
+        if page=="TFT 一般戰績":
+            label = "再來一場" if "再來一場" in buttons else "再玩一場"
+        if page=="TFT 完賽" and self.state in ("match","end"):
+            label = "現在離開"
+        if page=="TFT 戰績" and self.state in ("match","end"):
+            label = "繼續" if "繼續" in buttons else "再玩一場"
+        if not label or label not in buttons or not bounds:
+            self.last = None
+            return
+        x,y = buttons[label]
+        previous,self.last = self.last,(label,x,y,bounds)
+        if not previous or now<self.until:
+            return
+        old,u,v,b = previous
+        if label==old and bounds==b and abs(x-u)<12 and abs(y-v)<12:
+            return label,x,y
+
+    def sent(self,label,now):
+        self.last = None
+        self.attempts = self.attempts+1 if label==self.prev_label else 1
+        self.prev_label = label
+        self.until = now + (30 if self.attempts>=3 else 4 if label=="開始" else 1.2)
+        if label in ("開始","再來一場","再玩一場"):
+            self.state = "queued"
+        elif label in ("遊玩","一般"):
+            self.state = "menu"
+        elif label in ("現在離開","繼續"):
+            self.state = "end"
+
+    def stage(self,stage):
+        self.last = None
+        if self.state=="queued" and stage.startswith("1-"):
+            self.state = "match"
+            self.games += 1
+            return "new"
+        return "active" if self.state=="match" else None
+
+
+class AutoQueueManager:
+    def __init__(self):
+        self.match_seen = False
+        self.result_reported = False
+        self.last_click = 0.0
+        self.in_lobby = False
+        self.buttons = {}
+
+    def mark_match_started(self):
+        if not self.in_lobby and not self.match_seen:
+            self.match_seen = True
+            self.result_reported = False
+
+    def update(self, frame, engine, has_game_objs, click, mon_left, mon_top,
+               scr_w, scr_h, allow_click=False):
+        texts, buttons, result, rank = scan_screen(frame, engine)
+        self.buttons = buttons
+        lobby_buttons = ("尋找對戰", "接受", "再玩一場", "繼續", "立刻離開", "立即離開")
+        recognized_lobby = result or any(label in buttons for label in lobby_buttons)
+        if recognized_lobby:
+            self.in_lobby = True
+        elif has_game_objs:
+            self.in_lobby = False
+
+        ended = bool(self.match_seen and result and rank is not None and not self.result_reported)
+        if ended:
+            self.result_reported = True
+            self.match_seen = False
+        bonus = RANK_REWARDS[rank] if ended else 0.0
+        message = f"辨識結算名次：第 {rank} 名" if ended else ""
+
+        # 若已進入一局，先取得可信名次，才允許離開結果頁。
+        waiting_for_rank = self.match_seen and result and rank is None
+        if waiting_for_rank:
+            message = "結算畫面尚未辨識出名次，等待再次辨識"
+        if allow_click and not waiting_for_rank and time.monotonic() - self.last_click >= 2.5:
+            for label in ("立刻離開", "立即離開", "再玩一場", "尋找對戰", "接受", "繼續"):
+                if label in buttons:
+                    x, y = buttons[label]
+                    click(mon_left + x, mon_top + y)
+                    self.last_click = time.monotonic()
+                    message = f"{message}｜點擊 {label}" if message else f"點擊 {label}"
+                    break
+        return self.in_lobby, ended, bonus, message
+
+
+def print_scan(frame, engine):
+    texts, buttons, result, rank = scan_screen(frame, engine, button_labels=OBSERVATION_BUTTONS)
+    print(f"文字：{texts}\n按鈕：{buttons}\n結算：{result}｜名次：{rank}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="TFT 大廳、結算 OCR 掃描測試")
+    parser.add_argument("--image", type=Path, help="辨識既有截圖")
+    parser.add_argument("--once", action="store_true", help="僅掃描一次")
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    args = parser.parse_args()
+    engine = load_ocr_engine(args.device)
+    if engine is None:
+        parser.exit(1, "RapidOCR 未安裝或無法載入。\n")
+    if args.image:
+        frame = cv2.imread(str(args.image))
+        if frame is None:
+            parser.error(f"無法讀取截圖 {args.image}")
+        print_scan(frame, engine)
+        return
+    print("只讀取畫面，Ctrl+C 結束")
+    try:
+        with mss.MSS() as sct:
+            monitor = select_monitor(sct)
+            while True:
+                frame = cv2.cvtColor(np.array(sct.grab(monitor)), cv2.COLOR_BGRA2BGR)
+                print_scan(frame, engine)
+                if args.once:
+                    break
+                time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

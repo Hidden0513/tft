@@ -1,0 +1,129 @@
+"""衍生晶球候選區域，使用獨立小型分類器，不覆蓋原本 YOLO 權重。"""
+from pathlib import Path
+import tft_runtime
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent
+
+
+def coins(frame):
+    """只找場內旋轉金幣的亮黃核心，排除 HUD、邊緣利息和火盆。"""
+    small = cv2.resize(frame,(1280,720),interpolation=cv2.INTER_AREA)
+    roi = small[90:493,300:982]
+    b,g,r = cv2.split(roi)
+    gate = ((g>=211)&(r>=248)&(b<108)).astype(np.uint8)
+    hits = []
+    count,labels,stats,centers = cv2.connectedComponentsWithStats(gate)
+    for idx in range(1,count):
+        x,y,w,h,n = stats[idx]
+        if not (8<=w<=45 and 20<=h<=49 and .20<=w/h<=1.45 and 88<=n<=1420):
+            continue
+        patch = labels[y:y+h,x:x+w]==idx
+        bright = np.count_nonzero(patch & (g[y:y+h,x:x+w]>=242))
+        if bright<38 or bright/n<.19:
+            continue
+        a,c = centers[idx]
+        hits.append(((float(a)+300)/1280,(float(c)+90)/720,float(bright/n)))
+    return hits
+
+
+def features(images):
+    x = np.stack([cv2.resize(im, (12, 12), interpolation=cv2.INTER_AREA) for im in images])
+    x = x.astype(np.float32).reshape(len(images), -1)
+    x -= x.mean(1, keepdims=True)
+    return x / np.maximum(x.std(1, keepdims=True), 24)
+
+
+def train():
+    import torch
+    torch.manual_seed(24)
+    data = np.load(ROOT / "orb_examples.npz")
+    pos, neg = data["pos"], data["neg"]
+    # 第二顆被敵方裝備遮住，保留作為未見過的測試例。
+    refs = pos[[0, 2, 3]]
+    def variants(images):
+        return [cv2.warpAffine(im, cv2.getRotationMatrix2D((38, 38), angle, scale),
+                               (76, 76), borderMode=cv2.BORDER_REFLECT)
+                for im in images for angle in (-16, 0, 16) for scale in (.88, 1., 1.12)]
+    good = variants(refs)
+    bad = list(neg[:-32]) + [np.roll(im, d, axis=ax) for im in good
+                              for d in (-24, 24) for ax in (0, 1)]
+    device = tft_runtime.resolve_device("cuda")
+    x = torch.as_tensor(features(good + bad), device=device)
+    y = torch.zeros(len(x), device=device)
+    y[:len(good)] = 1
+    head = torch.nn.Linear(x.shape[1], 1, device=device)
+    optimizer = torch.optim.AdamW(head.parameters(), lr=.007)
+    for _ in range(80):
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(
+            head(x).flatten(), y, pos_weight=torch.tensor([len(bad)/len(good)], device=device))
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    with torch.no_grad():
+        pred = head(torch.as_tensor(features([pos[1], *neg[-32:]]), device=device)).sigmoid().cpu().numpy()
+        print(device, "held-out occluded", float(pred[0,0]), "false positives", int((pred[1:]>.85).sum()), "/32")
+        np.savez(ROOT / "orb_model.npz", refs=refs, weight=head.weight.cpu().numpy()[0],
+                 bias=head.bias.cpu().numpy()[0])
+
+
+def crossing(frame, ball):
+    """從兩側空地穿越被擋住的球，避開血條下方的單位與棋盤邊緣。"""
+    h,w = frame.shape[:2]
+    x,y = round(ball[0]*w), round(ball[1]*h)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    bars = cv2.inRange(hsv, (42,105,90), (85,255,255)) | cv2.inRange(hsv,(0,145,95),(7,255,255))
+    bars = cv2.morphologyEx(bars,cv2.MORPH_CLOSE,np.ones((1,5),np.uint8))
+    units = [(u+a//2,v+48) for u,v,a,b,n in cv2.connectedComponentsWithStats(bars)[2][1:]
+             if 30<=a<=70 and 3<=b<=8 and n>.75*a*b]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    routes = []
+    for dx,dy in ((90,0),(83,32),(83,-32),(64,64),(64,-64),(0,84),(36,80),(36,-80)):
+        pair = ((x-dx,y-dy),(x+dx,y+dy))
+        if not all(.25*w<u<.75*w and .135*h<v<.67*h for u,v in pair):
+            continue
+        if any(abs(u-a)<48 and abs(v-b)<62 for u,v in pair for a,b in units):
+            continue
+        noise = max(gray[v-14:v+14,u-14:u+14].std() for u,v in pair)
+        if noise < 36:
+            routes.append((noise,pair))
+    return min(routes)[1] if routes else ()
+
+
+class OrbDetector:
+    def __init__(self):
+        data = np.load(ROOT / "orb_model.npz")
+        self.w, self.b = data["weight"], data["bias"]
+        self.templates = [cv2.resize(im, (size, size), interpolation=cv2.INTER_AREA)
+                          for im in data["refs"] for size in (18, 20, 22)]
+
+    def find(self, frame):
+        small = cv2.resize(frame, (480, 264), interpolation=cv2.INTER_AREA)
+        roi = small[19:180, 100:380]
+        results = []
+        for tpl in self.templates:
+            m = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+            ys, xs = np.where((m > .39) & (m == cv2.dilate(m, np.ones((9, 9), np.uint8))))
+            for x, y in zip(xs, ys):
+                size = len(tpl)
+                patch = roi[y:y+size, x:x+size]
+                if m[y,x] <= .49:
+                    # 被血條或裝備局部遮擋時，額外確認仍可見藍色晶球的亮色外緣。
+                    b,g,r = cv2.split(patch)
+                    if np.mean((b>205) & (g>155) & (r<140)) < .07:
+                        continue
+                results.append((float(m[y,x]), (100+x+size/2)/480, (19+y+size/2)/264, patch))
+        if not results:
+            return []
+        scores = features([r[3] for r in results]) @ self.w + self.b
+        keep = []
+        for i in sorted(range(len(scores)), key=lambda i: -results[i][0]):
+            corr, x, y, _ = results[i]
+            if scores[i] > (4.5 if corr<=.49 else 1.73) and not any(abs(x-u)<.03 and abs(y-v)<.05 for u,v,_ in keep):
+                keep.append((float(x), float(y), corr))
+        return keep
+
+
+if __name__ == "__main__":
+    train()

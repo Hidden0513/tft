@@ -1,0 +1,13 @@
+train: ../train/images
+val: ../valid/images
+test: ../test/images
+
+nc: 7
+names: ['augment_card', 'carousel_unit', 'enemy_unit', 'item_component', 'loot_orb', 'my_unit', 'tft-fly']
+
+roboflow:
+  workspace: lanpas-workspace
+  project: tft-fly
+  version: 1
+  license: Platform Dataset License 1.0
+  url: https://universe.roboflow.com/lanpas-workspace/tft-fly/dataset/1

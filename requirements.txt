@@ -1,0 +1,10 @@
+# Install torch and torchvision separately for the desired CUDA runtime.
+ultralytics==8.4.34
+numpy==2.2.6
+opencv-python==4.13.0.92
+mss==10.2.0
+psutil==7.2.2
+requests==2.32.5
+PyYAML==6.0.3
+rapidocr-onnxruntime==1.4.4
+onnxruntime-gpu==1.26.0

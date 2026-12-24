@@ -1,0 +1,6 @@
+* text=auto
+*.py text eol=lf
+*.ps1 text eol=crlf
+*.pt binary
+*.npz binary
+*.png binary
