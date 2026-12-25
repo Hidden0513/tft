@@ -701,7 +701,7 @@ def push_flylock(action_code: str, action_label: str, neural_24: list, hp, gold,
     payload = {
         "action": action_code,
         "action_label": action_label,
-        "neural": [round(float(v), 3) for v in neural_24[:24]],
+        "neural": [round(float(v), 3) for v in neural_24[:8192]],
         "hp": int(hp) if hp is not None else None,
         "gold": int(gold) if gold is not None else None,
         "gen": int(gen),
@@ -884,6 +884,8 @@ def main():
     parser.add_argument("--wait-opening", action="store_true", help="僅等待手動進入第一階段，限一場")
     parser.add_argument("--image", type=Path, help="離線單張截圖測試（不操作、不學習）")
     parser.add_argument("--baseline", action="store_true", help="忽略攻略，使用純基準族群")
+    parser.add_argument("--autonomous", action="store_true", help="PPO 大腦忽略靜態攻略表，完全依即時進牌與羈絆斷點自主組陣")
+    parser.add_argument("--brain", choices=("ppo", "commander", "auto"), default="ppo", help="決策大腦引擎（預設 ppo 端到端 8192 大腦，缺權重時自動退回 commander）")
     parser.add_argument("--legacy-brain", action="store_true", help="停用統一評分＋離線果蠅指揮官，改回舊規則模式")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     args = parser.parse_args()
@@ -939,8 +941,8 @@ def main():
     live_bridge = None
 
     def pulse(ctrl=False):
-        # 非決策畫面也以目前果蠅／指揮官的真實網路讀出，FLYLOCK 腦部不再全黑。
-        if live_bridge is not None and live_bridge.commander is not None:
+        # 非決策畫面也以目前 8192 PPO 大腦／果蠅指揮官的真實網路讀出，FLYLOCK 腦部不再全黑。
+        if live_bridge is not None and (live_bridge.ppo_brain is not None or live_bridge.commander is not None):
             return live_bridge.pulse(gold=gold, hp=hp, stage=previous_stage or "")
         return pop.active_fly.activity(resting_pn(last_pn, hp, gold, controlling=ctrl))
 
@@ -1045,7 +1047,12 @@ def main():
         from tft_orbs import OrbDetector, crossing, coins
         if not args.legacy_brain:
             from tft_live_bridge import LiveCommanderBridge
-            live_bridge = LiveCommanderBridge(BASE_DIR)
+            live_bridge = LiveCommanderBridge(
+                BASE_DIR,
+                brain=args.brain,
+                device=device,
+                autonomous=bool(args.autonomous or args.baseline),
+            )
         board_plan = BoardPlan(args.play_match)
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
         orb_tries = {}
@@ -1069,6 +1076,8 @@ def main():
             if quit_requested.is_set() or key_pressed_once(VK_F9, key_state):
                 if learner and learner.active:
                     learner.abort()
+                if live_bridge is not None:
+                    live_bridge.abort_match()
                 if dirty or (learner and learner.dirty):
                     pop.save_all()
                     dirty = False
@@ -1190,7 +1199,9 @@ def main():
                         page, buttons = frame, region
                         if session:
                             if learner and end_rank:
-                                learner.report(end_rank)
+                                settled_fit = learner.report(end_rank)
+                                if settled_fit is not None and live_bridge is not None:
+                                    live_bridge.on_match_end(end_rank)
                             waiting_rank = bool(learner and learner.awaiting_rank(page, time.monotonic()))
                             def menu_safe():
                                 return (playing and not stopped.is_set() and not interrupted.is_set()

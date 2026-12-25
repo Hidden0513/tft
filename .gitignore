@@ -59,3 +59,6 @@ choko_app_source.js
 
 tft_yolo_dataset/
 
+
+ppo_*.pt
+*.backup.pt

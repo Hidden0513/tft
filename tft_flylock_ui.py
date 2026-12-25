@@ -265,12 +265,50 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
                 pass
 
 
+def _map_ppo_action_to_ui(a: int) -> tuple[str, str]:
+    if a == 0:
+        return "WAIT", "IDLE"
+    if a == 1:
+        return "D_REROLL", "D REROLL"
+    if a == 2:
+        return "F_LEVEL", "F LEVEL"
+    if 3 <= a < 8:
+        s = a - 3 + 1
+        return f"SHOP_{s}", f"SHOP {s}"
+    if 8 <= a < 27:
+        return "SELL", "SELL"
+    if 27 <= a < 36:
+        return "BENCH", "BENCH"
+    return "POSITION", "POSITION"
+
+
 def demo_brain_loop():
     demo_keys = [a for a in ACTIONS if a[0] != "WAIT"]
     next_switch = time.time() + 1.4
     burst_until = 0.0
+    ppo_demo = None
+    ppo_mtime = 0.0
+    ppo_file = BASE_DIR / "ppo_best.pt"
+
     while True:
         now = time.time()
+        # 若 ppo_best.pt 存在或更新，DEMO 模式直接由真實 PPOBrain.activity_ui() 驅動 8192 點雲
+        if (now - LIVE_STATE.get("last_agent_push", 0.0)) >= 8.0 and ppo_file.exists():
+            try:
+                mt = ppo_file.stat().st_mtime
+                if ppo_demo is None or mt != ppo_mtime:
+                    import torch
+                    from tft_ppo_brain import load_brain
+                    from tft_ppo_env import Shared, TFTEnv
+
+                    sh = Shared()
+                    br = load_brain(ppo_file, device="cpu")
+                    if br.obs_dim == sh.obs_dim:
+                        ppo_demo = (br, sh, TFTEnv(sh, seed=random.randint(1, 99999)))
+                        ppo_mtime = mt
+            except Exception:
+                ppo_demo = None
+
         with state_lock:
             LIVE_STATE["t"] = round(now - start_time, 2)
             live_active = (now - LIVE_STATE["last_agent_push"]) < 8.0
@@ -286,36 +324,66 @@ def demo_brain_loop():
                 dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
                 LIVE_STATE["burst_level"] = round(max(0.0, math.exp(-dt_b * 1.45)), 3)
             else:
-                LIVE_STATE["mode"] = "DEMO PREVIEW"
-                if now >= next_switch:
-                    if LIVE_STATE["action"] == "WAIT":
-                        act, lbl = random.choice(demo_keys)
-                        LIVE_STATE["action"] = act
-                        LIVE_STATE["action_label"] = lbl
-                        LIVE_STATE["burst_level"] = 1.0
-                        LIVE_STATE["last_burst_ts"] = now
-                        LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
-                        burst_until = now + 1.15
-                        next_switch = now + random.uniform(1.6, 2.5)
-                    else:
-                        LIVE_STATE["action"] = "WAIT"
-                        LIVE_STATE["action_label"] = "IDLE"
-                        next_switch = now + random.uniform(1.3, 2.0)
+                LIVE_STATE["mode"] = "PPO 8192 PREVIEW" if ppo_demo is not None else "DEMO PREVIEW"
+                if ppo_demo is not None:
+                    import torch
 
-                firing = now < burst_until
-                dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
-                LIVE_STATE["burst_level"] = round(max(0.0, math.exp(-dt_b * 1.8)), 3) if firing else 0.0
-                if firing:
-                    base = [
-                        round(random.uniform(0.62, 1.0), 3) if random.random() < 0.52 else round(random.uniform(0.02, 0.14), 3)
-                        for _ in range(96)
-                    ]
+                    br, sh, env_d = ppo_demo
+                    if now >= next_switch:
+                        if env_d.done:
+                            env_d.reset(random.randint(1, 99999))
+                        o_t = torch.as_tensor(env_d.obs()[None])
+                        m_t = torch.as_tensor(env_d.mask()[None])
+                        with torch.no_grad():
+                            logits, _ = br(o_t, m_t)
+                            act_idx = int(logits[0].argmax(-1).item())
+                            vec_8192 = br.activity_ui(o_t)
+                        act_code, act_lbl = _map_ppo_action_to_ui(act_idx)
+                        env_d.step(act_idx)
+                        LIVE_STATE["hp"] = env_d.hp
+                        LIVE_STATE["gold"] = env_d.gold
+                        LIVE_STATE["action"] = act_code
+                        LIVE_STATE["action_label"] = act_lbl
+                        LIVE_STATE["neural"] = vec_8192
+                        if act_code != "WAIT":
+                            LIVE_STATE["burst_level"] = 1.0
+                            LIVE_STATE["last_burst_ts"] = now
+                            LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
+                            burst_until = now + 0.95
+                        next_switch = now + (0.55 if act_code != "WAIT" else 0.95)
+                    firing = now < burst_until
+                    dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
+                    LIVE_STATE["burst_level"] = round(max(0.0, math.exp(-dt_b * 1.8)), 3) if firing else 0.0
                 else:
-                    base = [
-                        round(random.uniform(0.02, 0.12), 3) if random.random() < 0.90 else round(random.uniform(0.22, 0.36), 3)
-                        for _ in range(96)
-                    ]
-                LIVE_STATE["neural"] = base
+                    if now >= next_switch:
+                        if LIVE_STATE["action"] == "WAIT":
+                            act, lbl = random.choice(demo_keys)
+                            LIVE_STATE["action"] = act
+                            LIVE_STATE["action_label"] = lbl
+                            LIVE_STATE["burst_level"] = 1.0
+                            LIVE_STATE["last_burst_ts"] = now
+                            LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
+                            burst_until = now + 1.15
+                            next_switch = now + random.uniform(1.6, 2.5)
+                        else:
+                            LIVE_STATE["action"] = "WAIT"
+                            LIVE_STATE["action_label"] = "IDLE"
+                            next_switch = now + random.uniform(1.3, 2.0)
+
+                    firing = now < burst_until
+                    dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
+                    LIVE_STATE["burst_level"] = round(max(0.0, math.exp(-dt_b * 1.8)), 3) if firing else 0.0
+                    if firing:
+                        base = [
+                            round(random.uniform(0.62, 1.0), 3) if random.random() < 0.52 else round(random.uniform(0.02, 0.14), 3)
+                            for _ in range(96)
+                        ]
+                    else:
+                        base = [
+                            round(random.uniform(0.02, 0.12), 3) if random.random() < 0.90 else round(random.uniform(0.22, 0.36), 3)
+                            for _ in range(96)
+                        ]
+                    LIVE_STATE["neural"] = base
         time.sleep(0.10)
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -1063,7 +1131,9 @@ function animate() {
   for (let i = 0; i < COUNT; i++) {
     const reg = aRegion[i];
     let ch = 0.05;
-    if (neural.length >= 96) {
+    if (neural.length >= COUNT) {
+      ch = neural[i] || 0.05;
+    } else if (neural.length >= 96) {
       const baseCh = reg === 0 ? 0 : (reg === 1 ? 24 : 72);
       const span = reg === 1 ? 48 : 24;
       ch = neural[baseCh + (i % span)] || 0.05;
@@ -1285,9 +1355,12 @@ class FlylockHandler(BaseHTTPRequestHandler):
                 new_act = data.get("action", prev_act)
                 neural_delta = 0.0
                 if "neural" in data and isinstance(data["neural"], list) and len(data["neural"]) > 0:
-                    incoming = [float(x) for x in data["neural"][:96]]
+                    incoming = [float(x) for x in data["neural"][:8192]]
                     if len(prev_neural) == len(incoming):
-                        neural_delta = sum(abs(a - b) for a, b in zip(prev_neural, incoming)) / max(1, len(incoming))
+                        step_s = max(1, len(incoming) // 96)
+                        a_sub = prev_neural[::step_s]
+                        b_sub = incoming[::step_s]
+                        neural_delta = sum(abs(a - b) for a, b in zip(a_sub, b_sub)) / max(1, len(a_sub))
                     LIVE_STATE["neural"] = incoming
                 if (new_act != "WAIT") or (neural_delta > 0.035):
                     LIVE_STATE["burst_level"] = 1.0
