@@ -195,9 +195,23 @@ def observe_normal_lobby(frame, engine, *, queue_mode="normal"):
     start = locate((.82, .86, 1, 1), {"開始"})
     if not start:
         return {}
-    hdr_labels = {"積分對戰", "積分對", "積分"} if queue_mode == "ranked" else {"一般對戰", "一般對"}
-    if not any(locate((left,0,.15,.06), hdr_labels) for left in (.032,.037,.03)):
-        return {}
+    if queue_mode == "ranked":
+        h_f, w_f = frame.shape[:2]
+        hdr_c = frame[:int(.08 * h_f), :int(.22 * w_f)]
+        ranked_ok = False
+        for sc in (1, 2):
+            img_h = cv2.resize(hdr_c, None, fx=sc, fy=sc) if sc > 1 else hdr_c
+            words_h = [normalize(t).strip() for t, _, pr in read_ocr(engine, img_h) if pr >= 0.60]
+            if any(b in w for w in words_h for b in ("一般", "雙人", "試煉")):
+                return {}
+            if any("積分" in w or w in ("<分", "《分", "〈分", "分") or (w.endswith("分") and len(w) <= 3) for w in words_h):
+                ranked_ok = True
+                break
+        if not ranked_ok:
+            return {}
+    else:
+        if not any(locate((left,0,.12,.055), {"一般對戰","一般對"}) for left in (.032,.037,.03)):
+            return {}
     buttons = {"開始": start}
     # 此字型下 RapidOCR 可能將「隊」讀成「隧」。
     team = locate((.84, .08, .99, .19), {"建立隊伍", "建立隧伍"})
@@ -330,13 +344,20 @@ def observe_lobby(frame, engine, *, queue_mode="normal"):
             tile = frame[int(.899*h):int(.962*h),int(.87*w):int(.967*w)]
             if any(re.fullmatch(r"\d{1,2}[:：][0-5]\d",normalize(t)) and p>=.8
                    for t,_,p in read_ocr(engine,tile)):
-                header = frame[:int(.06*h),int(.03*w):int(.15*w)]
-                timer_kws = ("積分對戰","積分對","積分") if is_ranked else ("一般對戰","一般對")
-                is_target_timer = any(
-                    normalize(t) in timer_kws and p>=.72
+                header = frame[:int(.08*h),:int(.22*w)] if is_ranked else frame[:int(.055*h),int(.03*w):int(.12*w)]
+                timer_words = [
+                    normalize(t).strip()
                     for scale in (1,2)
                     for t,_,p in read_ocr(engine,cv2.resize(header,None,fx=scale,fy=scale) if scale>1 else header)
-                )
+                    if p >= (0.60 if is_ranked else 0.75)
+                ]
+                if is_ranked:
+                    is_target_timer = (not any(b in w for w in timer_words for b in ("一般", "雙人", "試煉"))) and any(
+                        "積分" in w or w in ("<分", "《分", "〈分", "分") or (w.endswith("分") and len(w) <= 3)
+                        for w in timer_words
+                    )
+                else:
+                    is_target_timer = any(w in ("一般對戰","一般對") for w in timer_words)
                 q_page = "TFT 積分對戰配對中" if is_ranked else "TFT 一般對戰配對中"
                 page = q_page if is_target_timer else "TFT 配對中"
     return page, menu, buttons, rank
