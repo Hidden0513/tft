@@ -386,6 +386,7 @@ class BoardPlan:
             self.bench_failed_slots.clear()
             self.special_failed.clear()
             self.equip_failed_targets.clear()
+            self.failed.clear()
             self.special_unknown_stage = None
         self.known = {u:name for x,name in self.known.items() for u,_ in bench if abs(x-u)<22}
         self.roles = {new:name for pos,name in self.roles.items() if (new:=self.same_tile(pos,board))}
@@ -817,19 +818,36 @@ class BoardPlan:
         if used.count("EQUIP") < 4:
             return self.equip(frame,board,strict=bool(self.observed_stage))
 
+    def verify_equip_frames(self, plan, frames, *, confirmations=2):
+        """只覆核同一次拖曳。穩定扣件才接續合裝，來源持續未動才計失敗。"""
+        _, src, (tx, ty), (kind_id, need, count, result) = plan
+        consumed = unchanged = 0
+        for frame in frames:
+            if frame is None:
+                return None
+            board, bench = roster(frame)
+            pos = self.same_tile((tx, ty - 48), board)
+            if pos is None or not bench or self.collapsed(bench):
+                consumed = unchanged = 0
+                continue
+            slots = [xy for i, xy in self.components(frame) if i == kind_id]
+            consumed = consumed + 1 if len(slots) == count - 1 else 0
+            unchanged = unchanged + 1 if len(slots) == count and src in slots else 0
+            if consumed >= confirmations:
+                self.itemized.add(pos)
+                self.pending_pair = (need, pos, result) if need else None
+                return True
+        # 留足道具欄更新時間，不能在前兩幀仍未更新時就判定失敗。
+        if unchanged >= confirmations:
+            self.failed[kind_id] = self.failed.get(kind_id, 0) + 1
+            return False
+        return None
+
     def verify(self, plan, frame):
         kind, _, _, key = plan
-        board, bench = roster(frame)
         if kind == "EQUIP":
-            kind_id,need,count,result = key
-            pos = self.same_tile((plan[2][0],plan[2][1]-48),board)
-            remaining = sum(i==kind_id for i,_ in self.components(frame))
-            if pos is None or not bench or remaining!=count-1:
-                self.failed[kind_id] = self.failed.get(kind_id,0)+1
-                return False
-            self.itemized.add(pos)
-            self.pending_pair = (need,pos,result) if need else None
-            return True
+            return bool(self.verify_equip_frames(plan, (frame,), confirmations=1))
+        board, bench = roster(frame)
         if kind == "BENCH":
             ok = len(board)>key and not any(abs(plan[1][0]-x)<40 for x,_ in bench)
             if ok:

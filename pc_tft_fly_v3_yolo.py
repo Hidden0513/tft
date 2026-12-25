@@ -1623,6 +1623,14 @@ def main():
                         def current():
                             return canonical(cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR))
 
+                        def equip_frames():
+                            for delay in (.36, .14, .14, .14):
+                                time.sleep(delay)
+                                if not safe():
+                                    yield None
+                                    return
+                                yield current()
+
                         def near(p, q):
                             return abs(p[0]-q[0]) < .026 and abs(p[1]-q[1]) < .046
 
@@ -1912,7 +1920,22 @@ def main():
                                     label = {"BENCH":"上棋", "POSITION":"調整站位", "EQUIP":"分配裝備", "SWAP":"替換核心上陣"}[code]
                                     indicate({"BENCH":"BENCH", "POSITION":"POSITION", "SWAP":"POSITION"}.get(code, "WAIT"), label)
                                     used.append(code)
-                                    drag_unit(*screen(x,y),*screen(tx,ty),guard=safe)
+                                    dragged = drag_unit(*screen(x,y),*screen(tx,ty),guard=safe)
+                                    if code == "EQUIP":
+                                        if not dragged:
+                                            print(f"[裝備] {stage} 目標 {plan[2]} 拖曳中斷，未驗證")
+                                            continue
+                                        ok = board_plan.verify_equip_frames(plan, equip_frames())
+                                        if ok is False:
+                                            board_plan.record_equip_failure(plan[2])
+                                            print(f"[裝備] {stage} 目標 {plan[2]} 組件仍在原格，加入本回合黑名單")
+                                        elif ok is None:
+                                            # 第二件可能已消耗，不能讓舊的待合裝紀錄卡住後續操作。
+                                            if key[1] is None:
+                                                board_plan.pending_pair = None
+                                            print(f"[裝備] {stage} 目標 {plan[2]} 畫面不穩或驗證中斷，無法確認給裝")
+                                        print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
+                                        continue
                                     time.sleep(.36)
                                     after_act = current() if safe() else None
                                     if code == "SWAP" and after_act is not None:
@@ -1931,9 +1954,6 @@ def main():
                                         ok = after_act is not None and board_plan.verify(plan, after_act)
                                         if code == "BENCH" and not ok:
                                             board_plan.bench_failed_slots.add(bench_slot(int(x)))
-                                        elif code == "EQUIP" and not ok:
-                                            board_plan.record_equip_failure(plan[2])
-                                            print(f"[裝備] {stage} 目標 {plan[2]} 給裝未成功，加入本回合黑名單並改配次佳單位")
                                     print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                     continue
                                 if used.count("SPECIAL_EQUIP") < 4 and board and preparation(frame) and not board_plan.collapsed(bench) and safe():
