@@ -468,10 +468,26 @@ class Shared:
 
 
 class TFTEnv:
-    def __init__(self, shared: Shared, seed: int = 0, *, hide_guide: bool = False):
+    def __init__(
+        self,
+        shared: Shared,
+        seed: int = 0,
+        *,
+        hide_guide: bool = False,
+        opponent_scale_range: tuple[float, float] = (1.0, 1.0),
+        low_hp_drill_prob: float = 0.0,
+    ):
         self.S = shared
         self.cat = shared.catalog
         self.hide_guide = bool(hide_guide)
+        lo, hi = float(opponent_scale_range[0]), float(opponent_scale_range[1])
+        if lo > hi:
+            lo, hi = hi, lo
+        self.opponent_scale_range: tuple[float, float] = (lo, hi)
+        self.low_hp_drill_prob: float = max(0.0, min(1.0, float(low_hp_drill_prob)))
+        self.opponent_scale: float = 1.0
+        self._low_hp_drill_active: bool = False
+        self._low_hp_drill_applied: bool = False
         self.rng = random.Random(seed)
         self.reset(seed)
 
@@ -494,6 +510,16 @@ class TFTEnv:
         self.ocr_reads = 0
         self.bot_hps = [100] * len(BOT_ARCHETYPES)
         self.bot_offsets = [rng.uniform(-0.04, 0.04) for _ in BOT_ARCHETYPES]
+        if self.opponent_scale_range != (1.0, 1.0):
+            lo, hi = self.opponent_scale_range
+            self.opponent_scale = lo if abs(hi - lo) < 1e-9 else rng.uniform(lo, hi)
+        else:
+            self.opponent_scale = 1.0
+        if self.low_hp_drill_prob > 0.0:
+            self._low_hp_drill_active = rng.random() < self.low_hp_drill_prob
+        else:
+            self._low_hp_drill_active = False
+        self._low_hp_drill_applied = False
         self.eliminated = 0
         self.s_idx = -1
         self.done = False
@@ -562,6 +588,13 @@ class TFTEnv:
             self.board = _grant_item(self.board, core, self.cat)
         self.shop = _roll_shop(self.level, self.cat, _owned_counter(self.board, self.bench), rng)
         self._update_lock(self.shop)
+        if (
+            self._low_hp_drill_active
+            and not self._low_hp_drill_applied
+            and ((major == 3 and minor >= 5) or major >= 4)
+        ):
+            self._low_hp_drill_applied = True
+            self.hp = min(self.hp, rng.randint(24, 42))
         self.actions_this_round = 0
         self.rolls_this_round = 0
         self.sells_this_round = 0
@@ -722,6 +755,7 @@ class TFTEnv:
             if living:
                 powers = {
                     i: _bot_power_at(BOT_ARCHETYPES[i], self.s_idx, self.S.base_curve, self.bot_offsets[i], rng)
+                    * self.opponent_scale
                     for i in living
                 }
                 opp = rng.choice(living)

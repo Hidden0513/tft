@@ -51,6 +51,22 @@ _WORKER_SHARED: Optional[Shared] = None
 _WORKER_FLY: Optional[CommanderFly] = None
 
 
+def parse_scale_range(raw: str) -> tuple[float, float]:
+    """解析 --opponent-scale-range（例如 '1.10,1.30' -> (1.10, 1.30)）。"""
+    parts = [s.strip() for s in str(raw).split(",") if s.strip()]
+    if len(parts) == 1:
+        v = float(parts[0])
+        if v <= 0.0:
+            raise ValueError("opponent-scale-range 必須為正數")
+        return (v, v)
+    if len(parts) == 2:
+        lo, hi = float(parts[0]), float(parts[1])
+        if lo <= 0.0 or hi <= 0.0:
+            raise ValueError("opponent-scale-range 必須為正數")
+        return (lo, hi) if lo <= hi else (hi, lo)
+    raise ValueError(f"無法解析 opponent-scale-range: {raw!r}（格式範例：1.10,1.30）")
+
+
 def _load_commander_fly() -> Optional[CommanderFly]:
     p = ROOT / "commander_best.npz"
     if not p.exists():
@@ -578,9 +594,23 @@ def train(args):
 
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, eps=1e-5)
     N, T = args.envs, args.steps
+    opp_scale_range = parse_scale_range(getattr(args, "opponent_scale_range", "1.0,1.0"))
+    low_hp_drill = max(0.0, min(1.0, float(getattr(args, "low_hp_drill", 0.0))))
+    if opp_scale_range != (1.0, 1.0) or low_hp_drill > 0.0:
+        print(
+            f"[Curriculum] 啟用高壓課程化訓練：opponent_scale_range={opp_scale_range} "
+            f"low_hp_drill={low_hp_drill:.0%}",
+            flush=True,
+        )
     rng_env = np.random.default_rng(args.seed + 77)
     envs = [
-        TFTEnv(shared, args.seed * 100000 + i, hide_guide=bool(rng_env.random() < args.autonomous_prob))
+        TFTEnv(
+            shared,
+            args.seed * 100000 + i,
+            hide_guide=bool(rng_env.random() < args.autonomous_prob),
+            opponent_scale_range=opp_scale_range,
+            low_hp_drill_prob=low_hp_drill,
+        )
         for i in range(N)
     ]
     ep_seed = args.seed * 100000 + N
@@ -774,6 +804,17 @@ def main():
     p.add_argument("--bc-lr", type=float, default=1e-3)
     p.add_argument("--no-bc", action="store_true")
     p.add_argument("--autonomous-prob", type=float, default=0.5)
+    p.add_argument(
+        "--opponent-scale-range",
+        default="1.0,1.0",
+        help="離線對手戰力倍率區間，例如 1.10,1.30（預設 1.0,1.0 向下相容）",
+    )
+    p.add_argument(
+        "--low-hp-drill",
+        type=float,
+        default=0.0,
+        help="後期殘血鎖血演練機率 0.0~1.0，例如 0.2（預設 0.0 向下相容）",
+    )
     p.add_argument("--eval-every", type=int, default=10)
     p.add_argument("--eval-games", type=int, default=64)
     p.add_argument("--games", type=int, default=200)

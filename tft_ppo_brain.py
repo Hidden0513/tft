@@ -311,20 +311,32 @@ class PPOOnlineLearner:
         model: PPOBrain,
         device: str = "cpu",
         *,
-        lr: float = 2e-5,
+        lr: float = 8e-6,
         gamma: float = 0.995,
         lam: float = 0.95,
-        clip: float = 0.15,
+        clip: float = 0.12,
+        anchor_model: Optional[PPOBrain] = None,
+        kl_coef: float = 0.08,
     ):
         self.model = model
         self.device = device
         self.gamma = gamma
         self.lam = lam
         self.clip = clip
+        self.kl_coef = float(kl_coef)
+        self.anchor_model: Optional[PPOBrain] = None
+        if anchor_model is not None:
+            self.set_anchor(anchor_model)
         self.opt = torch.optim.Adam(self.model.parameters(), lr=lr, eps=1e-5)
         self.online_updates: int = 0
         self._snapshot: Optional[dict] = None
         self.clear_trajectory()
+
+    def set_anchor(self, anchor: PPOBrain) -> None:
+        self.anchor_model = copy.deepcopy(anchor).to(self.device)
+        self.anchor_model.eval()
+        for p in self.anchor_model.parameters():
+            p.requires_grad_(False)
 
     def clear_trajectory(self) -> None:
         self.obs_buf: list[np.ndarray] = []
@@ -405,6 +417,14 @@ class PPOOnlineLearner:
             vl = 0.5 * (ret_t - v).pow(2).mean()
             ent = dist.entropy().mean()
             loss = pg + 0.5 * vl - 0.005 * ent
+            if self.anchor_model is not None and self.kl_coef > 0.0:
+                with torch.no_grad():
+                    anc_logits, _ = self.anchor_model(o_t, m_t)
+                    anc_logp = F.log_softmax(anc_logits, dim=-1)
+                    anc_p = anc_logp.exp()
+                cur_logp = F.log_softmax(logits, dim=-1)
+                kl = (anc_p * (anc_logp - cur_logp) * m_t.float()).sum(dim=-1).mean()
+                loss = loss + self.kl_coef * kl
             self.opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 0.5)

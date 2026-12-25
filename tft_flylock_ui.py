@@ -71,6 +71,15 @@ LIVE_STATE = {
     "burst_level": 0.0,
     "last_burst_ts": 0.0,
     "burst_seq": 0,
+    "think": {
+        "autonomous": False,
+        "top_routes": [],
+        "urgency": 0.08,
+        "reserve_gold": 50,
+        "pivots": 0,
+        "reason": "待命推演中",
+        "deliberating": False,
+    },
 }
 
 
@@ -300,11 +309,13 @@ def demo_brain_loop():
                     import torch
                     from tft_ppo_brain import load_brain
                     from tft_ppo_env import Shared, TFTEnv
+                    from tft_think_engine import ThinkEngine
 
                     sh = Shared()
                     br = load_brain(ppo_file, device="cpu")
                     if br.obs_dim == sh.obs_dim:
-                        ppo_demo = (br, sh, TFTEnv(sh, seed=random.randint(1, 99999)))
+                        te = ThinkEngine(sh.catalog, ppo_brain=br, ppo_shared=sh, device="cpu")
+                        ppo_demo = (br, sh, TFTEnv(sh, seed=random.randint(1, 99999)), te)
                         ppo_mtime = mt
             except Exception:
                 ppo_demo = None
@@ -328,10 +339,14 @@ def demo_brain_loop():
                 if ppo_demo is not None:
                     import torch
 
-                    br, sh, env_d = ppo_demo
+                    br, sh, env_d, te_d = ppo_demo
                     if now >= next_switch:
                         if env_d.done:
                             env_d.reset(random.randint(1, 99999))
+                            te_d.reset_match()
+                        st_d = env_d.to_game_state()
+                        te_d.update_comp_routes(st_d)
+                        te_d.compute_budget_reserve(st_d)
                         o_t = torch.as_tensor(env_d.obs()[None])
                         m_t = torch.as_tensor(env_d.mask()[None])
                         with torch.no_grad():
@@ -344,13 +359,23 @@ def demo_brain_loop():
                         LIVE_STATE["gold"] = env_d.gold
                         LIVE_STATE["action"] = act_code
                         LIVE_STATE["action_label"] = act_lbl
-                        LIVE_STATE["neural"] = vec_8192
                         if act_code != "WAIT":
+                            LIVE_STATE["neural"] = vec_8192
+                            te_d.memory.last_reason = f"推演決策執行 {act_lbl} (Lv{env_d.level}, 餘{env_d.gold}金)"
+                            LIVE_STATE["think"] = te_d.build_ui_summary(deliberating=False)
                             LIVE_STATE["burst_level"] = 1.0
                             LIVE_STATE["last_burst_ts"] = now
                             LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
                             burst_until = now + 0.95
-                        next_switch = now + (0.55 if act_code != "WAIT" else 0.95)
+                        else:
+                            bg_vec, bg_sum = te_d.background_deliberate(st_d, force=True)
+                            LIVE_STATE["neural"] = bg_vec
+                            LIVE_STATE["think"] = bg_sum
+                            LIVE_STATE["burst_level"] = 0.76
+                            LIVE_STATE["last_burst_ts"] = now
+                            LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
+                            burst_until = now + 0.75
+                        next_switch = now + (0.45 if act_code != "WAIT" else 0.40)
                     firing = now < burst_until
                     dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
                     LIVE_STATE["burst_level"] = round(max(0.0, math.exp(-dt_b * 1.8)), 3) if firing else 0.0
@@ -492,8 +517,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .right-col {
     display: grid;
-    grid-template-rows: 1.12fr 1.06fr;
-    gap: 10px;
+    grid-template-rows: 1.18fr auto 0.92fr;
+    gap: 8px;
     min-height: 0;
   }
   .canvas-box { flex: 1; position: relative; min-height: 0; overflow: hidden; background: radial-gradient(circle at 46% 50%, #0b121c 0%, #05070b 75%); }
@@ -525,6 +550,98 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border-color: #fde68a;
     font-weight: 700;
     box-shadow: 0 0 14px rgba(251, 191, 36, 0.65);
+  }
+  .state-chip.thinking {
+    color: #041318;
+    background: #2dd4bf;
+    border-color: #99f6e4;
+    font-weight: 700;
+    box-shadow: 0 0 12px rgba(45, 212, 191, 0.55);
+  }
+  .think-body {
+    padding: 8px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11px;
+  }
+  .route-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .route-row {
+    display: grid;
+    grid-template-columns: 1fr 78px 40px;
+    align-items: center;
+    gap: 8px;
+  }
+  .route-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--text);
+  }
+  .route-tier {
+    display: inline-block;
+    min-width: 16px;
+    text-align: center;
+    padding: 0 4px;
+    margin-right: 5px;
+    border-radius: 2px;
+    font-weight: 700;
+    font-size: 10px;
+    background: rgba(45, 212, 191, 0.16);
+    color: var(--cyan);
+    border: 1px solid rgba(45, 212, 191, 0.4);
+  }
+  .route-bar-bg {
+    height: 6px;
+    background: #111923;
+    border: 1px solid #1c2836;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .route-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #2dd4bf, #38bdf8);
+    transition: width 0.2s ease;
+  }
+  .route-pct {
+    text-align: right;
+    color: var(--cyan);
+    font-size: 10px;
+  }
+  .urg-row {
+    display: grid;
+    grid-template-columns: 62px 1fr 42px;
+    align-items: center;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .urg-label { color: var(--muted); font-size: 10px; letter-spacing: 1px; }
+  .urg-bar-bg {
+    height: 7px;
+    background: #111923;
+    border: 1px solid #1c2836;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .urg-bar-fill {
+    height: 100%;
+    width: 8%;
+    background: var(--cyan);
+    transition: width 0.2s ease, background 0.2s ease;
+  }
+  .think-reason {
+    padding: 4px 7px;
+    background: #070a0f;
+    border-left: 2px solid var(--cyan);
+    color: #b8c9dc;
+    font-size: 10.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .region-counts {
     display: flex;
@@ -654,6 +771,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div>Dark = Dormant &middot; Bright Burst = Active Firing Wave</div>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <span><strong>THINK</strong> / DYNAMIC TOP-3 &amp; LOOKAHEAD</span>
+        <span id="think-budget" style="color: var(--amber);">保50金息 &middot; 轉陣 0</span>
+      </div>
+      <div class="think-body">
+        <div id="think-routes" class="route-list">
+          <div class="route-name" style="color: var(--muted);">等待對局盤面輸入，多線動態觀察中...</div>
+        </div>
+        <div class="urg-row">
+          <span class="urg-label">URGENCY</span>
+          <div class="urg-bar-bg"><div id="urg-fill" class="urg-bar-fill"></div></div>
+          <span id="urg-pct" class="route-pct">8%</span>
+        </div>
+        <div id="think-reason" class="think-reason">待命推演中</div>
       </div>
     </section>
 
@@ -1094,6 +1229,72 @@ async function pollState() {
       span.textContent = `${k}: ${v}`;
       tags.appendChild(span);
     });
+
+    const th = st.think || {};
+    const urgVal = Math.max(0, Math.min(1, Number(th.urgency ?? 0.08)));
+    const urgPct = Math.round(urgVal * 100);
+    const resGold = Number(th.reserve_gold ?? 50);
+    const pivots = Number(th.pivots ?? 0);
+    const budgetEl = document.getElementById("think-budget");
+    budgetEl.textContent = `${resGold <= 10 && urgVal >= 0.65 ? "破息鎖血" : "保息底線"} ${resGold}G · 轉陣 ${pivots}`;
+    budgetEl.style.color = urgVal >= 0.65 ? "#f87171" : (urgVal >= 0.45 ? "#fbbf24" : "#2dd4bf");
+
+    const urgFill = document.getElementById("urg-fill");
+    urgFill.style.width = `${urgPct}%`;
+    urgFill.style.background = urgVal >= 0.68 ? "#ef4444" : (urgVal >= 0.45 ? "#f59e0b" : "#2dd4bf");
+    const urgPctEl = document.getElementById("urg-pct");
+    urgPctEl.textContent = `${urgPct}%`;
+    urgPctEl.style.color = urgFill.style.background;
+
+    const reasonEl = document.getElementById("think-reason");
+    reasonEl.textContent = th.reason || "待命推演中";
+    reasonEl.style.borderLeftColor = th.deliberating ? "#2dd4bf" : "#fbbf24";
+
+    const routesWrap = document.getElementById("think-routes");
+    routesWrap.innerHTML = "";
+    const topRoutes = Array.isArray(th.top_routes) ? th.top_routes : [];
+    if (th.autonomous) {
+      const d = document.createElement("div");
+      d.className = "route-name";
+      d.style.color = "#38bdf8";
+      d.textContent = "PURE AUTONOMOUS // 零攻略純自主即時羈絆組陣";
+      routesWrap.appendChild(d);
+    } else if (topRoutes.length === 0) {
+      const d = document.createElement("div");
+      d.className = "route-name";
+      d.style.color = "var(--muted)";
+      d.textContent = "多線動態觀察進牌與裝備中（不硬鎖單陣）...";
+      routesWrap.appendChild(d);
+    } else {
+      topRoutes.slice(0, 3).forEach((rt) => {
+        const row = document.createElement("div");
+        row.className = "route-row";
+        const nameCol = document.createElement("div");
+        nameCol.className = "route-name";
+        const tierBadge = document.createElement("span");
+        tierBadge.className = "route-tier";
+        tierBadge.textContent = rt.tier || "A";
+        nameCol.appendChild(tierBadge);
+        nameCol.appendChild(document.createTextNode(`${rt.name || ""}${rt.core_2star ? " ★" + rt.core_2star : ""}`));
+
+        const barBg = document.createElement("div");
+        barBg.className = "route-bar-bg";
+        const barFill = document.createElement("div");
+        barFill.className = "route-bar-fill";
+        const pVal = Math.max(0, Math.min(100, Number(rt.pct || 0)));
+        barFill.style.width = `${pVal}%`;
+        barBg.appendChild(barFill);
+
+        const pctCol = document.createElement("div");
+        pctCol.className = "route-pct";
+        pctCol.textContent = `${pVal.toFixed(0)}%`;
+
+        row.appendChild(nameCol);
+        row.appendChild(barBg);
+        row.appendChild(pctCol);
+        routesWrap.appendChild(row);
+      });
+    }
   } catch (e) {}
 }
 setInterval(pollState, 120);
@@ -1199,8 +1400,17 @@ function animate() {
     rcSensEl.textContent = `SENS ${cSens}/${N_SENS}`;
     rcKcEl.textContent = `KC ${cKc}/${N_KC}`;
     rcDecEl.textContent = `DEC ${cDec}/${N_DEC}`;
-    stateChip.textContent = isFiring ? `FIRING · ${currentState.action_label || activeKey}` : "STANDBY · QUIET";
-    stateChip.className = isFiring ? "state-chip firing" : "state-chip";
+    const isDelib = Boolean(currentState.think && currentState.think.deliberating);
+    if (isFiring && activeKey === "WAIT" && isDelib) {
+      stateChip.textContent = "THINKING · 2.8Hz LOOKAHEAD";
+      stateChip.className = "state-chip thinking";
+    } else if (isFiring) {
+      stateChip.textContent = `FIRING · ${currentState.action_label || activeKey}`;
+      stateChip.className = "state-chip firing";
+    } else {
+      stateChip.textContent = "STANDBY · QUIET";
+      stateChip.className = "state-chip";
+    }
     drawScope(pct / 100, isFiring);
   }
 
@@ -1350,6 +1560,17 @@ class FlylockHandler(BaseHTTPRequestHandler):
                             pass
                     elif reg is None:
                         LIVE_STATE["capture_region"] = None
+                if "think" in data and isinstance(data["think"], dict):
+                    th = data["think"]
+                    LIVE_STATE["think"] = {
+                        "autonomous": bool(th.get("autonomous", False)),
+                        "top_routes": list(th.get("top_routes", []))[:3],
+                        "urgency": float(th.get("urgency", 0.08)),
+                        "reserve_gold": int(th.get("reserve_gold", 50)),
+                        "pivots": int(th.get("pivots", 0)),
+                        "reason": str(th.get("reason", "")),
+                        "deliberating": bool(th.get("deliberating", False)),
+                    }
                 prev_act = LIVE_STATE.get("action", "WAIT")
                 prev_neural = LIVE_STATE.get("neural", [])
                 new_act = data.get("action", prev_act)
@@ -1362,8 +1583,14 @@ class FlylockHandler(BaseHTTPRequestHandler):
                         b_sub = incoming[::step_s]
                         neural_delta = sum(abs(a - b) for a, b in zip(a_sub, b_sub)) / max(1, len(a_sub))
                     LIVE_STATE["neural"] = incoming
+                is_delib = bool(LIVE_STATE.get("think", {}).get("deliberating", False))
+                since_last_burst = now - float(LIVE_STATE.get("last_burst_ts", 0.0))
                 if (new_act != "WAIT") or (neural_delta > 0.035):
                     LIVE_STATE["burst_level"] = 1.0
+                    LIVE_STATE["last_burst_ts"] = now
+                    LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
+                elif is_delib and (neural_delta > 0.008 or since_last_burst >= 0.34):
+                    LIVE_STATE["burst_level"] = 0.76
                     LIVE_STATE["last_burst_ts"] = now
                     LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
                 LIVE_STATE["last_agent_push"] = now

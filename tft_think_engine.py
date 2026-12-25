@@ -1,0 +1,1188 @@
+"""TFT 自主多步推演思考引擎（階段 B：動態 Top-3 攻略參考 + 2~3 步前瞻推演 + 對局工作記憶 + 全程 8192 神經活化）。
+
+核心設計：
+1. 多線動態攻略參考（Flexible Top-3 Comp Tracking）：
+   - 讀取 choko_meta.json 作為版本字典（唯讀），依場上/備戰星級進度、成型距離與裝備組件動態計算相容分。
+   - 3-5 前保持多線彈性不鎖死；3-5 / 4-1 若進高費 2★ 核心或關鍵裝備可自動平滑轉陣。
+2. 多步盤面推演（2~3 步 Lookahead Beam Search）：
+   - 結合 8192 神經元 PPOBrain 先驗/價值 V 與戰棋物理（對子升 2★/3★、羈絆斷點、利息門檻、標準升等節奏）做多步推演。
+3. 對局內工作記憶與止血機制（Working Memory & Survival Urgency）：
+   - 追蹤近 3 回合掉血與當前階段血量計算 urgency (0..1)；高急迫度時自動破除 50 金利息限制，優先拉等補人口與高頻 D 牌搜二星鎖血。
+4. 統一棋子動態保留評分（Unified Unit Valuation）：
+   - 統一評估所有棋子保留價值，最低分非核心/非對子 1★ 雜牌進入清倉佇列；裝備優先配給當前最強過渡打工仔。
+5. 背景反事實推演（Background Deliberation）：
+   - 戰鬥與待機期間以 2~3 Hz 模擬下一回合進牌與血量分支並前向推論 PPOBrain，維持 8192 神經元全程真實活化。
+"""
+from __future__ import annotations
+
+from collections import Counter, deque
+from dataclasses import dataclass, replace
+import math
+from pathlib import Path
+import time
+from typing import Iterable, Optional, Sequence
+
+try:
+    import tft_runtime  # noqa: F401
+except Exception:
+    pass
+import numpy as np
+import torch
+
+from tft_evaluator import (
+    COPY_EQUIV,
+    Catalog,
+    GameState,
+    MAX_BENCH,
+    MAX_LEVEL,
+    UnitState,
+    _board_combat_power,
+    parse_stage,
+    sell_value,
+    simulate_add_unit,
+    total_trait_score,
+    trait_counts,
+    trait_tier_score,
+    unit_base_power,
+    unit_cost,
+    unit_slots,
+)
+from tft_ppo_brain import PPOBrain
+from tft_ppo_env import (
+    A_BUY,
+    A_DEPLOY,
+    A_END,
+    A_LEVEL,
+    A_REROLL,
+    A_SELL_BENCH,
+    A_SWAP,
+    MAX_ACTIONS_PER_ROUND,
+    MAX_BOARD,
+    MAX_ROLLS_PER_ROUND,
+    N_ACTIONS,
+    Shared,
+    stage_to_index,
+)
+from tft_sim_trainer import CompDef, load_meta_comps, objective_combat_power
+
+# 基礎散裝編號對應定位：1弓(AD) 2斗篷(Tank) 3鎖甲(Tank) 4大劍(AD) 5魔棒(AP) 6眼淚(AP) 7腰帶(Tank) 8手套(Carry)
+AD_COMPONENTS = frozenset({1, 4, 8})
+AP_COMPONENTS = frozenset({5, 6, 8})
+TANK_COMPONENTS = frozenset({2, 3, 7})
+
+# 標準營運目標等級曲線：(major, minor) -> 理想最低等級
+STANDARD_TEMPO_LEVEL: dict[tuple[int, int], int] = {
+    (2, 1): 4,
+    (2, 5): 5,
+    (3, 2): 6,
+    (3, 5): 6,
+    (4, 1): 7,
+    (4, 2): 8,
+    (4, 5): 8,
+    (5, 1): 8,
+    (5, 2): 9,
+    (5, 5): 9,
+}
+
+
+@dataclass(frozen=True)
+class CompRoute:
+    name: str
+    tier: str
+    weight: float          # 正規化於 Top-3 之權重 (0..1)
+    raw_score: float       # 原始相容總分
+    core: frozenset[str]
+    flex: frozenset[str]
+    matched_core: tuple[str, ...]
+    core_2star: int
+
+
+@dataclass(frozen=True)
+class UnitValuation:
+    location: str          # "board" | "bench"
+    index: int
+    name: Optional[str]
+    star: int
+    cost: int
+    items: int
+    score: float
+    is_pair: bool
+    is_route_core: bool
+    route_weight: float
+    trait_delta: float
+    replaceable_junk: bool
+
+
+@dataclass(frozen=True)
+class PlanRecommendation:
+    act_code: str                  # "SHOP_1..5" | "SELL" | "F_LEVEL" | "D_REROLL" | "WAIT"
+    ppo_action: int                # 對應 0..135 原子動作
+    beam_score: float
+    expected_power: float
+    expected_gold: int
+    sell_bench_idx: Optional[int] = None
+    shop_slot: Optional[int] = None
+    reason: str = ""
+
+
+def compute_survival_urgency(
+    stage: str,
+    hp: Optional[int],
+    recent_hp_drops: Sequence[int] = (),
+    streak: int = 0,
+) -> float:
+    """依階段、當前血量與近 2~3 回合失血速度計算保血急迫度 urgency (0.0 ~ 1.0)。"""
+    major, minor = parse_stage(stage)
+    safe_hp = 100 if hp is None else max(0, min(100, int(hp)))
+
+    # 1. 基礎血量壓力
+    if safe_hp >= 78:
+        u = 0.08
+    elif safe_hp > 45:
+        u = 0.12 + ((78.0 - safe_hp) / 33.0) * 0.36
+    else:
+        u = 0.62 + ((45.0 - safe_hp) / 45.0) * 0.38
+
+    # 2. 第 4 階段以後殘血 (HP <= 45) 強制拉高急迫度破息鎖血
+    if major >= 4 and safe_hp <= 45:
+        u = max(u, 0.74 + ((45.0 - safe_hp) / 45.0) * 0.26)
+    elif major >= 5 and safe_hp <= 60:
+        u = max(u, 0.65)
+    elif major == 3 and minor >= 5 and safe_hp <= 42:
+        u = max(u, 0.68)
+
+    # 3. 連續失血止血觸發：連續 2 回合掉血 >= 10，或近 2 回合累計失血 >= 22
+    drops = [int(d) for d in recent_hp_drops if d is not None]
+    if len(drops) >= 2 and drops[-1] >= 10 and drops[-2] >= 10:
+        u = max(u + 0.25, 0.78)
+    elif len(drops) >= 2 and (drops[-1] + drops[-2]) >= 22:
+        u = max(u + 0.20, 0.72)
+    elif drops and drops[-1] >= 15:
+        u = max(u + 0.16, 0.66)
+
+    if streak <= -4 and major >= 3 and safe_hp <= 58:
+        u += 0.12
+
+    return round(float(max(0.0, min(1.0, u))), 3)
+
+
+def target_tempo_level(stage: str) -> int:
+    major, minor = parse_stage(stage)
+    if major <= 1:
+        return 3
+    best_lv = 4
+    for (mj, mn), lv in STANDARD_TEMPO_LEVEL.items():
+        if (major, minor) >= (mj, mn):
+            best_lv = max(best_lv, lv)
+    return best_lv
+
+
+class WorkingMemory:
+    """對局內短期工作記憶：記錄回合血量軌跡、連敗失血、主線轉陣歷史與最新推演理由。"""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.last_stage: Optional[str] = None
+        self.last_hp: Optional[int] = None
+        self.recent_hp_drops: deque[int] = deque(maxlen=3)
+        self.primary_route_history: deque[str] = deque(maxlen=6)
+        self.pivot_count: int = 0
+        self.urgency: float = 0.08
+        self.reserve_gold: int = 50
+        self.last_reason: str = "開局觀察進牌"
+        self.bg_tick: int = 0
+
+    def observe_round(self, stage: str, hp: Optional[int], streak: int = 0) -> float:
+        if stage and stage != self.last_stage:
+            if (
+                self.last_stage
+                and not self.last_stage.startswith("1-")
+                and not self.last_stage.endswith(("-4", "-7"))
+                and self.last_hp is not None
+                and hp is not None
+            ):
+                drop = max(0, int(self.last_hp) - int(hp))
+                if drop <= 45:
+                    self.recent_hp_drops.append(drop)
+            self.last_stage = stage
+        if hp is not None and 0 < int(hp) <= 100:
+            self.last_hp = int(hp)
+        self.urgency = compute_survival_urgency(
+            stage or (self.last_stage or "2-1"),
+            hp if hp is not None else self.last_hp,
+            tuple(self.recent_hp_drops),
+            streak=streak,
+        )
+        return self.urgency
+
+    def record_primary_route(self, route_name: str, stage: str) -> bool:
+        """記錄當前第一順位路線；若 3-5 後發生實質主線切換則計為一次主動轉陣。"""
+        if not route_name:
+            return False
+        pivoted = False
+        if self.primary_route_history and self.primary_route_history[-1] != route_name:
+            maj, mn = parse_stage(stage)
+            if (maj == 3 and mn >= 5) or maj >= 4:
+                self.pivot_count += 1
+                pivoted = True
+        self.primary_route_history.append(route_name)
+        return pivoted
+
+
+class ThinkEngine:
+    """整合多線動態攻略參考、2~3 步前瞻推演、統一棋子評分與背景 8192 神經推演之思考核心。"""
+
+    def __init__(
+        self,
+        catalog: Catalog,
+        *,
+        ppo_brain: Optional[PPOBrain] = None,
+        ppo_shared: Optional[Shared] = None,
+        meta_path: Path | None = None,
+        device: str = "cpu",
+        autonomous: bool = False,
+    ):
+        self.catalog = catalog
+        self.ppo_brain = ppo_brain
+        self.ppo_shared = ppo_shared
+        self.device = device
+        self.autonomous = bool(autonomous)
+        self.comps: list[CompDef] = [] if self.autonomous else load_meta_comps(catalog, meta_path)
+        self.comp_profiles: dict[str, str] = {c.name: self._infer_comp_item_profile(c) for c in self.comps}
+        self.memory = WorkingMemory()
+        self.top_routes: list[CompRoute] = []
+        self._last_bg_ts: float = 0.0
+        self._last_bg_neural: list[float] = [0.05] * 8192
+        self._last_state: Optional[GameState] = None
+        self._last_components: tuple[int, ...] = ()
+        self._last_obs_np: Optional[np.ndarray] = None
+        self._last_logits_1d: Optional[torch.Tensor] = None
+        self._last_v_pred: float = 0.0
+
+    def _infer_comp_item_profile(self, comp: CompDef) -> str:
+        """由核心高費英雄射程與名稱推斷陣容主要裝備屬性偏好 (ad / ap / balanced)。"""
+        ap_kws = ("法", "魔", "星朵拉", "安妮", "歐羅拉", "卡爾瑟斯", "馬爾札哈", "柔依", "珍娜", "梅爾", "弗拉迪米爾")
+        ad_kws = ("剎雅", "吉茵珂絲", "達瑞文", "凱爾", "姬亞娜", "燼", "凱莎", "法洛士", "煞蜜拉", "歐拉夫")
+        ap_hits = sum(1 for n in comp.core if any(k in n for k in ap_kws))
+        ad_hits = sum(1 for n in comp.core if any(k in n for k in ad_kws))
+        if ad_hits > ap_hits:
+            return "ad"
+        if ap_hits > ad_hits:
+            return "ap"
+        return "balanced"
+
+    def reset_match(self) -> None:
+        self.memory.reset()
+        self.top_routes = []
+        self._last_state = None
+        self._last_components = ()
+
+    def on_stage_change(self, stage: str, hp: Optional[int], streak: int = 0) -> float:
+        return self.memory.observe_round(stage, hp, streak=streak)
+
+    # ------------------------------------------------------------------
+    # 1. 多線動態攻略參考（Top-3 Routes & Stage 3-5/4-1 Smooth Pivot）
+    # ------------------------------------------------------------------
+    def update_comp_routes(
+        self,
+        state: GameState,
+        component_ids: Sequence[int] = (),
+    ) -> list[CompRoute]:
+        self._last_state = state
+        self._last_components = tuple(int(c) for c in component_ids)
+        if self.autonomous or not self.comps:
+            self.top_routes = []
+            return []
+
+        cat = self.catalog
+        major, minor = parse_stage(state.stage)
+        early_flex_phase = (major < 3) or (major == 3 and minor < 5)
+
+        # 統計場上與備戰每位英雄最高星級與等價張數
+        max_star: dict[str, int] = {}
+        copies: Counter[str] = Counter()
+        itemized_names: set[str] = set()
+        for u in state.board + state.bench:
+            if not u.name:
+                continue
+            rname = cat.resolve(u.name) or u.name
+            max_star[rname] = max(max_star.get(rname, 0), int(u.star))
+            copies[rname] += COPY_EQUIV.get(u.star, 1)
+            if u.items > 0:
+                itemized_names.add(rname)
+
+        shop_resolved = [cat.resolve(s) or s for s in state.shop if s]
+        comp_set = Counter(int(x) for x in component_ids)
+        ad_cnt = sum(comp_set[k] for k in AD_COMPONENTS)
+        ap_cnt = sum(comp_set[k] for k in AP_COMPONENTS)
+
+        tier_bonus_map = {"S": 0.95, "A": 0.65, "B": 0.30, "C": 0.0}
+        tier_decay = 1.0 if early_flex_phase else 0.45
+
+        scored: list[tuple[float, CompDef, list[str], int]] = []
+        for comp in self.comps:
+            sc = tier_bonus_map.get(comp.tier, 0.1) * tier_decay
+            matched_c: list[str] = []
+            c_2star = 0
+
+            for cname in comp.core:
+                st = max_star.get(cname, 0)
+                info = cat.get(cname)
+                cost = info.cost if info else 2
+                if st > 0:
+                    matched_c.append(cname)
+                    if st == 1:
+                        sc += 2.4 + (0.85 if copies[cname] >= 2 else 0.0)
+                    elif st == 2:
+                        c_2star += 1
+                        # 高費 2★ 核心大幅拉升路線分數，驅動 3-5 / 4-1 自然轉陣
+                        sc += 6.6 + 1.35 * max(0, cost - 2)
+                    else:
+                        c_2star += 1
+                        sc += 10.5 + 1.5 * max(0, cost - 2)
+                    if cname in itemized_names:
+                        sc += 2.6 + 0.4 * max(0, cost - 2)
+                elif cname in shop_resolved and ( info is None or state.gold >= info.cost ):
+                    sc += 1.15
+
+            for fname in comp.flex:
+                st = max_star.get(fname, 0)
+                info = cat.get(fname)
+                cost = info.cost if info else 2
+                if st == 1:
+                    sc += 1.05 + (0.40 if copies[fname] >= 2 else 0.0)
+                elif st >= 2:
+                    sc += 2.65 + 0.55 * max(0, cost - 2)
+                elif fname in shop_resolved:
+                    sc += 0.35
+
+            # 成型距離加分
+            if comp.core:
+                sc += 2.4 * (len(matched_c) / float(len(comp.core)))
+
+            # 裝備組件契合度加分
+            prof = self.comp_profiles.get(comp.name, "balanced")
+            if prof == "ad" and ad_cnt > ap_cnt:
+                sc += min(2.6, 0.85 * (ad_cnt - ap_cnt + 1))
+            elif prof == "ap" and ap_cnt > ad_cnt:
+                sc += min(2.6, 0.85 * (ap_cnt - ad_cnt + 1))
+            elif comp_set:
+                sc += 0.45
+
+            scored.append((sc, comp, matched_c, c_2star))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        top_raw = scored[:3]
+        if not top_raw:
+            self.top_routes = []
+            return []
+
+        # 3-5 前高溫度保持多線彈性；3-5 後低溫度聚焦主線但允許高費 2★ 超車轉陣
+        tau = 3.1 if early_flex_phase else 1.75
+        max_s = top_raw[0][0]
+        exps = [math.exp((item[0] - max_s) / tau) for item in top_raw]
+        sum_e = sum(exps) or 1.0
+
+        routes: list[CompRoute] = []
+        for (sc, comp, mc, c2), e_val in zip(top_raw, exps):
+            routes.append(
+                CompRoute(
+                    name=comp.name,
+                    tier=comp.tier,
+                    weight=round(e_val / sum_e, 3),
+                    raw_score=round(sc, 2),
+                    core=comp.core,
+                    flex=comp.flex,
+                    matched_core=tuple(mc),
+                    core_2star=c2,
+                )
+            )
+        self.top_routes = routes
+        if routes:
+            self.memory.record_primary_route(routes[0].name, state.stage)
+        return routes
+
+    def unit_route_weight(self, name: Optional[str]) -> tuple[float, bool]:
+        """回傳該英雄在當前 Top-3 路線中的綜合權重 (0..1) 與是否為任一 Top-2 核心。"""
+        if not name or not self.top_routes:
+            return 0.0, False
+        rname = self.catalog.resolve(name) or name
+        w_sum = 0.0
+        is_core = False
+        for idx, r in enumerate(self.top_routes):
+            if rname in r.core:
+                w_sum += r.weight * 1.0
+                if idx < 2 and r.weight >= 0.25:
+                    is_core = True
+            elif rname in r.flex:
+                w_sum += r.weight * 0.55
+        return min(1.0, w_sum), is_core
+
+    def dynamic_target_sets(self) -> tuple[frozenset[str], frozenset[str]]:
+        """匯出動態 Top-3 參考目標集合供 PPO 觀測與棋盤過渡使用（不鎖死單陣）。"""
+        if self.autonomous or not self.top_routes:
+            return frozenset(), frozenset()
+        primary = self.top_routes[0]
+        cores = set(primary.core)
+        flexes = set(primary.flex)
+        for r in self.top_routes[1:]:
+            if r.weight >= 0.22:
+                flexes.update(r.core)
+                flexes.update(r.flex)
+        return frozenset(cores), frozenset(flexes - cores)
+
+    # ------------------------------------------------------------------
+    # 2. 對局工作記憶預算規劃（打破 50 元利息死守）
+    # ------------------------------------------------------------------
+    def compute_budget_reserve(self, state: GameState) -> tuple[int, str]:
+        """依當前 urgency 與階段決定最低保留金幣（高急迫度自動破息鎖血）。"""
+        u = self.memory.observe_round(state.stage, state.hp, streak=state.streak)
+        major, _ = parse_stage(state.stage)
+        gold = max(0, int(state.gold or 0))
+
+        if major <= 1:
+            res, tag = 0, "野怪開局全買"
+        elif u >= 0.80 or (state.hp is not None and state.hp <= 28):
+            res, tag = 0, f"極危止血(Urg={u:.2f})全花破息鎖血"
+        elif u >= 0.65:
+            res, tag = 10, f"高壓止血(Urg={u:.2f})破50息降底10金"
+        elif u >= 0.45:
+            res = min(30, (gold // 10) * 10)
+            res = max(0, res - 10) if gold >= 30 else 0
+            tag = f"中度承壓(Urg={u:.2f})彈性保20~30息提節奏"
+        else:
+            res = min(50, (gold // 10) * 10)
+            if major == 2 and res > 30:
+                res = 30
+            tag = f"穩血營運(Urg={u:.2f})保{res}金利息"
+
+        self.memory.reserve_gold = res
+        return res, tag
+
+    # ------------------------------------------------------------------
+    # 3. 統一棋子動態保留評分與爛牌清倉佇列
+    # ------------------------------------------------------------------
+    def valuate_units(self, state: GameState) -> tuple[list[UnitValuation], list[UnitValuation]]:
+        """計算場上與備戰席所有棋子之統一保留價值，標記可優先清倉的備戰席雜牌。"""
+        cat = self.catalog
+        star1_cnt: Counter[str] = Counter()
+        star2_cnt: Counter[str] = Counter()
+        board_cnt: Counter[str] = Counter()
+
+        for u in state.board:
+            if u.name:
+                rn = cat.resolve(u.name) or u.name
+                board_cnt[rn] += 1
+                if u.star == 1:
+                    star1_cnt[rn] += 1
+                elif u.star == 2:
+                    star2_cnt[rn] += 1
+        for u in state.bench:
+            if u.name:
+                rn = cat.resolve(u.name) or u.name
+                if u.star == 1:
+                    star1_cnt[rn] += 1
+                elif u.star == 2:
+                    star2_cnt[rn] += 1
+
+        base_t_score = total_trait_score([u.name for u in state.board], cat)
+
+        def _eval_one(u: UnitState, loc: str, idx: int) -> UnitValuation:
+            rname = (cat.resolve(u.name) or u.name) if u.name else None
+            cost = unit_cost(u, cat)
+            star = max(1, min(3, int(u.star)))
+            items = max(0, int(u.items))
+            is_pair = bool(
+                rname
+                and ((star == 1 and star1_cnt[rname] >= 2) or (star == 2 and star2_cnt[rname] >= 2))
+            )
+            rw, is_core = self.unit_route_weight(rname)
+
+            if loc == "board":
+                if not rname or board_cnt[rname] > 1:
+                    t_delta = 0.0
+                else:
+                    without = [x.name for k, x in enumerate(state.board) if k != idx]
+                    t_delta = max(0.0, base_t_score - total_trait_score(without, cat))
+                dep_bonus = 3.4 if (not rname or board_cnt[rname] == 1) else -1.5
+            else:
+                if not rname or board_cnt[rname] >= 1:
+                    t_delta = 0.0
+                else:
+                    with_u = [x.name for x in state.board] + [rname]
+                    t_delta = max(0.0, total_trait_score(with_u, cat) - base_t_score)
+                dep_bonus = 0.0
+
+            star_val = {1: 2.0 * cost, 2: 5.8 * cost + 4.5, 3: 14.0 * cost + 10.0}[star]
+            sc = (
+                star_val
+                + dep_bonus
+                + 9.5 * items
+                + (5.2 + 0.7 * cost if is_pair else 0.0)
+                + 2.5 * t_delta
+                + 6.8 * rw
+                + (2.2 if is_core else 0.0)
+            )
+            if rname is None:
+                sc = 4.0 + 9.5 * items
+
+            is_junk = bool(
+                loc == "bench"
+                and rname is not None
+                and star == 1
+                and items == 0
+                and not is_pair
+                and not is_core
+                and rw < 0.26
+            )
+            return UnitValuation(
+                location=loc,
+                index=idx,
+                name=rname,
+                star=star,
+                cost=cost,
+                items=items,
+                score=round(sc, 2),
+                is_pair=is_pair,
+                is_route_core=is_core,
+                route_weight=round(rw, 3),
+                trait_delta=round(t_delta, 2),
+                replaceable_junk=is_junk,
+            )
+
+        board_vals = [_eval_one(u, "board", i) for i, u in enumerate(state.board)]
+        bench_vals = [_eval_one(u, "bench", i) for i, u in enumerate(state.bench)]
+        return board_vals, bench_vals
+
+    def get_clearance_queue(self, state: GameState) -> list[UnitValuation]:
+        """回傳備戰席可安全清倉賣出之低價值雜牌佇列（由最低分排到較高分，絕不誤賣對子與核心）。"""
+        _, bench_vals = self.valuate_units(state)
+        junk = [v for v in bench_vals if v.replaceable_junk]
+        junk.sort(key=lambda v: (v.score, v.cost))
+        return junk
+
+    def rank_item_holders(self, state: GameState, role: str = "carry") -> list[int]:
+        """為當前裝備挑選場上最佳過渡打工／主C配戴順位（不苦等未抽到的高費卡）。"""
+        board_vals, _ = self.valuate_units(state)
+        scored: list[tuple[float, int]] = []
+        for bv in board_vals:
+            if bv.items >= 3:
+                continue
+            info = self.catalog.get(bv.name) if bv.name else None
+            rng = info.attack_range if info else 1
+            role_fit = 0.0
+            if role == "front":
+                role_fit = 4.5 if rng <= 2 else -2.0
+            elif role in ("ad", "ap", "carry"):
+                role_fit = 3.5 if rng >= 3 else 1.0
+            scored.append((bv.score + role_fit, bv.index))
+        scored.sort(reverse=True)
+        return [idx for _, idx in scored]
+
+    # ------------------------------------------------------------------
+    # 4. 多步前瞻盤面推演（2~3 步 Lookahead Beam Search + 8192 PPO 先驗）
+    # ------------------------------------------------------------------
+    def _ppo_priors(
+        self,
+        state: GameState,
+        used: Sequence[str],
+        legal_mask: np.ndarray,
+    ) -> tuple[np.ndarray, float, list[float]]:
+        """執行 8192 神經元前向推論，取得各原子動作 log-prob 先驗、價值 V 與 8192 維神經活性。"""
+        if self.ppo_brain is None or self.ppo_shared is None:
+            uniform = np.where(legal_mask, 0.0, -1e9).astype(np.float32)
+            self._last_obs_np = None
+            self._last_logits_1d = None
+            self._last_v_pred = 0.0
+            return uniform, 0.0, [0.05] * 8192
+        st_str = state.stage or "2-1"
+        s_idx, major, minor = stage_to_index(st_str)
+        c_t, f_t = self.dynamic_target_sets()
+        obs_np = self.ppo_shared.encode_obs(
+            hp=state.hp if state.hp is not None else (self.memory.last_hp or 100),
+            gold=max(0, int(state.gold or 0)),
+            level=state.level,
+            xp=state.xp,
+            streak=state.streak,
+            s_idx=s_idx,
+            major=major,
+            minor=minor,
+            is_pve=(major == 1) or (minor == 7),
+            is_carousel=(major >= 2) and (minor == 4),
+            actions_this_round=min(MAX_ACTIONS_PER_ROUND, len(used)),
+            rolls_this_round=min(MAX_ROLLS_PER_ROUND, used.count("D_REROLL")),
+            board=state.board[:MAX_BOARD],
+            bench=state.bench[:MAX_BENCH],
+            shop=state.shop[:5],
+            win_rate=0.5,
+            core_targets=c_t,
+            flex_targets=f_t,
+            hide_guide=self.autonomous,
+        )
+        obs_t = torch.as_tensor(obs_np[None], device=self.device)
+        mask_t = torch.as_tensor(legal_mask[None], device=self.device)
+        with torch.no_grad():
+            logits, val = self.ppo_brain(obs_t, mask_t)
+            log_probs = torch.log_softmax(logits[0], dim=-1).cpu().numpy()
+            v_pred = float(val[0].item())
+            ui_8192 = self.ppo_brain.activity_ui(obs_t)
+        self._last_obs_np = obs_np
+        self._last_logits_1d = logits[0]
+        self._last_v_pred = v_pred
+        self._last_bg_neural = ui_8192
+        return log_probs, v_pred, ui_8192
+
+    def _simulate_best_board_fill(self, board: tuple[UnitState, ...], bench: tuple[UnitState, ...], level: int):
+        """在推演分支內部模擬買牌或升等後的最佳自動上陣／強換弱結果（推演第 2~3 步）。"""
+        cat = self.catalog
+        sim_b = list(board)
+        sim_bn = list(bench)
+        used_slots = sum(unit_slots(u, cat) for u in sim_b)
+        b_names = {(cat.resolve(u.name) or u.name) for u in sim_b if u.name}
+
+        # Step A: 補滿空人口（優先不重複高戰力/羈絆棋）
+        while used_slots < level and sim_bn and len(sim_b) < MAX_BOARD:
+            best_k = None
+            best_gain = -1e9
+            cur_p = objective_combat_power(sim_b, cat)
+            for k, u in enumerate(sim_bn):
+                sl = unit_slots(u, cat)
+                if used_slots + sl > level:
+                    continue
+                rn = (cat.resolve(u.name) or u.name) if u.name else None
+                dup_pen = -4.0 if (rn and rn in b_names and u.star <= 1) else 0.0
+                rw, _ = self.unit_route_weight(rn)
+                cand_p = objective_combat_power(sim_b + [u], cat) - cur_p + 2.5 * rw + dup_pen
+                if cand_p > best_gain:
+                    best_gain = cand_p
+                    best_k = k
+            if best_k is None:
+                break
+            chosen = sim_bn.pop(best_k)
+            sim_b.append(chosen)
+            used_slots += unit_slots(chosen, cat)
+            if chosen.name:
+                b_names.add(cat.resolve(chosen.name) or chosen.name)
+
+        # Step B: 若備戰有明顯更強的 2★/高費核心可替換場上無裝 1★ 弱棋
+        if sim_b and sim_bn:
+            cur_p = objective_combat_power(sim_b, cat)
+            best_pair = None
+            best_delta = 1.25
+            for k, bu in enumerate(sim_bn):
+                if unit_slots(bu, cat) != 1 or not bu.name:
+                    continue
+                rbn = cat.resolve(bu.name) or bu.name
+                rw_in, _ = self.unit_route_weight(rbn)
+                for j, fu in enumerate(sim_b):
+                    if fu.items > 0 or unit_slots(fu, cat) != 1:
+                        continue
+                    rfn = (cat.resolve(fu.name) or fu.name) if fu.name else None
+                    if rbn == rfn:
+                        continue
+                    others = {(cat.resolve(x.name) or x.name) for idx_x, x in enumerate(sim_b) if idx_x != j and x.name}
+                    if bu.star <= 1 and rbn in others:
+                        continue
+                    rw_out, _ = self.unit_route_weight(rfn)
+                    trial_b = sim_b[:j] + [bu] + sim_b[j + 1:]
+                    gain = (objective_combat_power(trial_b, cat) - cur_p) + 2.2 * (rw_in - rw_out)
+                    if gain > best_delta:
+                        best_delta = gain
+                        best_pair = (k, j)
+            if best_pair is not None:
+                k, j = best_pair
+                sim_b[j], sim_bn[k] = sim_bn[k], sim_b[j]
+
+        return tuple(sim_b), tuple(sim_bn)
+
+    def _score_lookahead_state(
+        self,
+        board: tuple[UnitState, ...],
+        bench: tuple[UnitState, ...],
+        gold: int,
+        level: int,
+        xp: int,
+        stage: str,
+        urgency: float,
+    ) -> float:
+        """評估 2~3 步推演終端盤面之綜合效用（即時戰力 + 對子/路線潛力 + 動態利息效用 + 等級節奏）。"""
+        cat = self.catalog
+        combat_p = objective_combat_power(board, cat)
+
+        # 對子與路線成型潛力
+        s1_cnt: Counter[str] = Counter()
+        s2_cnt: Counter[str] = Counter()
+        route_pot = 0.0
+        for loc_w, units in ((1.0, board), (0.62, bench)):
+            for u in units:
+                if not u.name:
+                    continue
+                rn = cat.resolve(u.name) or u.name
+                if u.star == 1:
+                    s1_cnt[rn] += 1
+                elif u.star == 2:
+                    s2_cnt[rn] += 1
+                rw, is_core = self.unit_route_weight(rn)
+                route_pot += loc_w * (2.6 * rw + (1.1 if is_core else 0.0)) * (1.7 if u.star >= 2 else 1.0)
+
+        pair_pot = 0.0
+        for name, c in s1_cnt.items():
+            if c >= 2:
+                info = cat.get(name)
+                cost = info.cost if info else 1
+                rw, _ = self.unit_route_weight(name)
+                pair_pot += (2.4 + 0.9 * cost) * (1.0 + 0.6 * rw)
+        for name, c in s2_cnt.items():
+            if c >= 2:
+                info = cat.get(name)
+                cost = info.cost if info else 1
+                pair_pot += 3.5 + 1.2 * cost
+
+        # 動態利息與金幣效用：urgency 越高，死守 50 金利息權重越低（直接歸零破息）
+        safe_g = max(0, int(gold))
+        capped = min(50, safe_g)
+        excess = max(0, safe_g - 50)
+        econ_weight = max(0.08, 1.0 - 0.92 * urgency)
+        interest_brackets = capped // 10
+        econ_val = econ_weight * (1.85 * interest_brackets + 0.16 * capped) + 0.03 * excess
+
+        # 標準營運等級節奏與 XP 進度
+        ideal_lv = target_tempo_level(stage)
+        lv_gap = level - ideal_lv
+        tempo_val = 2.8 * min(0, lv_gap) + 1.4 * max(0, lv_gap)
+        xp_need = cat.xp_needed(level) if level < MAX_LEVEL else 0
+        xp_prog = (0.9 * (xp / float(xp_need))) if xp_need > 0 else 0.0
+
+        # 備戰席滿席擁擠微懲罰
+        congestion = 1.6 if len(bench) >= MAX_BENCH else (0.6 if len(bench) == MAX_BENCH - 1 else 0.0)
+
+        combat_mult = 1.05 + 1.45 * urgency
+        return (
+            combat_mult * combat_p
+            + pair_pot
+            + route_pot
+            + econ_val
+            + tempo_val
+            + xp_prog
+            - congestion
+        )
+
+    def _roll_ev_lookahead(self, state: GameState, gold_after_roll: int, urgency: float) -> float:
+        """推演按一次 D_REROLL (-2金) 後下一步買到對子升 2★ 或主線核心的期望盤面增益。"""
+        if gold_after_roll < 1:
+            return -5.0
+        cat = self.catalog
+        odds = cat.odds_for(state.level)
+        s1_cnt: Counter[str] = Counter()
+        owned_names: set[str] = set()
+        for u in state.board + state.bench:
+            if u.name:
+                rn = cat.resolve(u.name) or u.name
+                owned_names.add(rn)
+                if u.star == 1:
+                    s1_cnt[rn] += 1
+
+        c_targets, f_targets = self.dynamic_target_sets()
+        wanted = set(c_targets) | set(f_targets) | {n for n, c in s1_cnt.items() if c >= 1}
+        if not wanted and not self.autonomous:
+            return 0.5 * urgency
+
+        ev_hit = 0.0
+        for cost in range(1, 6):
+            p_tier = odds[cost - 1]
+            if p_tier <= 0.0 or gold_after_roll < cost:
+                continue
+            tier_pool = cat.by_cost.get(cost, ())
+            if not tier_pool:
+                continue
+            tier_hits = 0.0
+            for ch in tier_pool:
+                is_merge = s1_cnt[ch.name] >= 2
+                is_pair = s1_cnt[ch.name] == 1
+                rw, is_core = self.unit_route_weight(ch.name)
+                if is_merge:
+                    tier_hits += (7.5 + 2.2 * cost) * (1.0 + 0.8 * urgency)
+                elif is_core and ch.name not in owned_names:
+                    tier_hits += (4.2 + 1.1 * cost) * (1.0 + 0.5 * urgency)
+                elif is_pair and (rw >= 0.2 or self.autonomous or state.level <= 6):
+                    tier_hits += 2.6 + 0.6 * cost
+                elif rw >= 0.35 and len(state.bench) < MAX_BENCH - 1:
+                    tier_hits += 1.4
+            p_single = p_tier / float(len(tier_pool))
+            # 5 格商店期望命中增益
+            ev_hit += min(18.0, 4.4 * p_single * tier_hits)
+
+        # 未二星主力比例越高、urgency 越高，D 牌搜二星鎖血價值越大
+        unupgraded_board = sum(1 for u in state.board if u.star <= 1)
+        stabilize_drive = (0.85 * unupgraded_board + 2.8) * urgency if state.level >= 6 else 0.6 * urgency
+        return ev_hit + stabilize_drive
+
+    def deliberate_economy(
+        self,
+        state: GameState,
+        used: Sequence[str],
+        legal_mask: np.ndarray,
+        *,
+        component_ids: Sequence[int] = (),
+        blocked_orb: bool = False,
+    ) -> tuple[PlanRecommendation, list[float]]:
+        """執行 2~3 步前瞻 Beam Search + 8192 神經元直覺，回傳最佳經濟動作與 8192 神經活性。"""
+        self.update_comp_routes(state, component_ids=component_ids)
+        reserve_floor, budget_tag = self.compute_budget_reserve(state)
+        urgency = self.memory.urgency
+        log_probs, v_ppo, ui_8192 = self._ppo_priors(state, used, legal_mask)
+
+        gold = max(0, int(state.gold or 0))
+        cat = self.catalog
+        clearance = self.get_clearance_queue(state)
+        clearance_map = {v.index: v for v in clearance}
+
+        # 特殊情況：晶球滿席受阻，立刻由統一價值佇列賣出最低分牌騰位
+        if blocked_orb and len(state.bench) >= state.max_bench:
+            _, all_bench_vals = self.valuate_units(state)
+            legal_sells = [v for v in all_bench_vals if legal_mask[A_SELL_BENCH + v.index]]
+            if legal_sells:
+                worst = min(legal_sells, key=lambda v: v.score)
+                reason = f"晶球滿席騰位: 賣最低價值 {worst.name}(val={worst.score:.1f})"
+                self.memory.last_reason = reason
+                return (
+                    PlanRecommendation(
+                        act_code="SELL",
+                        ppo_action=A_SELL_BENCH + worst.index,
+                        beam_score=0.0,
+                        expected_power=objective_combat_power(state.board, cat),
+                        expected_gold=gold + sell_value(worst.cost, worst.star),
+                        sell_bench_idx=worst.index,
+                        reason=reason,
+                    ),
+                    ui_8192,
+                )
+
+        # 基準分支 0：WAIT（結束本拍保留利息，模擬場上最佳整隊後戰力；高急迫度時降低保守先驗權重）
+        sim_b0, sim_bn0 = self._simulate_best_board_fill(state.board, state.bench, state.level)
+        base_score = self._score_lookahead_state(
+            sim_b0, sim_bn0, gold, state.level, state.xp, state.stage, urgency
+        )
+        ppo_prior_w = 0.42 * (1.0 - 0.50 * urgency)
+
+        candidates: list[PlanRecommendation] = [
+            PlanRecommendation(
+                act_code="WAIT",
+                ppo_action=A_END,
+                beam_score=base_score + ppo_prior_w * max(-4.0, float(log_probs[A_END])),
+                expected_power=objective_combat_power(sim_b0, cat),
+                expected_gold=gold,
+                reason=f"{budget_tag} -> 存錢保息等待",
+            )
+        ]
+
+        # 分支族 1：SHOP_1..5 買牌 -> 第 2 步模擬同商店連買對子/三合一 -> 第 3 步模擬最佳上陣
+        for si in range(min(5, len(state.shop))):
+            a_idx = A_BUY + si
+            if not legal_mask[a_idx]:
+                continue
+            cname = state.shop[si]
+            info = cat.get(cname) if cname else None
+            if not info or gold < info.cost:
+                continue
+            merged = simulate_add_unit(state.board, state.bench, UnitState(name=info.name, star=1), state.max_bench)
+            if merged is None:
+                continue
+            nb1, nbn1, merges1 = merged
+            g1 = gold - info.cost
+
+            # 若非升星、非核心/對子、且買完跌破保底利息又塞滿備戰席，跳過垃圾牌
+            rw, is_core = self.unit_route_weight(info.name)
+            owns_copy = any((cat.resolve(u.name) or u.name) == info.name for u in state.board + state.bench if u.name)
+            t_gain_raw = total_trait_score([u.name for u in state.board] + [info.name], cat) - total_trait_score(
+                [u.name for u in state.board], cat
+            )
+            meaningful_card = (
+                merges1 > 0
+                or is_core
+                or rw >= 0.22
+                or owns_copy
+                or t_gain_raw >= 0.8
+                or len(state.board) < state.level
+                or self.autonomous
+            )
+            if not meaningful_card and g1 < reserve_floor:
+                continue
+
+            # 第 2 步前瞻：檢查商店其餘格是否還有同名牌可連買湊對／直升 2★
+            nb2, nbn2, g2, merges2 = nb1, nbn1, g1, merges1
+            for sj in range(min(5, len(state.shop))):
+                if sj == si or not legal_mask[A_BUY + sj]:
+                    continue
+                other = cat.get(state.shop[sj]) if state.shop[sj] else None
+                if other and other.name == info.name and g2 >= other.cost:
+                    m2 = simulate_add_unit(nb2, nbn2, UnitState(name=other.name, star=1), state.max_bench)
+                    if m2 is not None:
+                        nb2, nbn2, dm = m2
+                        g2 -= other.cost
+                        merges2 += dm
+
+            # 第 3 步前瞻：最佳上陣與換棋
+            nb3, nbn3 = self._simulate_best_board_fill(nb2, nbn2, state.level)
+            sc = self._score_lookahead_state(nb3, nbn3, g2, state.level, state.xp, state.stage, urgency)
+            if merges2 > 0:
+                sc += 5.5 * merges2
+            elif not meaningful_card:
+                sc -= 1.8
+            sc += ppo_prior_w * max(-4.0, float(log_probs[a_idx]))
+            tag = "三合一升星" if merges1 > 0 else ("主線核心" if is_core else ("湊對聽牌" if owns_copy else "羈絆過渡"))
+            candidates.append(
+                PlanRecommendation(
+                    act_code=f"SHOP_{si + 1}",
+                    ppo_action=a_idx,
+                    beam_score=sc,
+                    expected_power=objective_combat_power(nb3, cat),
+                    expected_gold=g2,
+                    shop_slot=si,
+                    reason=f"2步推演買 {info.name}({tag}, 餘{g2}金)",
+                )
+            )
+
+        # 分支族 2：SELL 清倉備戰席低分爛牌 -> 第 2 步湊整十利息 或 滿席騰位買商店好牌
+        for bi, val_info in clearance_map.items():
+            a_sell = A_SELL_BENCH + bi
+            if not legal_mask[a_sell]:
+                continue
+            refund = sell_value(val_info.cost, val_info.star)
+            g_after_sell = gold + refund
+            trimmed_bench = state.bench[:bi] + state.bench[bi + 1:]
+
+            bumps_interest = (gold < 50) and ((g_after_sell // 10) > (gold // 10))
+            bench_crowded = len(state.bench) >= state.max_bench - 1
+
+            # 第 2 步前瞻：滿席賣掉爛牌後能否立刻買進商店核心／對子
+            best_after_sell_sc = self._score_lookahead_state(
+                sim_b0, trimmed_bench, g_after_sell, state.level, state.xp, state.stage, urgency
+            )
+            sell_reason = f"清倉低分牌 {val_info.name}({'湊整十利息' if bumps_interest else '騰出備戰空間'})"
+            if len(state.bench) >= state.max_bench:
+                for si in range(min(5, len(state.shop))):
+                    info = cat.get(state.shop[si]) if state.shop[si] else None
+                    if not info or g_after_sell < info.cost:
+                        continue
+                    rw, is_core = self.unit_route_weight(info.name)
+                    owns_copy = any((cat.resolve(u.name) or u.name) == info.name for u in state.board + trimmed_bench if u.name)
+                    if not (is_core or rw >= 0.30 or owns_copy):
+                        continue
+                    m_sb = simulate_add_unit(state.board, trimmed_bench, UnitState(name=info.name, star=1), state.max_bench)
+                    if m_sb is not None:
+                        nb_s, nbn_s = self._simulate_best_board_fill(m_sb[0], m_sb[1], state.level)
+                        sc_sb = self._score_lookahead_state(
+                            nb_s, nbn_s, g_after_sell - info.cost, state.level, state.xp, state.stage, urgency
+                        ) + 2.2
+                        if sc_sb > best_after_sell_sc:
+                            best_after_sell_sc = sc_sb
+                            sell_reason = f"2步推演騰位: 賣雜牌 {val_info.name} -> 換買 {info.name}"
+
+            if bumps_interest or bench_crowded:
+                clear_bonus = 1.65 if len(state.bench) >= state.max_bench else (1.15 if bumps_interest else 0.75)
+                candidates.append(
+                    PlanRecommendation(
+                        act_code="SELL",
+                        ppo_action=a_sell,
+                        beam_score=best_after_sell_sc + clear_bonus + 0.25 * max(-4.0, float(log_probs[a_sell])),
+                        expected_power=objective_combat_power(sim_b0, cat),
+                        expected_gold=g_after_sell,
+                        sell_bench_idx=bi,
+                        reason=sell_reason,
+                    )
+                )
+
+        # 分支族 3：F_LEVEL 多步升等推演（直接推演連按 k 次升上 level+1 並補上備戰席最強單位！）
+        if legal_mask[A_LEVEL] and state.level < MAX_LEVEL and gold >= 4:
+            xp_need = cat.xp_needed(state.level)
+            xp_rem = max(4, xp_need - state.xp)
+            clicks_to_lv = (xp_rem + 3) // 4
+            cost_to_lv = clicks_to_lv * 4
+            ideal_lv = target_tempo_level(state.stage)
+
+            # 情況 3A：金幣足夠在保留動態底金下直接完成升等（或高 urgency 破息拉等補人口）
+            if gold >= cost_to_lv and (gold - cost_to_lv) >= reserve_floor:
+                g_lv = gold - cost_to_lv
+                new_xp = max(0, state.xp + cost_to_lv - xp_need)
+                nb_lv, nbn_lv = self._simulate_best_board_fill(state.board, state.bench, state.level + 1)
+                sc_lv = self._score_lookahead_state(
+                    nb_lv, nbn_lv, g_lv, state.level + 1, new_xp, state.stage, urgency
+                )
+                if state.level < ideal_lv:
+                    sc_lv += 2.8 + 2.0 * urgency
+                elif gold > 54:
+                    sc_lv += 1.6
+                sc_lv += ppo_prior_w * max(-4.0, float(log_probs[A_LEVEL]))
+                candidates.append(
+                    PlanRecommendation(
+                        act_code="F_LEVEL",
+                        ppo_action=A_LEVEL,
+                        beam_score=sc_lv,
+                        expected_power=objective_combat_power(nb_lv, cat),
+                        expected_gold=g_lv,
+                        reason=f"多步推演升 Lv{state.level + 1}(需{cost_to_lv}金, 餘{g_lv}金, Urg={urgency:.2f})",
+                    )
+                )
+            # 情況 3B：超額金幣 (> 54 金) 或高急迫度落後標準等級時，分段灌經驗推進升級
+            elif (gold - 4) >= max(reserve_floor, 50) or (urgency >= 0.65 and state.level < ideal_lv and gold >= 8):
+                g_step = gold - 4
+                sc_step = (
+                    base_score
+                    + (2.4 if gold >= 54 else (1.8 + 2.2 * urgency))
+                    + ppo_prior_w * max(-4.0, float(log_probs[A_LEVEL]))
+                )
+                candidates.append(
+                    PlanRecommendation(
+                        act_code="F_LEVEL",
+                        ppo_action=A_LEVEL,
+                        beam_score=sc_step,
+                        expected_power=objective_combat_power(sim_b0, cat),
+                        expected_gold=g_step,
+                        reason=f"超額經濟/節奏推進 Lv{state.level}->Lv{state.level + 1}(餘{g_step}金)",
+                    )
+                )
+
+        # 分支族 4：D_REROLL 搜牌鎖血推演（高 urgency 破息大 D 二星，或 50+ 超額金利息 D 牌）
+        if legal_mask[A_REROLL] and gold >= 2:
+            g_roll = gold - 2
+            ideal_lv = target_tempo_level(state.stage)
+            # 前期低等不亂 D；達 6 等以上且（超額金 >= reserve_floor 或 高 urgency 需搜二星鎖血）才啟動
+            can_tempo_roll = (
+                (state.level >= 6 and g_roll >= reserve_floor and (gold >= 52 or urgency >= 0.48))
+                or (urgency >= 0.65 and state.level >= min(6, ideal_lv) and g_roll >= reserve_floor)
+            )
+            if can_tempo_roll and len(state.bench) < state.max_bench:
+                roll_gain = self._roll_ev_lookahead(state, g_roll, urgency)
+                sc_after_cost = self._score_lookahead_state(
+                    sim_b0, sim_bn0, g_roll, state.level, state.xp, state.stage, urgency
+                )
+                sc_roll = sc_after_cost + roll_gain + ppo_prior_w * max(-4.0, float(log_probs[A_REROLL]))
+                candidates.append(
+                    PlanRecommendation(
+                        act_code="D_REROLL",
+                        ppo_action=A_REROLL,
+                        beam_score=sc_roll,
+                        expected_power=objective_combat_power(sim_b0, cat) + 0.5 * roll_gain,
+                        expected_gold=g_roll,
+                        reason=f"2步推演 D牌搜二星鎖血(EV={roll_gain:+.1f}, Urg={urgency:.2f}, 餘{g_roll}金)",
+                    )
+                )
+
+        best_plan = max(candidates, key=lambda c: c.beam_score)
+        self.memory.last_reason = best_plan.reason
+        return best_plan, ui_8192
+
+    # ------------------------------------------------------------------
+    # 5. 戰鬥與待機全程 8192 神經元背景推演 (2~3 Hz Counterfactual Deliberation)
+    # ------------------------------------------------------------------
+    def background_deliberate(
+        self,
+        state: Optional[GameState] = None,
+        *,
+        gold: Optional[int] = None,
+        hp: Optional[int] = None,
+        stage: str = "",
+        force: bool = False,
+    ) -> tuple[list[float], dict]:
+        """於戰鬥／等待期間模擬下一回合 3 種假設分支並真實推論 PPOBrain，維持 8192 神經元 2~3 Hz 動態思考。"""
+        now = time.monotonic()
+        base_st = state or self._last_state
+        eff_stage = stage or (base_st.stage if base_st else (self.memory.last_stage or "2-1"))
+        eff_hp = hp if hp is not None else (base_st.hp if (base_st and base_st.hp is not None) else (self.memory.last_hp or 100))
+        eff_gold = gold if gold is not None else (base_st.gold if base_st else 10)
+        eff_lv = base_st.level if base_st else max(3, target_tempo_level(eff_stage))
+
+        if base_st is None:
+            base_st = GameState(level=eff_lv, gold=max(0, int(eff_gold)), stage=eff_stage, hp=eff_hp)
+
+        if not self.top_routes and not self.autonomous:
+            self.update_comp_routes(base_st, component_ids=self._last_components)
+
+        # 節流至 ~2.8 Hz（0.35s 一次真實前向推演），避免占滿單核同時保持連續腦波脈衝
+        if not force and (now - self._last_bg_ts) < 0.34 and any(v > 0.06 for v in self._last_bg_neural[:64]):
+            return self._last_bg_neural, self.build_ui_summary(deliberating=True)
+
+        self._last_bg_ts = now
+        self.memory.bg_tick += 1
+        branch = self.memory.bg_tick % 3
+
+        c_targets, f_targets = self.dynamic_target_sets()
+        pool_names = list(c_targets | f_targets) or list(self.catalog.champs.keys())[:10]
+        pick_a = pool_names[self.memory.bg_tick % len(pool_names)] if pool_names else None
+        pick_b = pool_names[(self.memory.bg_tick + 2) % len(pool_names)] if pool_names else None
+
+        if branch == 0:
+            # 分支 0：假設下回合自然進核心牌與對子
+            cf_state = replace(
+                base_st,
+                gold=max(0, int(eff_gold)) + 5 + min(5, max(0, int(eff_gold)) // 10),
+                hp=eff_hp,
+                stage=eff_stage,
+                shop=(pick_a, pick_b, None, None, None),
+            )
+            branch_note = f"背景推演[進牌分支]: 預演下回合進 {pick_a or '核心'} 買牌與換陣空間"
+        elif branch == 1:
+            # 分支 1：假設本回合戰敗掉 10 血之緊急鎖血對策
+            sim_hp = max(1, int(eff_hp) - 10)
+            cf_state = replace(
+                base_st,
+                gold=max(0, int(eff_gold)) + 5,
+                hp=sim_hp,
+                streak=min(-1, base_st.streak - 1),
+                stage=eff_stage,
+                shop=(pick_b, pick_a, None, None, None),
+            )
+            sim_urg = compute_survival_urgency(eff_stage, sim_hp, (*self.memory.recent_hp_drops, 10))
+            branch_note = f"背景推演[抗壓分支]: 預演若失血至 HP={sim_hp}(Urg={sim_urg:.2f}) 破息D牌鎖血線"
+        else:
+            # 分支 2：假設連勝領息後拉人口節奏
+            cf_state = replace(
+                base_st,
+                gold=max(0, int(eff_gold)) + 6 + min(5, max(0, int(eff_gold)) // 10),
+                hp=eff_hp,
+                streak=max(1, base_st.streak + 1),
+                stage=eff_stage,
+                shop=(pick_a, None, pick_b, None, None),
+            )
+            ideal_lv = target_tempo_level(eff_stage)
+            branch_note = f"背景推演[擴優分支]: 預演連勝經濟拉 Lv{max(eff_lv, ideal_lv)} 人口壓制"
+
+        dummy_mask = np.zeros(N_ACTIONS, dtype=bool)
+        dummy_mask[A_END] = True
+        dummy_mask[A_LEVEL] = cf_state.gold >= 4 and cf_state.level < MAX_LEVEL
+        dummy_mask[A_REROLL] = cf_state.gold >= 2
+        if pick_a:
+            dummy_mask[A_BUY] = True
+        _, _, ui_8192 = self._ppo_priors(cf_state, (), dummy_mask)
+        return ui_8192, self.build_ui_summary(deliberating=True, override_note=branch_note)
+
+    def build_ui_summary(self, *, deliberating: bool = False, override_note: str = "") -> dict:
+        """匯出結構化思考摘要供終端日誌與 FLYLOCK 3D 儀表板即時顯示。"""
+        routes_payload = [
+            {
+                "name": r.name,
+                "tier": r.tier,
+                "pct": round(r.weight * 100.0, 1),
+                "core_2star": r.core_2star,
+            }
+            for r in self.top_routes[:3]
+        ]
+        return {
+            "autonomous": self.autonomous,
+            "top_routes": routes_payload,
+            "urgency": round(float(self.memory.urgency), 3),
+            "reserve_gold": int(self.memory.reserve_gold),
+            "pivots": int(self.memory.pivot_count),
+            "reason": override_note or self.memory.last_reason,
+            "deliberating": bool(deliberating),
+        }
+
+    def format_routes_brief(self) -> str:
+        if self.autonomous:
+            return "零攻略純自主組陣"
+        if not self.top_routes:
+            return "多線動態觀察中"
+        return " / ".join(f"[{r.tier}]{r.name} {r.weight * 100:.0f}%" for r in self.top_routes[:3])

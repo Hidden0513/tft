@@ -4,6 +4,7 @@ import ctypes
 import re
 import time
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import mss
@@ -12,11 +13,11 @@ from tft_runtime import resolve_device
 
 BASE_DIR = Path(__file__).resolve().parent
 
-BUTTONS = ("立刻離開", "立即離開", "再玩一場", "尋找對戰", "接受", "繼續")
-OBSERVATION_BUTTONS = (*BUTTONS, "遊玩", "開始遊戲", "尋找對局", "開始配對", "開始對戰")
+BUTTONS = ("立刻離開", "立即離開", "再來一場", "再玩一場", "尋找對戰", "接受", "繼續")
+OBSERVATION_BUTTONS = (*BUTTONS, "遊玩", "開始遊戲", "尋找對局", "開始配對", "開始對戰", "跳過等待統計", "略過等待統計", "跳過等待結果")
 RANK_REWARDS = {1: 8.0, 2: 6.0, 3: 4.0, 4: 2.0, 5: 0.0, 6: -1.0, 7: -2.0, 8: -4.0}
 RESULT_TEXT = ("對局結束", "遊戲結束", "最終排名", "最終名次", "結算", "立刻離開",
-               "立即離開", "再玩一場")
+               "立即離開", "再來一場", "再玩一場")
 
 
 def select_monitor(sct):
@@ -204,8 +205,18 @@ def observe_normal_lobby(frame, engine):
     return buttons
 
 
+def _is_replay_button_text(label: str) -> Optional[str]:
+    if label in ("再來一場", "再玩一場"):
+        return label
+    if any(k in label for k in ("再來一", "再來場", "再來—場")):
+        return "再來一場"
+    if any(k in label for k in ("再玩一", "再玩場")):
+        return "再玩一場"
+    return None
+
+
 def normal_results(frame,engine):
-    """限定一般對戰戰績頁，要求名次與右下角再來一場同時成立。"""
+    """限定一般對戰戰績頁，要求名次（或明確一般對戰標題）與右下角再來一場同時成立。"""
     h,w = frame.shape[:2]
     x0,y0 = int(.84*w),int(.89*h)
     for raw,box,score in read_ocr(engine,frame[y0:,x0:]):
@@ -215,11 +226,39 @@ def normal_results(frame,engine):
         header = frame[:int(.06*h),int(.04*w):int(.22*w)]
         for scale in (1,2):
             words = [normalize(t) for t,_,p in read_ocr(engine,cv2.resize(header,None,fx=scale,fy=scale)) if p>=.68]
+            if any(bad in t for t in words for bad in ("積分", "雙人", "試煉")):
+                return None
             rank = parse_rank(words)
             if rank and any("一般對" in t for t in words):
                 cx,cy = box.reshape(-1,2).mean(axis=0)
                 return "TFT 一般戰績",[],{label:(x0+int(cx),y0+int(cy))},rank
             print("[戰績] 標題",words)
+
+    # 2K/全螢幕備援掃描：放寬右下角與左上角 ROI 與對比度，嚴格排除積分／雙人模式
+    fx0, fy0 = int(.76 * w), int(.85 * h)
+    br_crop = frame[fy0:, fx0:]
+    if not br_crop.size:
+        return None
+    for variant in (br_crop, cv2.convertScaleAbs(br_crop, alpha=1.45, beta=12)):
+        for raw, box, score in read_ocr(engine, variant):
+            if score < 0.52:
+                continue
+            canon_lbl = _is_replay_button_text(normalize(raw))
+            if not canon_lbl:
+                continue
+            wide_hdr = frame[:int(.10 * h), int(.01 * w):int(.35 * w)]
+            if not wide_hdr.size:
+                continue
+            for scale in (1, 2):
+                img_h = cv2.resize(wide_hdr, None, fx=scale, fy=scale) if scale > 1 else wide_hdr
+                words = [normalize(t) for t, _, p in read_ocr(engine, img_h) if p >= 0.48]
+                if any(bad in t for t in words for bad in ("積分", "雙人", "試煉")):
+                    return None
+                rank = parse_rank(words)
+                if any("一般" in t for t in words):
+                    cx, cy = box.reshape(-1, 2).mean(axis=0)
+                    return "TFT 一般戰績", [], {canon_lbl: (fx0 + int(cx), fy0 + int(cy))}, rank
+    return None
 
 
 def observe_lobby(frame, engine):
@@ -254,8 +293,13 @@ def observe_lobby(frame, engine):
     menu = sorted(set(texts).intersection({"巡演收藏", "商店", "配置", "排行榜", "傳送意見回饋"}))
     if "接受" in buttons and any(any(k in t for k in ("對戰已找到","找到對戰","找到對局","配對成功","找到比賽","找到遊戲","對戰準備","找到一場","找到配對","已找到","找到對手","拒絕")) for t in texts):
         return "TFT 配對確認", menu, buttons, None
-    if result and ("再玩一場" in buttons or "繼續" in buttons) and (rank or any("一般對戰" in t for t in texts)):
+    if result and ("再來一場" in buttons or "再玩一場" in buttons or "繼續" in buttons) and (
+        rank or any("一般對" in t for t in texts)
+    ) and not any(bad in t for t in texts for bad in ("積分", "雙人", "試煉")):
         return "TFT 戰績",menu,buttons,rank
+    for skip_lbl in ("跳過等待統計", "略過等待統計", "跳過等待結果"):
+        if skip_lbl in buttons:
+            return "TFT 戰績", menu, {"繼續": buttons[skip_lbl]}, rank
     if len(menu) >= 2 and "遊玩" not in buttons:
         h, w = frame.shape[:2]
         left, top = int(w * 0.8), int(h * 0.8)
@@ -342,7 +386,7 @@ class NormalSession:
         if page=="TFT 完賽" and self.state in ("init","match","end"):
             label = "現在離開"
         if page=="TFT 戰績" and self.state in ("init","match","end"):
-            label = "繼續" if "繼續" in buttons else "再玩一場"
+            label = "繼續" if "繼續" in buttons else ("再來一場" if "再來一場" in buttons else "再玩一場")
         if not label or label not in buttons or not bounds:
             self.last = None
             return

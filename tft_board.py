@@ -282,6 +282,8 @@ class BoardPlan:
         self.swap_failed = set()
         self.special_cache = []
         self.special_failed = set()
+        self.special_unknown_stage = None
+        self.equip_failed_targets = set()
         self.board_unknown_misses = {}
         self.bench_unknown_misses = {}
         self.ghost_bench_slots = set()
@@ -383,6 +385,8 @@ class BoardPlan:
             self.anvil_probed.clear()
             self.bench_failed_slots.clear()
             self.special_failed.clear()
+            self.equip_failed_targets.clear()
+            self.special_unknown_stage = None
         self.known = {u:name for x,name in self.known.items() for u,_ in bench if abs(x-u)<22}
         self.roles = {new:name for pos,name in self.roles.items() if (new:=self.same_tile(pos,board))}
         self.itemized = {new for pos in self.itemized if (new:=self.same_tile(pos,board))}
@@ -674,12 +678,27 @@ class BoardPlan:
 
         return max(candidates, key=score_unit)
 
+    def _is_equip_blacklisted(self, pos):
+        return any(abs(pos[0] - bx) < 35 and abs(pos[1] - by) < 35 for bx, by in self.equip_failed_targets)
+
+    def record_equip_failure(self, target_xy):
+        """記錄本回合給裝失敗座標（通常已滿 3 裝或偏移），立刻換配次佳單位。"""
+        bx, by = int(target_xy[0]), int(target_xy[1]) - 48
+        self.equip_failed_targets.add((bx, by))
+        if self.pending_pair is not None:
+            _, p_pos, _ = self.pending_pair
+            if abs(p_pos[0] - bx) < 35 and abs(p_pos[1] - by) < 35:
+                self.pending_pair = None
+
     def equip(self,frame,board,strict=False):
-        """兩件已知組件交給同一隻棋子，第一件移出道具欄後才送第二件。"""
+        """兩件已知組件交給同一隻棋子，第一件移出道具欄後才送第二件；已失敗目標本回合自動跳過換人。"""
         parts = self.components(frame)
+        avail_board = [p for p in board if not self._is_equip_blacklisted(p)]
+        if not avail_board:
+            return
         if self.pending_pair:
             need, pos, result = self.pending_pair
-            pos = self.same_tile(pos,board)
+            pos = self.same_tile(pos, avail_board)
             if not pos or self.failed.get(need,0)>=2:
                 return
             for kind,src in parts:
@@ -704,8 +723,9 @@ class BoardPlan:
                 first,second,count = b,a,count_b
             else:
                 continue
-            guide_targets = [p for p in board if p in self.roles and self.guide.fit(result,self.roles[p])>0]
-            targets = guide_targets or [p for p in board if (p[1]<475)==front]
+            guide_targets = [p for p in avail_board if p in self.roles and self.guide.fit(result,self.roles[p])>0]
+            row_targets = [p for p in avail_board if (p[1]<475)==front]
+            targets = guide_targets or row_targets or avail_board
             if targets:
                 def role_rank(p):
                     lbl = self.labels.get(self.roles.get(p), "")
@@ -741,7 +761,10 @@ class BoardPlan:
                     return (x,441)
         front_dest = target()
         if len(board) < level and has_space(frame) and used.count("BENCH") < 2:
-            candidates = [p for p in bench if self.can_fit(self.known.get(p[0]),level,board)]
+            fit_cands = [p for p in bench if self.can_fit(self.known.get(p[0]),level,board)]
+            board_names = {n for n in self.roles.values() if n}
+            non_dup = [p for p in fit_cands if self.known.get(p[0]) not in board_names]
+            candidates = non_dup if non_dup else fit_cands
             if candidates:
                 x,y = max(candidates,key=lambda p:self.priority(self.known.get(p[0])))
                 name = self.known.get(x)

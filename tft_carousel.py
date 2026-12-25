@@ -83,3 +83,22 @@ def intercept(before, now, dt, heading=None):
     y = u[1]+.132*(math.sin(ahead)-math.sin(a))
     if .33<x<.67 and .18<y<.61:
         return (x,y,u[2]), a+omega*.75
+
+
+def should_stop_carousel(
+    *,
+    released: bool,
+    zero_candidate_streak: int,
+    ring_track_fail_sec: float,
+    picked_or_transitioned: bool = False,
+) -> tuple[bool, str]:
+    """選秀已解鎖後之自動停手判定：避免拿到牌或轉場後仍持續右鍵亂走。"""
+    if picked_or_transitioned:
+        return True, "已拿牌或畫面轉場"
+    if not released:
+        return False, ""
+    if zero_candidate_streak >= 2:
+        return True, "候選連續2幀為0/0"
+    if ring_track_fail_sec >= 2.5:
+        return True, f"入圈追蹤連續失敗{ring_track_fail_sec:.1f}s"
+    return False, ""

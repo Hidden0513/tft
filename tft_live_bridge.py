@@ -58,6 +58,15 @@ from tft_ppo_env import (
     action_name,
     stage_to_index,
 )
+from tft_sim_trainer import objective_combat_power
+from tft_think_engine import ThinkEngine
+
+MIN_SWAP_HYSTERESIS = 1.25
+MIN_SWAP_LOGIT_MARGIN = 0.35
+SWAP_COOLDOWN_ROUNDS = 2
+MIN_CLEAN_MATCH_STEPS = 15
+MAX_CLEAN_SELL_MISSES = 3
+MAX_CLEAN_FINAL_GOLD = 80
 
 
 @dataclass(frozen=True)
@@ -106,6 +115,7 @@ class LiveCommanderBridge:
         brain: str = "ppo",
         device: str = "auto",
         autonomous: bool = False,
+        think_mode: bool = True,
         catalog: Catalog | None = None,
         commander: Optional[CommanderFly] = None,
         ppo_brain: Optional[PPOBrain] = None,
@@ -118,6 +128,7 @@ class LiveCommanderBridge:
         self.root = root
         self.device = _resolve_torch_device(device)
         self.autonomous = bool(autonomous)
+        self.think_mode = bool(think_mode)
         self.requested_brain = brain
         self.catalog = catalog if catalog is not None else Catalog.from_source_file(src)
         self.evaluator = UnifiedEvaluator(self.catalog)
@@ -145,7 +156,24 @@ class LiveCommanderBridge:
                     self.ppo_brain = self.ppo_brain.to(self.device)
                     self.ppo_brain.eval()
                     self.ppo_shared = shared
-                    self.ppo_learner = PPOOnlineLearner(self.ppo_brain, device=self.device)
+                    anchor_brain: Optional[PPOBrain] = None
+                    bak_file = ppo_file.with_name(ppo_file.stem + ".backup.pt")
+                    if bak_file.exists():
+                        try:
+                            cand_anc = load_brain(bak_file, device=self.device)
+                            if cand_anc.obs_dim == self.ppo_brain.obs_dim and cand_anc.n_actions == self.ppo_brain.n_actions:
+                                anchor_brain = cand_anc
+                        except Exception:
+                            anchor_brain = None
+                    if anchor_brain is None:
+                        anchor_brain = self.ppo_brain
+                    self.ppo_learner = PPOOnlineLearner(
+                        self.ppo_brain,
+                        device=self.device,
+                        lr=8e-6,
+                        anchor_model=anchor_brain,
+                        kl_coef=0.08,
+                    )
                     self.ppo_learner.capture_snapshot()
                     print(
                         f"[PPO大腦] 已啟用 8192 神經元端到端自主決策大腦 "
@@ -182,11 +210,26 @@ class LiveCommanderBridge:
         self.sell_failed_slots: set[int] = set()
         self.failed_shop_slots: set[int] = set()
         self.just_bought_this_stage: set[str] = set()
+        self.swap_pair_cooldown: dict[frozenset[str], int] = {}
+        self.total_sell_misses: int = 0
+        self._round_sell_misses_seen: int = 0
+        self.last_observed_gold: Optional[int] = None
+        self.last_skip_reason: str = ""
         self._last_recorded_sig: Optional[tuple[str, int, int]] = None
         self._match_settled: bool = False
         self.last_weights: StrategyWeights = StrategyWeights()
         self.last_action_biases: dict[str, float] = {}
         self.last_neural_24: list[float] = [0.05] * (8192 if self.active_brain == "ppo" else 96)
+        meta_file = root / "choko_meta.json"
+        self.think_engine = ThinkEngine(
+            self.catalog,
+            ppo_brain=self.ppo_brain,
+            ppo_shared=self.ppo_shared,
+            meta_path=meta_file if meta_file.exists() else None,
+            device=self.device,
+            autonomous=self.autonomous,
+        )
+        self.last_think_summary: dict = self.think_engine.build_ui_summary()
 
     def persist_ppo(self, reason: str = "實戰自主學習") -> None:
         if self.ppo_brain is None:
@@ -216,18 +259,70 @@ class LiveCommanderBridge:
         except Exception as exc:
             print(f"[指揮官][持續學習] 存檔失敗：{exc}")
 
-    def on_match_end(self, rank: int) -> Optional[float]:
-        """完賽讀到正式名次 (1..8) 時觸發端到端 PPO 自主學習更新並存檔。"""
-        if rank not in RANK_REWARDS or self._match_settled:
+    def check_dirty_match(
+        self,
+        rank: Optional[int],
+        *,
+        rank_confirmed: bool = True,
+        final_gold: Optional[int] = None,
+        sell_misses: Optional[int] = None,
+        valid_steps: Optional[int] = None,
+    ) -> tuple[bool, str]:
+        """檢查對局是否受手腳故障或殘局汙染；回傳 (is_clean, skip_reason)。"""
+        if not rank_confirmed or rank not in RANK_REWARDS:
+            return False, "名次未經雙幀確認或無效"
+        eff_misses = self.total_sell_misses if sell_misses is None else int(sell_misses)
+        if eff_misses >= MAX_CLEAN_SELL_MISSES:
+            return False, f"賣出重認失敗過多(sell_misses={eff_misses}>={MAX_CLEAN_SELL_MISSES})"
+        eff_gold = self.last_observed_gold if final_gold is None else int(final_gold)
+        if eff_gold is not None and eff_gold > MAX_CLEAN_FINAL_GOLD:
+            return False, f"結算殘留金幣過高(gold={eff_gold}>{MAX_CLEAN_FINAL_GOLD}，疑似手腳鎖死)"
+        eff_steps = (
+            (len(self.ppo_learner.act_buf) if self.ppo_learner is not None else 0)
+            if valid_steps is None
+            else int(valid_steps)
+        )
+        if eff_steps < MIN_CLEAN_MATCH_STEPS:
+            return False, f"有效決策步數不足(steps={eff_steps}<{MIN_CLEAN_MATCH_STEPS})"
+        return True, ""
+
+    def on_match_end(
+        self,
+        rank: int,
+        *,
+        rank_confirmed: bool = True,
+        final_gold: Optional[int] = None,
+        sell_misses: Optional[int] = None,
+    ) -> Optional[float]:
+        """完賽讀到正式名次 (1..8) 時經髒局過濾後觸發端到端 PPO 自主學習更新並存檔。"""
+        if self._match_settled:
             return None
-        self._match_settled = True
         if self.active_brain == "ppo" and self.ppo_learner is not None:
-            term_r = RANK_REWARDS[rank] / 10.0
             n_steps = len(self.ppo_learner.act_buf)
-            loss = self.ppo_learner.finish_episode_update(terminal_reward=term_r, min_steps=3, epochs=2)
-            if n_steps >= 3:
-                self.persist_ppo(f"完賽第 {rank} 名 ({n_steps} 步決策)")
+            is_clean, reason = self.check_dirty_match(
+                rank,
+                rank_confirmed=rank_confirmed,
+                final_gold=final_gold,
+                sell_misses=sell_misses,
+                valid_steps=n_steps,
+            )
+            self._match_settled = True
+            if not is_clean:
+                self.last_skip_reason = reason
+                print(f"[PPO大腦][防汙染] 跳過本場線上更新並回滾快照：{reason}")
+                self.ppo_learner.restore_snapshot()
+                return None
+            self.last_skip_reason = ""
+            term_r = RANK_REWARDS[rank] / 10.0
+            loss = self.ppo_learner.finish_episode_update(
+                terminal_reward=term_r,
+                min_steps=MIN_CLEAN_MATCH_STEPS,
+                epochs=2,
+            )
+            self.persist_ppo(f"完賽第 {rank} 名 ({n_steps} 步決策)")
             return loss
+        if rank in RANK_REWARDS:
+            self._match_settled = True
         return None
 
     def abort_match(self) -> None:
@@ -252,10 +347,17 @@ class LiveCommanderBridge:
         self.sell_failed_slots.clear()
         self.failed_shop_slots.clear()
         self.just_bought_this_stage.clear()
+        self.swap_pair_cooldown.clear()
+        self.total_sell_misses = 0
+        self._round_sell_misses_seen = 0
+        self.last_observed_gold = None
+        self.last_skip_reason = ""
         self._last_recorded_sig = None
         self._match_settled = False
         if self.commander is not None and hasattr(self.commander, "reset_memory"):
             self.commander.reset_memory()
+        self.think_engine.reset_match()
+        self.last_think_summary = self.think_engine.build_ui_summary()
 
     def on_stage_change(self, stage: str, hp: Optional[int]) -> None:
         if stage and stage != self.last_stage:
@@ -286,9 +388,11 @@ class LiveCommanderBridge:
             self.sell_failed_slots.clear()
             self.failed_shop_slots.clear()
             self.just_bought_this_stage.clear()
+            self._round_sell_misses_seen = 0
             self._last_recorded_sig = None
         if hp is not None and 0 < hp <= 100:
             self.last_hp = int(hp)
+        self.think_engine.on_stage_change(stage, hp)
 
     @property
     def recent_win_rate(self) -> float:
@@ -379,8 +483,46 @@ class LiveCommanderBridge:
             self.last_neural_24 = neural_96
         return weights, self.last_neural_24
 
+    def format_routes(self) -> str:
+        if self.think_mode:
+            return self.think_engine.format_routes_brief()
+        return "零攻略純自主" if self.autonomous else "傳統鎖陣"
+
+    def deliberate_background(
+        self,
+        gold: Optional[int] = None,
+        hp: Optional[int] = None,
+        stage: str = "",
+        *,
+        force: bool = False,
+    ) -> tuple[list[float], dict]:
+        """戰鬥與待機期間執行 2~3 Hz 反事實背景推演，維持 8192 神經元動態活化與思考摘要同步。"""
+        vec_8192, summary = self.think_engine.background_deliberate(
+            gold=gold,
+            hp=hp,
+            stage=stage or (self.last_stage or "2-1"),
+            force=force,
+        )
+        self.last_think_summary = summary
+        if self.active_brain == "ppo" and self.ppo_brain is not None:
+            self.last_neural_24 = vec_8192
+            return vec_8192, summary
+        if self.commander is not None:
+            st = GameState(
+                level=self.last_level,
+                gold=max(0, int(gold or 0)),
+                stage=stage or (self.last_stage or "2-1"),
+                hp=hp if hp is not None else self.last_hp,
+            )
+            pn = extract_macro_pn(st, self.catalog, recent_win_rate=self.recent_win_rate)
+            self.last_neural_24 = self.commander.activity(pn)
+        return list(self.last_neural_24), summary
+
     def pulse(self, gold: Optional[int] = None, hp: Optional[int] = None, stage: str = "") -> list[float]:
-        """非決策畫面時回傳 8192 大腦或指揮官真實神經活化，供 FLYLOCK 3D 儀表板顯示。"""
+        """非決策畫面時回傳 8192 大腦反事實推演或指揮官真實神經活化，供 FLYLOCK 3D 儀表板顯示。"""
+        if self.think_mode:
+            vec, _ = self.deliberate_background(gold=gold, hp=hp, stage=stage)
+            return vec
         st = GameState(
             level=self.last_level,
             gold=max(0, int(gold or 0)),
@@ -397,6 +539,37 @@ class LiveCommanderBridge:
         pn = extract_macro_pn(st, self.catalog, recent_win_rate=self.recent_win_rate)
         self.last_neural_24 = self.commander.activity(pn)
         return self.last_neural_24
+
+    def record_swap(self, bench_name: Optional[str], board_name: Optional[str], stage: str) -> None:
+        """記錄剛完成的一對互換英雄，2 回合內禁止再把它們互換回去。"""
+        if not bench_name or not board_name or bench_name == board_name:
+            return
+        cur_seq = stage_to_index(stage or (self.last_stage or "2-1"))[0]
+        self.swap_pair_cooldown[frozenset((bench_name, board_name))] = cur_seq
+
+    def is_swap_on_cooldown(self, bench_name: Optional[str], board_name: Optional[str], stage: str) -> bool:
+        if not bench_name or not board_name:
+            return False
+        key = frozenset((bench_name, board_name))
+        prev_seq = self.swap_pair_cooldown.get(key)
+        if prev_seq is None:
+            return False
+        cur_seq = stage_to_index(stage or (self.last_stage or "2-1"))[0]
+        return 0 <= (cur_seq - prev_seq) <= SWAP_COOLDOWN_ROUNDS
+
+    def _swap_net_gain(self, state: GameState, bi: int, fj: int, bn: str, fn: str) -> float:
+        """計算以備戰席 bi (bn) 替換場上 fj (fn) 的客觀戰力＋目標契合淨增益（hysteresis 門檻用）。"""
+        cur_p = objective_combat_power(state.board, self.catalog)
+        bu = state.bench[bi]
+        replaced_u = UnitState(name=bn, star=max(1, bu.star), items=bu.items, slot_key=state.board[fj].slot_key)
+        new_board = state.board[:fj] + (replaced_u,) + state.board[fj + 1:]
+        new_p = objective_combat_power(new_board, self.catalog)
+        target_bonus = 0.0
+        if not self.autonomous:
+            in_aff = 1.6 if bn in state.core_targets else (0.9 if bn in state.flex_targets else 0.0)
+            out_aff = 1.6 if fn in state.core_targets else (0.9 if fn in state.flex_targets else 0.0)
+            target_bonus = in_aff - out_aff
+        return (new_p - cur_p) + target_bonus
 
     def _compute_place_dest(self, board_plan, name: Optional[str], safe_level: int, board, front, back, front_dest):
         suggested = board_plan.guide.position(name, safe_level)
@@ -501,17 +674,47 @@ class LiveCommanderBridge:
 
         front_dest = front_target()
 
-        # ==============================================================
-        # 模式 A：8192 神經元 PPO 端到端決策（不呼叫 UnifiedEvaluator）
-        # ==============================================================
-        if self.active_brain == "ppo" and self.ppo_brain is not None and self.ppo_shared is not None:
-            obs_np = self._encode_ppo_state(state, used)
-            obs_t = torch.as_tensor(obs_np[None], device=self.device)
+        board_known_names = {
+            (self.catalog.resolve(n) or n)
+            for n in list(board_plan.roles.values()) + [u.name for u in state.board]
+            if n
+        }
 
-            # 1. 上棋（DEPLOY）
+        comp_ids = (
+            [int(cid) for cid, _ in board_plan.components(frame)]
+            if (frame is not None and callable(getattr(board_plan, "components", None)))
+            else []
+        )
+        if self.think_mode:
+            routes = self.think_engine.update_comp_routes(state, component_ids=comp_ids)
+            c_set, f_set = self.think_engine.dynamic_target_sets()
+            if not self.autonomous:
+                state = replace(state, core_targets=c_set, flex_targets=f_set)
+                if routes:
+                    board_plan.targets = set(c_set | f_set)
+                    guide_obj = getattr(board_plan, "guide", None)
+                    if guide_obj is not None and callable(getattr(guide_obj, "choose", None)):
+                        try:
+                            guide_obj.choose(routes[0].name)
+                        except Exception:
+                            pass
+            self.last_think_summary = self.think_engine.build_ui_summary(deliberating=False)
+
+        # ==============================================================
+        # 模式 T：ThinkEngine 統一價值評分＋動態路線棋盤規劃（共用工作記憶）
+        # ==============================================================
+        if self.think_mode:
+            board_vals, bench_vals = self.think_engine.valuate_units(state)
+            obs_np = None
+            obs_t = None
+            if self.active_brain == "ppo" and self.ppo_brain is not None and self.ppo_shared is not None:
+                obs_np = self._encode_ppo_state(state, used)
+                obs_t = torch.as_tensor(obs_np[None], device=self.device)
+
+            # 1. 上棋（DEPLOY）：依統一保留價值 + 8192 先驗挑最強非重複棋上場
             if len(board) < safe_level and open_space and used.count("BENCH") < 2:
-                dep_mask = np.zeros(N_ACTIONS, dtype=bool)
-                valid_dep_slots: dict[int, tuple[int, int, Optional[str]]] = {}
+                unique_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
+                dup_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
                 for bi, bu in enumerate(state.bench[:MAX_BENCH]):
                     if bu.slot_key is None:
                         continue
@@ -521,12 +724,163 @@ class LiveCommanderBridge:
                         board_plan, "bench_failed_slots", ()
                     ):
                         continue
-                    name = board_plan.known.get(bx)
+                    name = board_plan.known.get(bx) or bu.name
                     if not board_plan.can_fit(name, safe_level, board):
                         continue
-                    dep_mask[A_DEPLOY + bi] = True
-                    valid_dep_slots[A_DEPLOY + bi] = (bx, by, name)
+                    resolved_n = (self.catalog.resolve(name) or name) if name else None
+                    is_dup_1star = bool(resolved_n and resolved_n in board_known_names and bu.star <= 1)
+                    if is_dup_1star:
+                        dup_dep[A_DEPLOY + bi] = (bx, by, name, bi)
+                    else:
+                        unique_dep[A_DEPLOY + bi] = (bx, by, name, bi)
+                valid_dep_slots = unique_dep if unique_dep else dup_dep
                 if valid_dep_slots:
+                    dep_mask = np.zeros(N_ACTIONS, dtype=bool)
+                    for act_k in valid_dep_slots:
+                        dep_mask[act_k] = True
+                    logits_1d = None
+                    val_s = 0.0
+                    if obs_t is not None and self.ppo_brain is not None:
+                        with torch.no_grad():
+                            logits, val = self.ppo_brain(obs_t, torch.as_tensor(dep_mask[None], device=self.device))
+                            self.last_neural_24 = self.ppo_brain.activity_ui(obs_t)
+                        logits_1d = logits[0]
+                        val_s = float(val[0].item())
+                        lp_dep = torch.log_softmax(logits_1d, dim=-1).cpu().numpy()
+                    else:
+                        lp_dep = np.zeros(N_ACTIONS, dtype=np.float32)
+
+                    best_a = max(
+                        valid_dep_slots.keys(),
+                        key=lambda ak: (
+                            (bench_vals[valid_dep_slots[ak][3]].score if valid_dep_slots[ak][3] < len(bench_vals) else 0.0)
+                            + 0.45 * max(-3.0, float(lp_dep[ak]))
+                        ),
+                    )
+                    bx, by, name, _ = valid_dep_slots[best_a]
+                    place_dest = self._compute_place_dest(
+                        board_plan, name, safe_level, board, front, back, front_dest
+                    )
+                    if place_dest:
+                        if obs_np is not None and logits_1d is not None:
+                            self._record_ppo_action(stage, len(used), obs_np, dep_mask, best_a, logits_1d, val_s)
+                        return "BENCH", (bx, by + 47), place_dest, len(board)
+
+            # 2. 前排近戰補位（POSITION）
+            melee_back = [
+                p for p in back if board_plan.stats.get(board_plan.roles.get(p), {}).get("range", 4) <= 2
+            ]
+            if len(front) < min(3, safe_level // 2) and melee_back and front_dest and used.count("POSITION") < 2:
+                x, y = min(melee_back, key=lambda p: abs(p[0] - 1000))
+                return "POSITION", (x, y + 48), front_dest, len(front)
+
+            # 3. 滿人口替換（SWAP）：統一價值 + 淨戰力提升門檻 + 2 回合冷卻 + 禁重複 1★
+            if len(board) == safe_level and not getattr(board_plan, "pending_pair", None) and used.count("SWAP") < 1:
+                sw_mask = np.zeros(N_ACTIONS, dtype=bool)
+                sw_mask[A_END] = True
+                swap_meta: dict[int, tuple[int, int, int, int, str, str, float]] = {}
+                for bi, bu in enumerate(state.bench[:MAX_BENCH]):
+                    if bu.slot_key is None:
+                        continue
+                    bx, by = bu.slot_key
+                    bn = board_plan.known.get(bx) or bu.name
+                    if not bn or board_plan.stats.get(bn, {}).get("slots", 1) != 1:
+                        continue
+                    res_bn = self.catalog.resolve(bn) or bn
+                    for fj, fu in enumerate(state.board[:MAX_BOARD]):
+                        if fu.slot_key is None:
+                            continue
+                        fx, fy = fu.slot_key
+                        fn = board_plan.roles.get((fx, fy)) or fu.name
+                        if not fn or fn == bn or (fx, fy) in board_plan.itemized or fu.items > 0:
+                            continue
+                        if board_plan.stats.get(fn, {}).get("slots", 1) != 1:
+                            continue
+                        res_fn = self.catalog.resolve(fn) or fn
+                        other_board_names = {
+                            (self.catalog.resolve(u.name) or u.name)
+                            for k_j, u in enumerate(state.board[:MAX_BOARD])
+                            if k_j != fj and u.name
+                        }
+                        if bu.star <= 1 and res_bn in other_board_names:
+                            continue
+                        if self.is_swap_on_cooldown(res_bn, res_fn, stage):
+                            continue
+                        net_gain = self._swap_net_gain(state, bi, fj, res_bn, res_fn)
+                        val_diff = (
+                            (bench_vals[bi].score if bi < len(bench_vals) else 0.0)
+                            - (board_vals[fj].score if fj < len(board_vals) else 0.0)
+                        )
+                        combined_gain = net_gain + 0.12 * val_diff
+                        if net_gain < MIN_SWAP_HYSTERESIS:
+                            continue
+                        pair_key = (_bench_slot_index(bx), round(fx / 40), round(fy / 40))
+                        if pair_key in board_plan.swap_failed:
+                            continue
+                        act_idx = A_SWAP + bi * MAX_BOARD + fj
+                        sw_mask[act_idx] = True
+                        swap_meta[act_idx] = (bx, by, fx, fy, bn, fn, combined_gain)
+                if swap_meta:
+                    logits_1d = None
+                    val_s = 0.0
+                    if obs_t is not None and self.ppo_brain is not None:
+                        with torch.no_grad():
+                            logits, val = self.ppo_brain(obs_t, torch.as_tensor(sw_mask[None], device=self.device))
+                            self.last_neural_24 = self.ppo_brain.activity_ui(obs_t)
+                        logits_1d = logits[0]
+                        val_s = float(val[0].item())
+                        lp_sw = torch.log_softmax(logits_1d, dim=-1).cpu().numpy()
+                    else:
+                        lp_sw = np.zeros(N_ACTIONS, dtype=np.float32)
+
+                    best_a = max(
+                        swap_meta.keys(),
+                        key=lambda ak: swap_meta[ak][6] + 0.35 * max(-3.0, float(lp_sw[ak])),
+                    )
+                    bx, by, fx, fy, bn, fn, _ = swap_meta[best_a]
+                    if obs_np is not None and logits_1d is not None:
+                        self._record_ppo_action(stage, len(used), obs_np, sw_mask, best_a, logits_1d, val_s)
+                    return "SWAP", (bx, by + 47), (fx, fy + 48), ((fx, fy), bx, bn, fn)
+
+            # 4. 裝備合成與穿戴：strict=False 優先合給當前最強過渡打工仔／主C，不苦等未抽到的高費卡
+            if allow_equip and frame is not None and used.count("EQUIP") < 4:
+                return board_plan.equip(frame, board, strict=False)
+            return None
+
+        # ==============================================================
+        # 模式 A：8192 神經元 PPO 端到端決策（不呼叫 UnifiedEvaluator）
+        # ==============================================================
+        if self.active_brain == "ppo" and self.ppo_brain is not None and self.ppo_shared is not None:
+            obs_np = self._encode_ppo_state(state, used)
+            obs_t = torch.as_tensor(obs_np[None], device=self.device)
+
+            # 1. 上棋（DEPLOY）：預設禁止上重複 1★ 同名棋，除非場上未滿且備戰席無其他不重複單位
+            if len(board) < safe_level and open_space and used.count("BENCH") < 2:
+                unique_dep: dict[int, tuple[int, int, Optional[str]]] = {}
+                dup_dep: dict[int, tuple[int, int, Optional[str]]] = {}
+                for bi, bu in enumerate(state.bench[:MAX_BENCH]):
+                    if bu.slot_key is None:
+                        continue
+                    bx, by = bu.slot_key
+                    bslot_i = _bench_slot_index(bx)
+                    if bslot_i in getattr(board_plan, "ghost_bench_slots", ()) or bslot_i in getattr(
+                        board_plan, "bench_failed_slots", ()
+                    ):
+                        continue
+                    name = board_plan.known.get(bx) or bu.name
+                    if not board_plan.can_fit(name, safe_level, board):
+                        continue
+                    resolved_n = (self.catalog.resolve(name) or name) if name else None
+                    is_dup_1star = bool(resolved_n and resolved_n in board_known_names and bu.star <= 1)
+                    if is_dup_1star:
+                        dup_dep[A_DEPLOY + bi] = (bx, by, name)
+                    else:
+                        unique_dep[A_DEPLOY + bi] = (bx, by, name)
+                valid_dep_slots = unique_dep if unique_dep else dup_dep
+                if valid_dep_slots:
+                    dep_mask = np.zeros(N_ACTIONS, dtype=bool)
+                    for act_k in valid_dep_slots:
+                        dep_mask[act_k] = True
                     with torch.no_grad():
                         logits, val = self.ppo_brain(obs_t, torch.as_tensor(dep_mask[None], device=self.device))
                         self.last_neural_24 = self.ppo_brain.activity_ui(obs_t)
@@ -549,7 +903,7 @@ class LiveCommanderBridge:
                 x, y = min(melee_back, key=lambda p: abs(p[0] - 1000))
                 return "POSITION", (x, y + 48), front_dest, len(front)
 
-            # 3. 滿人口替換（SWAP）：由 PPOBrain 直接比較 SWAP(bi, fj) 與 A_END logits
+            # 3. 滿人口替換（SWAP）：禁止換上重複 1★、2 回合內禁止反向對換、且須通過淨戰力提升門檻
             if len(board) == safe_level and not board_plan.pending_pair and used.count("SWAP") < 1:
                 sw_mask = np.zeros(N_ACTIONS, dtype=bool)
                 sw_mask[A_END] = True
@@ -558,17 +912,31 @@ class LiveCommanderBridge:
                     if bu.slot_key is None:
                         continue
                     bx, by = bu.slot_key
-                    bn = board_plan.known.get(bx)
+                    bn = board_plan.known.get(bx) or bu.name
                     if not bn or board_plan.stats.get(bn, {}).get("slots", 1) != 1:
                         continue
+                    res_bn = self.catalog.resolve(bn) or bn
                     for fj, fu in enumerate(state.board[:MAX_BOARD]):
                         if fu.slot_key is None:
                             continue
                         fx, fy = fu.slot_key
-                        fn = board_plan.roles.get((fx, fy))
+                        fn = board_plan.roles.get((fx, fy)) or fu.name
                         if not fn or fn == bn or (fx, fy) in board_plan.itemized:
                             continue
                         if board_plan.stats.get(fn, {}).get("slots", 1) != 1:
+                            continue
+                        res_fn = self.catalog.resolve(fn) or fn
+                        # 換掉 fn 後場上其餘格子若已有同名 1★ bn，禁止換上造成重複
+                        other_board_names = {
+                            (self.catalog.resolve(u.name) or u.name)
+                            for k_j, u in enumerate(state.board[:MAX_BOARD])
+                            if k_j != fj and u.name
+                        }
+                        if bu.star <= 1 and res_bn in other_board_names:
+                            continue
+                        if self.is_swap_on_cooldown(res_bn, res_fn, stage):
+                            continue
+                        if self._swap_net_gain(state, bi, fj, res_bn, res_fn) < MIN_SWAP_HYSTERESIS:
                             continue
                         pair_key = (_bench_slot_index(bx), round(fx / 40), round(fy / 40))
                         if pair_key in board_plan.swap_failed:
@@ -581,7 +949,8 @@ class LiveCommanderBridge:
                         logits, val = self.ppo_brain(obs_t, torch.as_tensor(sw_mask[None], device=self.device))
                         self.last_neural_24 = self.ppo_brain.activity_ui(obs_t)
                     best_a = int(logits[0].argmax(-1).item())
-                    if best_a != A_END and best_a in swap_meta:
+                    margin = float((logits[0, best_a] - logits[0, A_END]).item())
+                    if best_a != A_END and best_a in swap_meta and margin >= MIN_SWAP_LOGIT_MARGIN:
                         bx, by, fx, fy, bn, fn = swap_meta[best_a]
                         self._record_ppo_action(
                             stage, len(used), obs_np, sw_mask, best_a, logits[0], float(val[0].item())
@@ -606,6 +975,13 @@ class LiveCommanderBridge:
         )
 
         if len(board) < safe_level and open_space and used.count("BENCH") < 2:
+            has_non_dup_bench = any(
+                (board_plan.known.get(bx) not in board_known_names)
+                and board_plan.can_fit(board_plan.known.get(bx), safe_level, board)
+                and _bench_slot_index(bx) not in getattr(board_plan, "ghost_bench_slots", ())
+                and _bench_slot_index(bx) not in getattr(board_plan, "bench_failed_slots", ())
+                for bx, _ in bench
+            )
             for cand in board_actions:
                 if cand.kind != "DEPLOY" or cand.bench_key is None:
                     continue
@@ -617,6 +993,8 @@ class LiveCommanderBridge:
                     continue
                 name = board_plan.known.get(bx)
                 if not board_plan.can_fit(name, safe_level, board):
+                    continue
+                if has_non_dup_bench and name in board_known_names:
                     continue
                 place_dest = self._compute_place_dest(board_plan, name, safe_level, board, front, back, front_dest)
                 if place_dest:
@@ -633,11 +1011,16 @@ class LiveCommanderBridge:
             for cand in board_actions:
                 if cand.kind != "SWAP" or cand.bench_key is None or cand.board_key is None:
                     continue
+                if cand.delta < MIN_SWAP_HYSTERESIS:
+                    continue
                 bx, by = cand.bench_key
                 fx, fy = cand.board_key
                 bn = board_plan.known.get(bx)
                 fn = board_plan.roles.get((fx, fy))
-                if not bn or not fn or (fx, fy) in board_plan.itemized:
+                if not bn or not fn or fn == bn or (fx, fy) in board_plan.itemized:
+                    continue
+                other_names = {v for k_pos, v in board_plan.roles.items() if k_pos != (fx, fy) and v}
+                if bn in other_names or self.is_swap_on_cooldown(bn, fn, stage):
                     continue
                 if (
                     board_plan.stats.get(bn, {}).get("slots", 1) != 1
@@ -700,13 +1083,192 @@ class LiveCommanderBridge:
             pad = tuple(UnitState(name=None) for _ in range(state.level - len(state.board)))
             state = replace(state, board=state.board + pad)
 
+        if gold is not None:
+            self.last_observed_gold = int(gold)
         bought_slots = _shop_slots_bought_since_roll(used)
         total_buys = sum(code.startswith("SHOP_") for code in used)
         sell_limit = 2 if ((gold or 0) >= 50 or len(bench) >= 9) else 1
         sells_done = used.count("SELL")
         sell_misses = used.count("SELL_MISS")
+        if sell_misses > self._round_sell_misses_seen:
+            self.total_sell_misses += sell_misses - self._round_sell_misses_seen
+            self._round_sell_misses_seen = sell_misses
         can_sell = allow_sell and sells_done < sell_limit and sell_misses < 2
         bench_full = len(bench) >= 9 or bool(getattr(board_plan, "blocked", False))
+        comp_ids = (
+            [int(cid) for cid, _ in board_plan.components(frame)]
+            if (frame is not None and callable(getattr(board_plan, "components", None)))
+            else []
+        )
+
+        # ==============================================================
+        # 模式 T：ThinkEngine 多步推演＋動態 Top-3 攻略參考＋工作記憶止血
+        # ==============================================================
+        if self.think_mode:
+            self.think_engine.update_comp_routes(state, component_ids=comp_ids)
+            c_set, f_set = self.think_engine.dynamic_target_sets()
+            if not self.autonomous:
+                state = replace(state, core_targets=c_set, flex_targets=f_set)
+                if c_set or f_set:
+                    board_plan.targets = set(c_set | f_set)
+
+            if self.active_brain != "ppo":
+                weights, fallback_neural = self.infer_weights(
+                    state, locked=bool(state.all_targets()), shop_hits=shop_hits
+                )
+            else:
+                weights = self.last_weights
+                fallback_neural = self.last_neural_24
+
+            if not in_prep:
+                bg_vec, _ = self.deliberate_background(gold=gold, hp=hp, stage=stage)
+                wait = ActionCandidate(kind="WAIT", score=0.0, delta=0.0, note="combat_or_transition")
+                return LiveDecision("WAIT", bg_vec, weights, wait, summary="THINK:WAIT(戰鬥背景推演中)")
+
+            if gold is None or not any(shop_names):
+                bg_vec, _ = self.deliberate_background(gold=gold, hp=hp, stage=stage)
+                wait = ActionCandidate(kind="WAIT", score=0.0, delta=0.0, note="no_shop_or_gold")
+                return LiveDecision("WAIT", bg_vec, weights, wait, summary="THINK:WAIT(無商店/金幣)")
+
+            m = np.zeros(N_ACTIONS, dtype=bool)
+            m[A_END] = True
+
+            shop_notes: dict[int, tuple[str, str]] = {}
+            for si in range(min(5, len(state.shop))):
+                if si in bought_slots or si in self.failed_shop_slots or total_buys >= 6:
+                    continue
+                cname = state.shop[si]
+                info = self.catalog.get(cname) if cname else None
+                if not info or gold < info.cost:
+                    continue
+                res = simulate_add_unit(state.board, state.bench, UnitState(name=info.name, star=1), state.max_bench)
+                if res is None:
+                    continue
+                is_merge = res[2] > 0
+                if bench_full and not is_merge:
+                    continue
+                if bench_full and info.name in getattr(board_plan, "merge_failed", set()):
+                    continue
+                m[A_BUY + si] = True
+                shop_notes[si] = (info.name, "merge_buy" if is_merge else "think_buy")
+
+            sell_meta: dict[int, tuple[int, int, str]] = {}
+            if can_sell:
+                for bi, bu in enumerate(state.bench[:MAX_BENCH]):
+                    if not bu.name or bu.slot_key is None:
+                        continue
+                    bx, by = bu.slot_key
+                    if _bench_slot_index(bx) in self.sell_failed_slots:
+                        continue
+                    if bu.name in self.just_bought_this_stage and not blocked_orb:
+                        continue
+                    m[A_SELL_BENCH + bi] = True
+                    sell_meta[bi] = (bx, by, bu.name)
+
+            if gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
+                m[A_LEVEL] = True
+            if gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND):
+                m[A_REROLL] = True
+
+            if blocked_orb and bench_full and can_sell and sell_meta:
+                m[:] = False
+                for bi in sell_meta:
+                    m[A_SELL_BENCH + bi] = True
+
+            rec, neural_ui = self.think_engine.deliberate_economy(
+                state,
+                used,
+                m,
+                component_ids=comp_ids,
+                blocked_orb=blocked_orb,
+            )
+            out_neural = neural_ui if (self.active_brain == "ppo" and self.ppo_brain is not None) else fallback_neural
+            self.last_neural_24 = out_neural
+            self.last_think_summary = self.think_engine.build_ui_summary(deliberating=False)
+
+            if (
+                self.active_brain == "ppo"
+                and self.think_engine._last_obs_np is not None
+                and self.think_engine._last_logits_1d is not None
+                and m[rec.ppo_action]
+            ):
+                self._record_ppo_action(
+                    stage,
+                    len(used),
+                    self.think_engine._last_obs_np,
+                    m,
+                    rec.ppo_action,
+                    self.think_engine._last_logits_1d,
+                    self.think_engine._last_v_pred,
+                )
+
+            if rec.act_code.startswith("SHOP_") and rec.shop_slot is not None and rec.shop_slot in shop_notes:
+                si = rec.shop_slot
+                uname, note = shop_notes[si]
+                self.just_bought_this_stage.add(uname)
+                cand = ActionCandidate(
+                    kind="BUY",
+                    score=rec.beam_score,
+                    delta=rec.beam_score,
+                    shop_slot=si,
+                    unit_name=uname,
+                    note=note,
+                )
+                return LiveDecision(
+                    act_code=rec.act_code,
+                    neural_24=out_neural,
+                    weights=weights,
+                    candidate=cand,
+                    summary=f"THINK:{rec.act_code}({uname} | {rec.reason})",
+                )
+            if rec.act_code == "SELL" and rec.sell_bench_idx is not None and rec.sell_bench_idx in sell_meta:
+                bi = rec.sell_bench_idx
+                bx, by, uname = sell_meta[bi]
+                cand = ActionCandidate(
+                    kind="SELL",
+                    score=rec.beam_score,
+                    delta=rec.beam_score,
+                    bench_idx=bi,
+                    unit_name=uname,
+                    bench_key=(bx, by),
+                    note=rec.reason,
+                )
+                return LiveDecision(
+                    act_code="SELL",
+                    neural_24=out_neural,
+                    weights=weights,
+                    candidate=cand,
+                    sell_target=(bx, by + 48, uname, rec.reason),
+                    summary=f"THINK:SELL({uname} | {rec.reason})",
+                )
+            if rec.act_code == "F_LEVEL" and m[A_LEVEL]:
+                cand = ActionCandidate(kind="F_LEVEL", score=rec.beam_score, delta=rec.beam_score, note="think_level")
+                return LiveDecision(
+                    act_code="F_LEVEL",
+                    neural_24=out_neural,
+                    weights=weights,
+                    candidate=cand,
+                    summary=f"THINK:F_LEVEL({rec.reason})",
+                )
+            if rec.act_code == "D_REROLL" and m[A_REROLL]:
+                self.just_bought_this_stage.clear()
+                cand = ActionCandidate(kind="D_REROLL", score=rec.beam_score, delta=rec.beam_score, note="think_reroll")
+                return LiveDecision(
+                    act_code="D_REROLL",
+                    neural_24=out_neural,
+                    weights=weights,
+                    candidate=cand,
+                    summary=f"THINK:D_REROLL({rec.reason})",
+                )
+
+            cand = ActionCandidate(kind="WAIT", score=rec.beam_score, delta=0.0, note="think_wait")
+            return LiveDecision(
+                act_code="WAIT",
+                neural_24=out_neural,
+                weights=weights,
+                candidate=cand,
+                summary=f"THINK:WAIT({rec.reason})",
+            )
 
         # ==============================================================
         # 模式 A：8192 神經元 PPO 端到端經濟決策（不呼叫 UnifiedEvaluator）
@@ -761,7 +1323,7 @@ class LiveCommanderBridge:
                     m[A_SELL_BENCH + bi] = True
                     sell_meta[bi] = (bx, by, bu.name)
 
-            if gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 8:
+            if gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
                 m[A_LEVEL] = True
             if gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND):
                 m[A_REROLL] = True
@@ -1005,10 +1567,20 @@ def main() -> None:
     ap.add_argument("--brain", choices=("ppo", "commander", "auto"), default="ppo")
     ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     ap.add_argument("--autonomous", action="store_true", help="啟用零攻略純自主組陣模式")
+    ap.add_argument("--think-mode", dest="think_mode", action="store_true", default=True, help="啟用多步推演思考大腦（預設開啟）")
+    ap.add_argument("--no-think-mode", dest="think_mode", action="store_false", help="關閉多步推演思考大腦")
     args = ap.parse_args()
-    bridge = LiveCommanderBridge(brain=args.brain, device=args.device, autonomous=args.autonomous)
+    bridge = LiveCommanderBridge(
+        brain=args.brain,
+        device=args.device,
+        autonomous=args.autonomous,
+        think_mode=args.think_mode,
+    )
     vec = bridge.pulse(gold=32, hp=84, stage="3-2")
-    print(f"active_brain={bridge.active_brain} neural_dim={len(vec)} sample={vec[:6]}")
+    print(
+        f"active_brain={bridge.active_brain} think_mode={bridge.think_mode} "
+        f"routes={bridge.format_routes()} neural_dim={len(vec)} sample={vec[:6]}"
+    )
 
 
 if __name__ == "__main__":
