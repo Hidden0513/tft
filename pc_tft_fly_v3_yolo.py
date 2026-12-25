@@ -1979,10 +1979,16 @@ def main():
                                             print(f"[裝備] {stage} 目標 {plan[2]} 畫面不穩或驗證中斷，無法確認給裝")
                                         print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                         continue
-                                    if code == "SWAP":
-                                        if not dragged:
-                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因=拖曳中斷")
+                                    if code in ("BENCH", "SWAP") and not dragged:
+                                        print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因=拖曳中斷")
+                                        continue
+                                    if code == "BENCH":
+                                        ok = board_plan.verify_bench_frames(plan, fresh, drag_frames())
+                                        if ok is not True:
+                                            reason = "原備戰格未移動" if ok is False else "原格與落點無法確認"
+                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因={reason}")
                                             continue
+                                    elif code == "SWAP":
                                         ok = board_plan.verify_swap_frames(
                                             plan, drag_frames(), inspect_slot,
                                             lambda: current() if safe() else None,
@@ -1997,8 +2003,6 @@ def main():
                                         time.sleep(.36)
                                         after_act = current() if safe() else None
                                         ok = after_act is not None and board_plan.verify(plan, after_act)
-                                        if code == "BENCH" and not ok:
-                                            board_plan.bench_failed_slots.add(bench_slot(int(x)))
                                     print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                     continue
                                 if used.count("SPECIAL_EQUIP") < 4 and board and preparation(frame) and not board_plan.collapsed(bench) and safe():

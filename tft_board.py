@@ -851,6 +851,56 @@ class BoardPlan:
             return False
         return None
 
+    def verify_bench_frames(self, plan, before, frames):
+        """比對同一次上棋的前後畫面。只在來源騰空、落點新增血條時轉移棋名。"""
+        _, (sx, _), (tx, ty), count = plan
+        slot = bench_slot(sx)
+        original, bench = roster(before)
+        slots = {bench_slot(x) for x, _ in bench}
+        if len(original) != count or slot not in slots or len(slots) != len(bench):
+            return None
+        remaining = slots - {slot}
+
+        previous = None
+        unchanged = 0
+        for frame in frames:
+            if frame is None:
+                return None
+            board, bench = roster(frame)
+            visible = {bench_slot(x) for x, _ in bench}
+            # 先找回原本在場的每一隻，避免把原有棋子的血條當成上棋成功。
+            matched = {self.same_tile(pos, board) for pos in original}
+            if None in matched or len(matched) != count or len(visible) != len(bench):
+                previous = None
+                unchanged = 0
+                continue
+            added = [pos for pos in board if pos not in matched]
+            unchanged = unchanged + 1 if not added and visible == slots else 0
+            if len(added) != 1 or visible != remaining:
+                previous = None
+                continue
+            x, y = added[0]
+            if abs(x - tx) >= 70 or abs(y + 48 - ty) >= 55:
+                previous = None
+                continue
+            if previous is not None and self.same_tile(previous, added):
+                # 同一格的 x 座標可能漂移。若快取有衝突，留給辨識流程重新讀名。
+                names = set()
+                for k in [k for k in self.known if bench_slot(k) == slot]:
+                    names.add(self.known.pop(k))
+                if len(names) == 1 and all(names):
+                    self.roles[(x, y)] = names.pop()
+                self.bench_failed_slots.discard(slot)
+                self.capacity = len(bench)
+                return True
+            previous = (x, y)
+
+        # 用完觀察時間且最後兩幀仍維持原狀，才認定該格沒有移動。
+        if unchanged >= 2:
+            self.bench_failed_slots.add(slot)
+            return False
+        return None
+
     def verify_swap_frames(self, plan, frames, inspect_slot, current):
         """核對原交換格。血條只用來定位，交換結果以詳情面板的棋名為準。"""
         board_pos, bench_x, bench_name, board_name = plan[3]
@@ -907,19 +957,10 @@ class BoardPlan:
 
     def verify(self, plan, frame):
         kind, _, _, key = plan
-        if kind == "SWAP":
-            # 單幀的兩條血條無法證明已換人，實際執行使用 verify_swap_frames。
+        if kind in ("SWAP", "BENCH"):
+            # 上棋與交換都需要跨幀核對，不能只靠一張拖曳後的畫面更新棋名。
             return None
         if kind == "EQUIP":
             return bool(self.verify_equip_frames(plan, (frame,), confirmations=1))
         board, bench = roster(frame)
-        if kind == "BENCH":
-            ok = len(board)>key and not any(abs(plan[1][0]-x)<40 for x,_ in bench)
-            if ok:
-                name = self.known.pop(plan[1][0],None)
-                tx,ty = plan[2]
-                pts = [p for p in board if abs(p[0]-tx)<70 and abs(p[1]+48-ty)<55]
-                if name and len(pts)==1:
-                    self.roles[pts[0]]=name
-            return ok
         return bool(bench) and sum(y<475 for x,y in board)>key
