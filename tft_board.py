@@ -851,8 +851,65 @@ class BoardPlan:
             return False
         return None
 
+    def verify_swap_frames(self, plan, frames, inspect_slot, current):
+        """核對原交換格。血條只用來定位，交換結果以詳情面板的棋名為準。"""
+        board_pos, bench_x, bench_name, board_name = plan[3]
+        slot = bench_slot(bench_x)
+        tile = (round(board_pos[0] / 40), round(board_pos[1] / 40))
+
+        def locate(frame):
+            if frame is None:
+                return None
+            board, bench = roster(frame)
+            pos = self.same_tile(board_pos, board)
+            matches = [p for p in bench if bench_slot(p[0]) == slot]
+            if pos is not None and len(matches) == 1 and not self.collapsed(bench):
+                return pos, matches[0]
+
+        # 先清除兩格的舊座標，避免血條漂移留下重複棋名，或未確認時沿用舊身分。
+        for x in [x for x in self.known if bench_slot(x) == slot]:
+            self.known.pop(x)
+        for pos in [p for p in self.roles if self.same_tile(board_pos, [p])]:
+            self.roles.pop(pos)
+        self.inspected.pop(slot, None)
+        self.board_inspected.pop(tile, None)
+
+        previous = None
+        for frame in frames:
+            if frame is None:
+                return None
+            pair = locate(frame)
+            if pair and previous and all(self.same_tile(old, [new]) for old, new in zip(previous, pair)):
+                break
+            previous = pair
+        else:
+            return None
+
+        if not bench_name or not board_name or bench_name == board_name:
+            return None
+        (fx, fy), (bx, by) = pair
+        # 原備戰格應出現下場的棋。讀不到時改核對場上格，不再拖曳。
+        observed = inspect_slot(bx, by + 48, verify_only=True)
+        expected, original = board_name, bench_name
+        if not observed:
+            observed = inspect_slot(fx, fy + 48, field=True, verify_only=True)
+            expected, original = bench_name, board_name
+        latest = locate(current())
+        if not latest or observed not in (expected, original):
+            return None
+        pos, (x, _) = latest
+        if observed == original:
+            self.swap_failed.add((slot, *tile))
+            self.roles[pos], self.known[x] = board_name, bench_name
+            return False
+        self.roles[pos], self.known[x] = bench_name, board_name
+        return True
+
     def verify(self, plan, frame):
         kind, _, _, key = plan
+        if kind == "SWAP":
+            # 單幀的兩條血條無法證明已換人，實際執行使用 verify_swap_frames。
+            return None
         if kind == "EQUIP":
             return bool(self.verify_equip_frames(plan, (frame,), confirmations=1))
         board, bench = roster(frame)
@@ -865,14 +922,4 @@ class BoardPlan:
                 if name and len(pts)==1:
                     self.roles[pts[0]]=name
             return ok
-        if kind == "SWAP":
-            board_pos, bench_x, bench_name, board_name = key
-            new_pos = self.same_tile(board_pos, board)
-            new_bench = [x for x, _ in bench if bench_slot(x) == bench_slot(bench_x)]
-            if new_pos is None or len(new_bench) != 1:
-                self.swap_failed.add((bench_slot(bench_x), round(board_pos[0] / 40), round(board_pos[1] / 40)))
-                return False
-            self.roles[new_pos] = bench_name
-            self.known[new_bench[0]] = board_name
-            return True
         return bool(bench) and sum(y<475 for x,y in board)>key

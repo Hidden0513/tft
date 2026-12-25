@@ -1623,7 +1623,7 @@ def main():
                         def current():
                             return canonical(cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR))
 
-                        def equip_frames():
+                        def drag_frames():
                             for delay in (.36, .14, .14, .14):
                                 time.sleep(delay)
                                 if not safe():
@@ -1651,22 +1651,29 @@ def main():
                             if len(same_slot) == 1:
                                 return match_roster_slot(x, y - 48, same_slot)
 
-                        def read_sale_slot(x, y):
+                        def read_verification_slot(x, y, field):
+                            def locate(img):
+                                if not field:
+                                    return sale_bar(img, x, y)
+                                field_bars, bench_bars = roster(img)
+                                if bench_bars and not board_plan.collapsed(bench_bars):
+                                    return board_plan.same_tile((x, y - 48), field_bars)
+
                             img = current()
-                            bar = sale_bar(img, x, y)
+                            bar = locate(img)
                             if bar is None and preparation(img):
                                 time.sleep(.10)
                                 if not safe():
                                     return img, None
                                 img = current()
-                                bar = sale_bar(img, x, y)
+                                bar = locate(img)
                             return img, bar
 
                         def inspect_slot(x,y,field=False,verify_only=False):
                             if not safe():
                                 return
                             if verify_only:
-                                before, matched_bar = read_sale_slot(x, y)
+                                before, matched_bar = read_verification_slot(x, y, field)
                             else:
                                 before = current()
                                 if not preparation(before):
@@ -1679,7 +1686,7 @@ def main():
                             offset=14 if field or (click_y - 48)<675 else 0
                             if not move_and_click(*screen(click_x,click_y+offset),right=True,guard=safe):
                                 return
-                            # 售前只右鍵一次。面板動畫或小字漏讀時，沿用開啟前的基準圖補讀。
+                            # 身分驗證只右鍵一次。面板動畫或小字漏讀時，沿用開啟前的基準圖補讀。
                             delays = (.18, .12, .10) if verify_only else (.18,)
                             name = None
                             for attempt, delay in enumerate(delays):
@@ -1713,7 +1720,7 @@ def main():
                                         board_plan.ghost_bench_slots.add(bslot)
                             if name and safe():
                                 if verify_only:
-                                    _, confirmed_bar = read_sale_slot(x, y)
+                                    _, confirmed_bar = read_verification_slot(x, y, field)
                                     if confirmed_bar is None or not safe():
                                         return
                                     return name
@@ -1961,7 +1968,7 @@ def main():
                                         if not dragged:
                                             print(f"[裝備] {stage} 目標 {plan[2]} 拖曳中斷，未驗證")
                                             continue
-                                        ok = board_plan.verify_equip_frames(plan, equip_frames())
+                                        ok = board_plan.verify_equip_frames(plan, drag_frames())
                                         if ok is False:
                                             board_plan.record_equip_failure(plan[2])
                                             print(f"[裝備] {stage} 目標 {plan[2]} 組件仍在原格，加入本回合黑名單")
@@ -1972,21 +1979,23 @@ def main():
                                             print(f"[裝備] {stage} 目標 {plan[2]} 畫面不穩或驗證中斷，無法確認給裝")
                                         print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                         continue
-                                    time.sleep(.36)
-                                    after_act = current() if safe() else None
-                                    if code == "SWAP" and after_act is not None:
-                                        def _patch_diff(cx, cy):
-                                            x1, x2 = max(0, int(cx) - 24), min(1920, int(cx) + 24)
-                                            y1, y2 = max(0, int(cy) - 42), min(1057, int(cy) + 12)
-                                            return float(cv2.absdiff(fresh[y1:y2, x1:x2], after_act[y1:y2, x1:x2]).mean())
-                                        if _patch_diff(x, y) > 10.0 and _patch_diff(tx, ty) > 10.0:
-                                            ok = board_plan.verify(plan, after_act)
-                                        else:
-                                            board_plan.swap_failed.add((bench_slot(key[1]), round(key[0][0] / 40), round(key[0][1] / 40)))
-                                            ok = False
-                                        if ok and live_bridge is not None and isinstance(key, tuple) and len(key) >= 4:
+                                    if code == "SWAP":
+                                        if not dragged:
+                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因=拖曳中斷")
+                                            continue
+                                        ok = board_plan.verify_swap_frames(
+                                            plan, drag_frames(), inspect_slot,
+                                            lambda: current() if safe() else None,
+                                        )
+                                        if ok is None:
+                                            # 保留摘要工具的驗證失敗計數，但不把未確認的交換列入黑名單。
+                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因=兩格位置或棋名無法確認")
+                                            continue
+                                        if ok and live_bridge is not None:
                                             live_bridge.record_swap(key[2], key[3], stage)
                                     else:
+                                        time.sleep(.36)
+                                        after_act = current() if safe() else None
                                         ok = after_act is not None and board_plan.verify(plan, after_act)
                                         if code == "BENCH" and not ok:
                                             board_plan.bench_failed_slots.add(bench_slot(int(x)))
