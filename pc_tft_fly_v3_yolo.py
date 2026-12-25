@@ -1643,29 +1643,62 @@ def main():
                         def scans_done():
                             return used.count("INSPECT") + used.count("FIELD_INFO") + used.count("SPECIAL_SCAN")
 
+                        def sale_bar(img, x, y):
+                            field_bars, bench_bars = roster(img)
+                            if not field_bars or board_plan.collapsed(bench_bars):
+                                return None
+                            same_slot = [p for p in bench_bars if bench_slot(p[0]) == bench_slot(x)]
+                            if len(same_slot) == 1:
+                                return match_roster_slot(x, y - 48, same_slot)
+
+                        def read_sale_slot(x, y):
+                            img = current()
+                            bar = sale_bar(img, x, y)
+                            if bar is None and preparation(img):
+                                time.sleep(.10)
+                                if not safe():
+                                    return img, None
+                                img = current()
+                                bar = sale_bar(img, x, y)
+                            return img, bar
+
                         def inspect_slot(x,y,field=False,verify_only=False):
                             if not safe():
                                 return
-                            before = current()
-                            if not preparation(before):
+                            if verify_only:
+                                before, matched_bar = read_sale_slot(x, y)
+                            else:
+                                before = current()
+                                if not preparation(before):
+                                    return
+                                units_now = roster(before)[0 if field else 1]
+                                matched_bar = match_roster_slot(x, y - 48, units_now, field=field)
+                            if matched_bar is None:
                                 return
-                            units_now = roster(before)[0 if field else 1]
-                            matched_bar = match_roster_slot(x, y - 48, units_now, field=field)
-                            if not verify_only and matched_bar is None:
-                                return
-                            click_x = matched_bar[0] if matched_bar is not None else x
-                            click_y = (matched_bar[1] + 48) if matched_bar is not None else y
+                            click_x, click_y = matched_bar[0], matched_bar[1] + 48
                             offset=14 if field or (click_y - 48)<675 else 0
                             if not move_and_click(*screen(click_x,click_y+offset),right=True,guard=safe):
                                 return
-                            time.sleep(.18)
-                            if not safe():
-                                return
-                            detail = current()
-                            name = board_plan.inspect_name(before,detail,ocr_engine)
+                            # 售前只右鍵一次。面板動畫或小字漏讀時，沿用開啟前的基準圖補讀。
+                            delays = (.18, .12, .10) if verify_only else (.18,)
+                            name = None
+                            for attempt, delay in enumerate(delays):
+                                time.sleep(delay)
+                                if not safe():
+                                    return
+                                detail = current()
+                                # 右欄可能遮住末格血條，關閉面板後才核對原格。
+                                if verify_only and not preparation(detail):
+                                    continue
+                                name = board_plan.inspect_name(before, detail, ocr_engine,
+                                                               for_sale=verify_only, zoom=attempt == 2)
+                                if name:
+                                    break
                             inspect_slot.panel = detail
                             if safe() and preparation(detail):
-                                move_and_click(*screen(955,235),guard=safe)
+                                closed = move_and_click(*screen(955,235),guard=safe)
+                                if verify_only and not closed:
+                                    return
                             location = "場上詳情" if field else "候補詳情"
                             panel_diff = float(cv2.absdiff(detail[32:812,1390:],before[32:812,1390:]).mean())
                             print(f"[{location}] {stage} x={click_x} 棋名={name} 右欄差異={panel_diff:.1f}")
@@ -1680,6 +1713,9 @@ def main():
                                         board_plan.ghost_bench_slots.add(bslot)
                             if name and safe():
                                 if verify_only:
+                                    _, confirmed_bar = read_sale_slot(x, y)
+                                    if confirmed_bar is None or not safe():
+                                        return
                                     return name
                                 if field:
                                     board_plan.roles[(click_x,click_y-48)] = name
@@ -2373,26 +2409,15 @@ def main():
                             if not in_prep_now:
                                 break
 
-                            # A. 備戰席賣牌（含空間容差、戰鬥防誤殺與滿席容錯）
+                            # A. 備戰席賣牌，滿席也須確認原格棋名。
                             if live_decision.sell_target is not None:
                                 sx, sy, sname, sreason = live_decision.sell_target
                                 if not safe() or not preparation(current()):
                                     break
                                 v_name = inspect_slot(sx, sy, verify_only=True)
-                                if v_name is None and safe() and preparation(current()):
-                                    time.sleep(.12)
-                                    v_name = inspect_slot(sx, sy, verify_only=True)
-                                if v_name is None and (not safe() or not preparation(current())):
+                                if not safe() or not preparation(current()):
                                     break
-                                cur_chk_bars = roster(current())[1] if safe() else []
-                                emergency_full_ok = bool(
-                                    v_name is None
-                                    and (len(cur_bench) >= 8 or blocked_orb)
-                                    and match_roster_slot(sx, sy - 48, cur_chk_bars, field=False) is not None
-                                )
-                                if emergency_full_ok:
-                                    print(f"[賣出] 滿席容錯放行 {sname}")
-                                elif v_name != sname or not safe():
+                                if not v_name or v_name != sname:
                                     bslot_err = bench_slot(sx)
                                     if v_name:
                                         for old_k in [k for k in board_plan.known if bench_slot(k) == bslot_err]:
@@ -2409,7 +2434,7 @@ def main():
                                     break
                                 before_sale = current() if safe() else None
                                 live_bench_bars = roster(before_sale)[1] if before_sale is not None else []
-                                live_bar = match_roster_slot(sx, sy - 48, live_bench_bars, field=False)
+                                live_bar = sale_bar(before_sale, sx, sy) if before_sale is not None else None
                                 if live_bar is None or not safe():
                                     break
                                 tx_s, ty_s = live_bar[0], live_bar[1] + 48
@@ -2418,7 +2443,8 @@ def main():
                                 cursor = wintypes.POINT()
                                 user32.GetCursorPos(ctypes.byref(cursor))
                                 before_bench_len = len(live_bench_bars)
-                                if (cursor.x, cursor.y) == screen(tx_s, ty_s) and safe():
+                                if ((cursor.x, cursor.y) == screen(tx_s, ty_s) and safe()
+                                        and sale_bar(current(), sx, sy) is not None and safe()):
                                     used.append("SELL")
                                     tap_key("e")
                                     time.sleep(.28)
@@ -2569,9 +2595,16 @@ def main():
                         sale = board_plan.replaceable(canonical(frame),shop_names,budget,blocked_orb)
                         if sale and sale==board_plan.replaceable(current(),shop_names,budget,blocked_orb) and safe():
                             x,y,name = sale
-                            if inspect_slot(x,y)!=name or not safe():
+                            verified_name = inspect_slot(x, y, verify_only=True)
+                            if not safe():
+                                continue
+                            if not verified_name or verified_name != name:
+                                if verified_name:
+                                    for old_x in [k for k in board_plan.known if bench_slot(k) == bench_slot(x)]:
+                                        board_plan.known.pop(old_x, None)
+                                    board_plan.known[x] = verified_name
                                 used.append("SELL")
-                                print("[賣出] 本格身分無法重認，取消")
+                                print(f"[賣出] 本格身分無法重認，取消 x={x} 預期={name!r} 實讀={verified_name!r}")
                                 continue
                             time.sleep(.15)
                             if not safe() or match_stage(current(),ocr_engine)!=stage or not safe():

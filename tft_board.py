@@ -331,7 +331,7 @@ class BoardPlan:
             print(f"[商店遮擋] 連續 {self.bad_shop} 次未辨識有效棋名，略過消費")
         return result
 
-    def inspect_name(self, before, after, engine):
+    def inspect_name(self, before, after, engine, *, for_sale=False, zoom=False):
         """只在新出現的詳情面板中找攻略庫已知棋名。"""
         from tft_strategy import clean
         lookup = {clean(k):k for k in self.stats}
@@ -340,22 +340,30 @@ class BoardPlan:
         old = before[top:bottom,left:right]
         if cv2.absdiff(img,old).mean()<9:
             return
+        if zoom:
+            # 補讀小字時同步放大基準圖，讓 OCR 框仍對準同一塊變動區域。
+            img = cv2.resize(img, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+            old = cv2.resize(old, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
         names = set()
         labels = set()
         for raw,box,p in read_ocr(engine,img):
             label = normalize(raw)
             if p>=.80 and len(label)<=7 and any(t in label for t in ("射手","坦克","法師","鬥士","專家","刺客")):
                 labels.add(label)
-            name = lookup.get(clean(normalize(raw))) or self._match_champ_name(normalize(raw))
+            name = lookup.get(clean(label))
+            if not name and not for_sale:
+                name = self._match_champ_name(label)
             if not name or p<.80:
                 continue
             x,y,w,h = cv2.boundingRect(box.astype(np.int32))
-            if h<11 or w<16 or cv2.absdiff(img[y:y+h,x:x+w],old[y:y+h,x:x+w]).mean()<18:
+            x1, y1 = max(0,x), max(0,y)
+            x2, y2 = min(img.shape[1],x+w), min(img.shape[0],y+h)
+            if y2-y1<11 or x2-x1<16 or cv2.absdiff(img[y1:y2,x1:x2],old[y1:y2,x1:x2]).mean()<18:
                 continue
             names.add(name)
         if len(names)==1:
             name=names.pop()
-            if len(labels)==1:
+            if not for_sale and len(labels)==1:
                 self.labels[name]=labels.pop()
             return name
 
