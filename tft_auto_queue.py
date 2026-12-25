@@ -279,6 +279,86 @@ def normal_results(frame,engine,*,queue_mode="normal"):
                     return page_name, [], {canon_lbl: (fx0 + int(cx), fy0 + int(cy))}, rank
     return None
 
+
+def _queue_lines(frame, engine, bounds):
+    """放大局部畫面，只合併同列相鄰的 OCR 框，座標換回用戶端原圖。"""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = bounds
+    left, top = int(w * x1), int(h * y1)
+    crop = frame[top:int(h * y2), left:int(w * x2)]
+    if not crop.size:
+        return []
+    enlarged = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    boxes = []
+    for raw, box, score in read_ocr(engine, enlarged):
+        text = normalize(raw)
+        if not text or score < .60:
+            continue
+        points = box.reshape(-1, 2) / 2
+        x, y = points.min(axis=0)
+        r, b = points.max(axis=0)
+        if 0 <= x < r <= crop.shape[1] and 0 <= y < b <= crop.shape[0]:
+            boxes.append(((y+b)/2, x, r, b-y, text))
+    lines = []
+    for cy, x, r, height, text in sorted(boxes):
+        if not lines or cy - lines[-1][0] > .5 * min(height, lines[-1][1]):
+            lines.append((cy, height, []))
+        lines[-1][2].append((x, r, text))
+    labels = []
+    for cy, height, parts in lines:
+        start = end = None
+        label = ""
+        for x, r, text in sorted(parts):
+            if end is not None and x - end > height:
+                labels.append((label, (left + round((start+end)/2), top + round(cy))))
+                label = ""
+            if not label:
+                start = x
+            label += text
+            end = r
+        labels.append((label, (left + round((start+end)/2), top + round(cy))))
+    return labels
+
+
+def recover_post_match(frame, engine, *, queue_mode="normal"):
+    """已結算後才補讀。只回傳實際辨識到的唯一按鈕，交由連戰流程再次確認。"""
+    actions = {"再來一場": "再來一場", "再玩一場": "再玩一場", "再一場": "再來一場",
+               "再柬一場": "再來一場", "繼續": "繼續",
+               "開始": "開始", "開始配對": "開始", "尋找對戰": "開始", "開始對戰": "開始"}
+    controls = _queue_lines(frame, engine, (.74, .82, 1., 1.))
+    if any("配對中" in t or "取消" in t or re.fullmatch(r"\d{1,2}[:：][0-5]\d", t) for t, _ in controls):
+        return None
+    matches = [(actions[t], xy) for t, xy in controls if t in actions]
+    if len(matches) != 1:
+        return None
+    label, xy = matches[0]
+    h, w = frame.shape[:2]
+    header = []
+    for text, (x, y) in _queue_lines(frame, engine, (0., 0., .36, .12)):
+        # 小字「積分對戰」偶爾會缺首字。僅在模式標題位置採信這些完整讀值。
+        if x < .22*w and y < .08*h and text in ("分對", "分對戰", "分對戟"):
+            text = "積分對戰"
+        header.append(text)
+    ranked = queue_mode == "ranked"
+    mode = "積分" if ranked else "一般對"
+    excluded = ("一般", "雙人", "試煉") if ranked else ("積分", "雙人", "試煉")
+    if not any(mode in t for t in header) or any(bad in t for t in header for bad in excluded):
+        return None
+    result = parse_rank(header) or any(k in t for t in header for k in ("戰績", "結算", "完賽"))
+    if label == "開始":
+        if result:
+            return None
+        page = "TFT 積分對戰配對大廳" if ranked else "TFT 一般對戰配對大廳"
+    elif label == "繼續":
+        if not result:
+            return None
+        page = "TFT 戰績"
+    else:
+        page = "TFT 積分戰績" if ranked else "TFT 一般戰績"
+    # 補讀僅恢復導覽，不用這份畫面再次回報名次。
+    return page, [], {label: xy}, None
+
+
 def observe_lobby(frame, engine, *, queue_mode="normal"):
     """獨立版首頁、模式卡片與配對大廳只供畫面辨識。"""
     h,w = frame.shape[:2]
@@ -392,15 +472,27 @@ class NormalSession:
         self.games = 0
         self.prev_label = None
         self.attempts = 0
+        self.after_result = False
+        self.missed_frames = 0
 
     def arm(self, page, buttons, bounds, now):
+        if page == "未辨識" and not buttons:
+            # 容許單幀漏讀，不能拿卡住前的舊按鈕確認新的畫面。
+            self.missed_frames += 1
+            if self.missed_frames > 1:
+                self.last = None
+            return
+        self.missed_frames = 0
         is_ranked = (self.queue_mode == "ranked")
         target_q_page = "TFT 積分對戰配對中" if is_ranked else "TFT 一般對戰配對中"
         target_lobby = "TFT 積分對戰配對大廳" if is_ranked else "TFT 一般對戰配對大廳"
         target_mode_btn = "積分" if is_ranked else "一般"
+        if is_ranked and "積分對戰" in buttons:
+            target_mode_btn = "積分對戰"
         target_result = "TFT 積分戰績" if is_ranked else "TFT 一般戰績"
         if page == target_q_page:
             self.state = "queued"
+            self.after_result = False
             self.last = None
             return
         if page == "TFT 配對中" or (page.endswith("配對中") and page != target_q_page):
@@ -422,7 +514,7 @@ class NormalSession:
             label = "再來一場" if "再來一場" in buttons else "再玩一場"
         if page=="TFT 完賽" and self.state in ("init","match","end"):
             label = "現在離開"
-        if page=="TFT 戰績" and self.state in ("init","match","end"):
+        if page=="TFT 戰績" and (self.state in ("init","match","end") or self.after_result):
             label = "繼續" if "繼續" in buttons else ("再來一場" if "再來一場" in buttons else "再玩一場")
         if not label or label not in buttons or not bounds:
             self.last = None
@@ -437,12 +529,16 @@ class NormalSession:
 
     def sent(self,label,now):
         self.last = None
+        if label in ("現在離開", "繼續", "再來一場", "再玩一場"):
+            self.after_result = True
+        elif label == "接受":
+            self.after_result = False
         self.attempts = self.attempts+1 if label==self.prev_label else 1
         self.prev_label = label
         self.until = now + (30 if self.attempts>=3 else 4 if label=="開始" else 1.2)
         if label in ("開始","再來一場","再玩一場","接受"):
             self.state = "queued"
-        elif label in ("遊玩","一般"):
+        elif label in ("遊玩","一般","積分","積分對戰"):
             self.state = "menu"
         elif label in ("現在離開","繼續"):
             self.state = "end"
@@ -453,6 +549,7 @@ class NormalSession:
             self.state=="init" and bool(re.fullmatch(r"[1-9]-[1-7]", str(stage)))
         ):
             self.state = "match"
+            self.after_result = False
             self.games += 1
             return "new"
         return "active" if self.state=="match" else None
@@ -475,7 +572,7 @@ class AutoQueueManager:
                scr_w, scr_h, allow_click=False):
         texts, buttons, result, rank = scan_screen(frame, engine)
         self.buttons = buttons
-        lobby_buttons = ("尋找對戰", "接受", "再玩一場", "繼續", "立刻離開", "立即離開")
+        lobby_buttons = ("立刻離開", "立即離開", "再來一場", "再玩一場", "尋找對戰", "接受", "繼續")
         recognized_lobby = result or any(label in buttons for label in lobby_buttons)
         if recognized_lobby:
             self.in_lobby = True
@@ -494,7 +591,7 @@ class AutoQueueManager:
         if waiting_for_rank:
             message = "結算畫面尚未辨識出名次，等待再次辨識"
         if allow_click and not waiting_for_rank and time.monotonic() - self.last_click >= 2.5:
-            for label in ("立刻離開", "立即離開", "再玩一場", "尋找對戰", "接受", "繼續"):
+            for label in lobby_buttons:
                 if label in buttons:
                     x, y = buttons[label]
                     click(mon_left + x, mon_top + y)

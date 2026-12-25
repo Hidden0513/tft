@@ -22,7 +22,7 @@ from ultralytics import YOLO
 
 from tft_auto_queue import AutoQueueManager, load_ocr_engine, normalize, observe_lobby, read_ocr, select_monitor
 from tft_carousel import carousel_visible, ring_units, intercept, tactician, contact, on_ring, should_stop_carousel
-from tft_auto_queue import NormalSession, read_end_dialog
+from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match
 from tft_strategy import reserve as bank_reserve
 from tft_fly_learning import NormalSessionLearner, resting_pn
 
@@ -173,7 +173,7 @@ def shop_visible(frame, engine):
     return {"購買經驗值", "重抽"} <= labels
 
 
-def observe_client(sct, hwnd, engine, queue_mode="normal"):
+def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False):
     region = client_bounds(hwnd)
     if region is None:
         return None
@@ -187,11 +187,18 @@ def observe_client(sct, hwnd, engine, queue_mode="normal"):
         buttons, rank = read_end_dialog(frame, engine)
         if buttons:
             return None, "TFT 完賽", buttons, rank
-        return None, "結算或等待載入", {}, None
-    stage = match_stage(frame, engine)
-    if stage:
-        return stage, frame, region, None
+        if not after_result:
+            return None, "結算或等待載入", {}, None
+    else:
+        stage = match_stage(frame, engine)
+        if stage and (not after_result or stage.startswith("1-")):
+            return stage, frame, region, None
     page, menu, buttons, rank = observe_lobby(frame, engine, queue_mode=queue_mode)
+    if after_result and "接受" not in buttons and page in ("未辨識", "結算", "TFT 大廳"):
+        recovered = recover_post_match(frame, engine, queue_mode=queue_mode)
+        if recovered:
+            page, menu, buttons, rank = recovered
+            print(f"[續排] 補讀辨識 {page} {list(buttons)}")
     print(f"[觀察] {page} 內容區 {region['width']}x{region['height']} 原點 ({region['left']}, {region['top']}) "
           f"選單 {menu} 按鈕 {buttons} 名次 {rank}", flush=True)
     return None, page, buttons, rank
@@ -1502,7 +1509,8 @@ def main():
                     bounds = client_bounds(hwnd)
                     if bounds:
                         last_capture_region = bounds
-                    observation = observe_client(sct, hwnd, ocr_engine, queue_mode=queue_mode)
+                    observation = observe_client(sct, hwnd, ocr_engine, queue_mode=queue_mode,
+                                                 after_result=bool(session and session.after_result))
                     if observation is None:
                         if not session:
                             playing = False
@@ -1517,17 +1525,16 @@ def main():
                         if session:
                             if learner and end_rank:
                                 settled_fit = learner.report(end_rank)
-                                if settled_fit is not None and live_bridge is not None:
-                                    live_bridge.on_match_end(end_rank)
+                                if settled_fit is not None:
+                                    session.after_result = True
+                                    if live_bridge is not None:
+                                        live_bridge.on_match_end(end_rank)
                             waiting_rank = bool(learner and learner.awaiting_rank(page, time.monotonic()))
                             def menu_safe():
                                 return (playing and not stopped.is_set() and not interrupted.is_set()
                                         and bounds and bounds==client_bounds(hwnd) and tft_window_foreground(mon,hwnd)=="tft")
                             if waiting_rank:
                                 session.last = None
-                                action = None
-                            elif page == "未辨識" and not buttons:
-                                # 2K 戰績頁偶發漏讀為「未辨識」時不重置防抖，避免永遠點不到「再來一場」
                                 action = None
                             else:
                                 action = session.arm(page,buttons,bounds,time.monotonic()) if menu_safe() else None
