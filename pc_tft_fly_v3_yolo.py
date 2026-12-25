@@ -2108,7 +2108,7 @@ def main():
                                             print(f"[裝備] {stage} 目標 {plan[2]} 畫面不穩或驗證中斷，無法確認給裝")
                                         print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                         continue
-                                    if code in ("BENCH", "SWAP") and not dragged:
+                                    if not dragged:
                                         print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因=拖曳中斷")
                                         continue
                                     if code == "BENCH":
@@ -2128,10 +2128,12 @@ def main():
                                             continue
                                         if ok and live_bridge is not None:
                                             live_bridge.record_swap(key[2], key[3], stage)
-                                    else:
-                                        time.sleep(.36)
-                                        after_act = current() if safe() else None
-                                        ok = after_act is not None and board_plan.verify(plan, after_act)
+                                    elif code == "POSITION":
+                                        ok = board_plan.verify_position_frames(plan, fresh, drag_frames())
+                                        if ok is not True:
+                                            reason = "棋子仍在原格" if ok is False else "原格與指定落點無法確認"
+                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因={reason}")
+                                            continue
                                     print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                     continue
                                 if used.count("SPECIAL_EQUIP") < 4 and board and preparation(frame) and not board_plan.collapsed(bench) and safe():

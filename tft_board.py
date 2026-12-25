@@ -901,6 +901,59 @@ class BoardPlan:
             return False
         return None
 
+    def verify_position_frames(self, plan, before, frames):
+        """核對一次場內移動，前排人數沒有改變也可以確認到位。"""
+        _, (sx, sy), (tx, ty), _ = plan
+        original, bench = roster(before)
+        source = self.same_tile((sx, sy - 48), original)
+        if source is None or not bench or self.collapsed(bench):
+            return None
+        others = [p for p in original if p != source]
+        previous = None
+        unchanged = 0
+        for frame in frames:
+            if frame is None:
+                return None
+            board, bench = roster(frame)
+            # 除了被拖曳的棋子，其餘血條應能逐一對回原格。
+            matched = {self.same_tile(p, board) for p in others}
+            if (not bench or self.collapsed(bench) or len(board) != len(original)
+                    or None in matched or len(matched) != len(others)):
+                previous = None
+                unchanged = 0
+                continue
+            pos = next(p for p in board if p not in matched)
+            if self.same_tile(source, [pos]):
+                previous = None
+                unchanged += 1
+                continue
+            unchanged = 0
+            # 與上棋驗證相同，依角色中心和血條中心的偏移核對實際落點。
+            if abs(pos[0] - tx) >= 70 or abs(pos[1] + 48 - ty) >= 55:
+                previous = None
+                continue
+            if previous is not None and self.same_tile(previous, [pos]):
+                self._move_position_cache(original, source, pos)
+                return True
+            previous = pos
+        return False if unchanged >= 2 else None
+
+    def _move_position_cache(self, original, source, dest):
+        """只在移動確認後，讓棋名、持裝及待合裝紀錄跟著原棋子移動。"""
+        def moved(p):
+            return self.same_tile(p, original) == source
+
+        names = set()
+        for p in [p for p in self.roles if moved(p)]:
+            names.add(self.roles.pop(p))
+        if len(names) == 1 and all(names):
+            self.roles[dest] = names.pop()
+        self.itemized = {dest if moved(p) else p for p in self.itemized}
+        if self.pending_pair:
+            need, pos, result = self.pending_pair
+            if moved(pos):
+                self.pending_pair = (need, dest, result)
+
     def verify_swap_frames(self, plan, frames, inspect_slot, current):
         """核對原交換格。血條只用來定位，交換結果以詳情面板的棋名為準。"""
         board_pos, bench_x, bench_name, board_name = plan[3]
@@ -956,11 +1009,7 @@ class BoardPlan:
         return True
 
     def verify(self, plan, frame):
-        kind, _, _, key = plan
-        if kind in ("SWAP", "BENCH"):
-            # 上棋與交換都需要跨幀核對，不能只靠一張拖曳後的畫面更新棋名。
-            return None
-        if kind == "EQUIP":
+        if plan[0] == "EQUIP":
             return bool(self.verify_equip_frames(plan, (frame,), confirmations=1))
-        board, bench = roster(frame)
-        return bool(bench) and sum(y<475 for x,y in board)>key
+        # 單幀無法判斷棋子是否已從原格移到指定格。
+        return None
