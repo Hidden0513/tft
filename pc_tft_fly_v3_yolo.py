@@ -191,7 +191,7 @@ def observe_client(sct, hwnd, engine):
     stage = match_stage(frame, engine)
     if stage:
         return stage, frame, region, None
-    page, menu, buttons, rank = observe_lobby(frame, engine)
+    page, menu, buttons, rank = observe_lobby(frame, engine, queue_mode=queue_mode)
     print(f"[觀察] {page} 內容區 {region['width']}x{region['height']} 原點 ({region['left']}, {region['top']}) "
           f"選單 {menu} 按鈕 {buttons} 名次 {rank}", flush=True)
     return None, page, buttons, rank
@@ -846,12 +846,13 @@ def match_choices(valid, coach, stage, used, gold, hp, shop_names, dets, streak=
     choices = np.zeros_like(valid)
     choices[ACT_IDX["WAIT"]] = 1
     for kind, action, limit in (("augment_card", "AUGMENT", 2),):
-        targets = [b for b in dets[kind] if b[2] >= .6 and .16 < b[0] < .84 and .12 < b[1] < .74]
+        targets = [b for b in dets[kind] if b[2] >= .38 and .14 < b[0] < .86 and .12 < b[1] < .76]
         if not targets or used.count(action) >= limit:
             continue
-        if action == "AUGMENT" and len(targets) < 2:
+        if action == "AUGMENT" and len(targets) < 2 and any(shop_names):
             continue
         dets[kind] = targets
+        choices[ACT_IDX["WAIT"]] = 0
         choices[ACT_IDX[action]] = 1
         return choices
     if gold is None or not any(shop_names) or dets["augment_card"] or dets["carousel_unit"]:
@@ -873,7 +874,7 @@ def match_choices(valid, coach, stage, used, gold, hp, shop_names, dets, streak=
     return choices
 
 
-MAX_ECON_BURST = 8
+MAX_ECON_BURST = 14
 
 
 def _bench_idx_from_x(px: int) -> int:
@@ -1052,7 +1053,8 @@ def main():
     mode.add_argument("--play-match", type=int, metavar="HWND", help="限本場獨立版 TFT，離開前景停止，不續排")
     parser.add_argument("--recycle-test",action="store_true",help="一般連戰測試一次裝備回收，保留局部驗證圖")
     parser.add_argument("--equipped-only",action="store_true",help="測試只用已持有組件的候補，不另放測試組件")
-    mode.add_argument("--normal-session", type=int, metavar="HWND", help="獨立版 TFT 一般對戰，自動續排")
+    mode.add_argument("--normal-session", type=int, metavar="HWND", help="獨立版 TFT 自動連戰，搭配 --ranked 可切換積分對戰")
+    parser.add_argument("--ranked", action="store_true", help="切換為積分對戰連戰模式")
     parser.add_argument("--resume-stage",help="重啟一般連戰時，僅接回已確認的同一回合或下一回合")
     parser.add_argument("--wait-opening", action="store_true", help="僅等待手動進入第一階段，限一場")
     parser.add_argument("--image", type=Path, help="離線單張截圖測試（不操作、不學習）")
@@ -1075,7 +1077,8 @@ def main():
         recycle.equipped_only=args.equipped_only
     if args.wait_opening and not args.play_match:
         parser.error("--wait-opening 需搭配 --play-match")
-    session = NormalSession() if args.normal_session is not None else None
+    queue_mode = "ranked" if args.ranked else "normal"
+    session = NormalSession(queue_mode=queue_mode) if args.normal_session is not None else None
     if args.resume_stage and (not session or not re.fullmatch(r"[1-9]-[1-7]",args.resume_stage)):
         parser.error("--resume-stage 需搭配 --normal-session 並指定一般場回合")
     if session:
@@ -1647,7 +1650,7 @@ def main():
                             offset=14 if field or (click_y - 48)<675 else 0
                             if not move_and_click(*screen(click_x,click_y+offset),right=True,guard=safe):
                                 return
-                            time.sleep(.32)
+                            time.sleep(.18)
                             if not safe():
                                 return
                             detail = current()
@@ -1713,7 +1716,7 @@ def main():
                                     if opened_a:
                                         anvil_pending = True
                                     continue
-                            elif used.count("ANVIL_PROBE") < 2 and (hp is None or hp > 30):
+                            elif used.count("ANVIL_PROBE") < 1 and (stage.startswith(("1-", "2-")) or stage.endswith("-1")) and (hp is None or hp > 35):
                                 probe_list = board_plan.anvil_probe_slots(frame, bench, stage)
                                 if probe_list:
                                     slot_i, px, py = probe_list[0]
@@ -1810,12 +1813,12 @@ def main():
                             orb_tries[key] = orb_tries.get(key,0)+1
                             print(f"[{kind}] {stage} 嘗試 ({x},{y}) 相似度={ball[2]:.2f}")
                             used.append("LOOT_ORB")
-                            time.sleep(1.18)
+                            time.sleep(.72)
                             if safe():
                                 after = current()
                                 missing = not any(near(ball,p) for p in detect(after))
                                 if missing and can_collect(after) and match_stage(after, ocr_engine)==stage:
-                                    time.sleep(.4)
+                                    time.sleep(.22)
                                     if not safe():
                                         break
                                     confirm = current()
@@ -1910,7 +1913,7 @@ def main():
                                     indicate({"BENCH":"BENCH", "POSITION":"POSITION", "SWAP":"POSITION"}.get(code, "WAIT"), label)
                                     used.append(code)
                                     drag_unit(*screen(x,y),*screen(tx,ty),guard=safe)
-                                    time.sleep(.65)
+                                    time.sleep(.36)
                                     after_act = current() if safe() else None
                                     if code == "SWAP" and after_act is not None:
                                         def _patch_diff(cx, cy):
@@ -2101,7 +2104,10 @@ def main():
                 if learner and playing:
                     learner.observe(stage, hp)
                 _owned_now = (list(board_plan.roles.values()) + list(board_plan.known.values())) if playing else None
-                last_shop_hits = meta_guard.match_shop(shop_names, owned_names=_owned_now, stage=stage)
+                if live_bridge is not None and live_bridge.think_mode:
+                    last_shop_hits = [1.0 if (s and s in board_plan.targets) else 0.0 for s in shop_names]
+                else:
+                    last_shop_hits = meta_guard.match_shop(shop_names, owned_names=_owned_now, stage=stage)
             acting = control_enabled and foreground == "game" and not queue_mgr.in_lobby and (has_game_objs or any(shop_names))
             if acting:
                 queue_mgr.mark_match_started()
@@ -2204,6 +2210,26 @@ def main():
                         board_plan.guide.choose(live_bridge.think_engine.top_routes[0].name)
                 elif meta_guard.locked_idx is not None:
                     board_plan.guide.choose(meta_guard.comps[meta_guard.locked_idx]["name"])
+                if (
+                    not valid[ACT_IDX["AUGMENT"]]
+                    and not shop_open
+                    and stage in ("2-1", "3-2", "4-2")
+                    and used.count("AUGMENT") < 2
+                    and not shop_visible(frame, ocr_engine)
+                ):
+                    probe_cards = [(0.278, 0.49, 0.85), (0.500, 0.49, 0.85), (0.722, 0.49, 0.85)]
+                    hits_aug = 0
+                    for pcx, pcy, _ in probe_cards:
+                        pcrop = frame[int(max(.08, pcy - .21) * scr_h):int(min(.76, pcy + .22) * scr_h),
+                                      int((pcx - .094) * scr_w):int((pcx + .094) * scr_w)]
+                        if pcrop.size:
+                            pwords = [normalize_augment_ocr(t) for t, _, p in read_ocr(ocr_engine, pcrop) if p > .42]
+                            if any(len(w) >= 2 for w in pwords):
+                                hits_aug += 1
+                    if hits_aug >= 2:
+                        dets["augment_card"] = probe_cards
+                        valid[:] = 0
+                        valid[ACT_IDX["AUGMENT"]] = 1
                 if valid[ACT_IDX["AUGMENT"]]:
                     if augment_seen_at is None:
                         augment_seen_at = time.monotonic()
@@ -2251,6 +2277,8 @@ def main():
                             continue
                     if cards and 0 <= aug_idx < len(cards):
                         dets["augment_card"] = [cards[aug_idx]]
+                        valid[:] = 0
+                        valid[ACT_IDX["AUGMENT"]] = 1
                         print(f"[海克斯] 評分決策({stage}) 候選={labels} 分數={[round(s, 1) for s in aug_scores]} -> 秒選第 {aug_idx + 1} 格 {labels[aug_idx]!r}")
                 if shop_open:
                     if live_bridge is not None and live_bridge.think_mode:
@@ -2294,7 +2322,10 @@ def main():
                             if burst_idx > 0:
                                 board_plan.observe(canon_now, stage)
                                 _owned_b = list(board_plan.roles.values()) + list(board_plan.known.values())
-                                last_shop_hits = meta_guard.match_shop(shop_names, owned_names=_owned_b, stage=stage)
+                                if live_bridge.think_mode:
+                                    last_shop_hits = [1.0 if (s and s in board_plan.targets) else 0.0 for s in shop_names]
+                                else:
+                                    last_shop_hits = meta_guard.match_shop(shop_names, owned_names=_owned_b, stage=stage)
                             cur_board, cur_bench = roster(canon_now)
                             cur_lv = get_level(canon_now, ocr_engine)
                             live_bridge.sync_level(cur_lv, len(cur_board))
@@ -2322,15 +2353,30 @@ def main():
                             if not in_prep_now:
                                 break
 
-                            # A. 備戰席賣牌（含空間容差比對與自我校正）
+                            # A. 備戰席賣牌（含空間容差、戰鬥防誤殺與滿席容錯）
                             if live_decision.sell_target is not None:
                                 sx, sy, sname, sreason = live_decision.sell_target
-                                v_name = inspect_slot(sx, sy)
-                                if v_name != sname or not safe():
+                                if not safe() or not preparation(current()):
+                                    break
+                                v_name = inspect_slot(sx, sy, verify_only=True)
+                                if v_name is None and safe() and preparation(current()):
+                                    time.sleep(.12)
+                                    v_name = inspect_slot(sx, sy, verify_only=True)
+                                if v_name is None and (not safe() or not preparation(current())):
+                                    break
+                                cur_chk_bars = roster(current())[1] if safe() else []
+                                emergency_full_ok = bool(
+                                    v_name is None
+                                    and (len(cur_bench) >= 8 or blocked_orb)
+                                    and match_roster_slot(sx, sy - 48, cur_chk_bars, field=False) is not None
+                                )
+                                if emergency_full_ok:
+                                    print(f"[賣出] 滿席容錯放行 {sname}")
+                                elif v_name != sname or not safe():
                                     bslot_err = bench_slot(sx)
-                                    for old_k in [k for k in board_plan.known if bench_slot(k) == bslot_err]:
-                                        board_plan.known.pop(old_k, None)
                                     if v_name:
+                                        for old_k in [k for k in board_plan.known if bench_slot(k) == bslot_err]:
+                                            board_plan.known.pop(old_k, None)
                                         board_plan.known[sx] = v_name
                                     used.append("SELL_MISS")
                                     live_bridge.sell_failed_slots.add(bslot_err)
@@ -2338,7 +2384,7 @@ def main():
                                     if used.count("SELL_MISS") < 2:
                                         continue
                                     break
-                                time.sleep(.14)
+                                time.sleep(.08)
                                 if not safe() or match_stage(cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR), ocr_engine) != stage:
                                     break
                                 before_sale = current() if safe() else None
@@ -2355,14 +2401,14 @@ def main():
                                 if (cursor.x, cursor.y) == screen(tx_s, ty_s) and safe():
                                     used.append("SELL")
                                     tap_key("e")
-                                    time.sleep(.48)
+                                    time.sleep(.28)
                                     if safe():
                                         after = current()
                                         board_plan.observe(after)
                                         exp_len = max(0, before_bench_len - 1)
                                         freed = board_plan.verify_sale(after, tx_s, expected_len=exp_len)
                                         if freed:
-                                            time.sleep(.30)
+                                            time.sleep(.15)
                                             freed = safe() and board_plan.verify_sale(current(), tx_s, expected_len=exp_len)
                                         print(f"[賣出][指揮官] {sname} 空位確認={freed} 原因={sreason}")
                                         if freed:
@@ -2408,6 +2454,44 @@ def main():
 
                             b_id = ACT_IDX[b_code]
                             b_label = ACTIONS[b_id][1]
+                            if b_code == "F_LEVEL":
+                                lv_now = live_bridge.sync_level(cur_lv, len(cur_board))
+                                xp_need_b = live_bridge.catalog.xp_needed(lv_now) if lv_now < 10 else 0
+                                rem_xp_b = max(4, xp_need_b - int(getattr(live_bridge, "live_xp", 0)))
+                                want_f = (rem_xp_b + 3) // 4
+                                res_f = 0 if (gold >= 76 or (live_bridge.think_mode and live_bridge.think_engine.memory.urgency >= 0.70)) else (live_bridge.think_engine.memory.reserve_gold if live_bridge.think_mode else 50)
+                                afford_f = max(1, (gold - res_f) // 4)
+                                n_f = max(1, min(want_f, afford_f, 10))
+                                print(f"[指揮官][速射x{n_f}] {stage} {live_decision.summary}")
+                                emit_flylock(b_code, f"{b_label} x{n_f}", live_decision.neural_24, hp, gold, controlling=True)
+                                f_sent = 0
+                                for _fi in range(n_f):
+                                    if not (client_bounds(hwnd) == region and not interrupted.is_set() and not stopped.is_set()):
+                                        break
+                                    if tap_key("f"):
+                                        f_sent += 1
+                                    if _fi + 1 < n_f:
+                                        time.sleep(.06)
+                                if f_sent <= 0:
+                                    break
+                                time.sleep(.14)
+                                if stopped.is_set() or interrupted.is_set() or client_bounds(hwnd) != region:
+                                    break
+                                after_b = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
+                                bal_after = read_balance(after_b, ocr_engine)
+                                spent_f = max(0, (gold - bal_after) // 4) if (bal_after is not None and gold is not None and bal_after < gold) else 0
+                                ok_b = spent_f > 0
+                                if ok_b:
+                                    live_bridge.on_level_click(spent_f)
+                                    used.extend(["F_LEVEL"] * spent_f)
+                                    if learner:
+                                        learner.commit(b_id)
+                                    burst_actions_done += spent_f
+                                print(f"[驗證] F_LEVEL x{f_sent} 畫面符合={ok_b} 金幣={gold}→{bal_after} 候補={board_plan.capacity}")
+                                if not ok_b:
+                                    break
+                                gold = bal_after
+                                continue
                             print(f"[指揮官][連發#{burst_idx + 1}] {stage} {live_decision.summary}")
                             emit_flylock(b_code, b_label, live_decision.neural_24, hp, gold, controlling=True)
                             sent_b = execute_action(
@@ -2422,7 +2506,7 @@ def main():
                                 learner.commit(b_id)
                             burst_actions_done += 1
                             print(f"[單場] {stage} 執行={b_code} HP={hp} 金幣={gold} 商店={shop_names} 本回合={used}")
-                            time.sleep(.16 if b_code == "F_LEVEL" else .28)
+                            time.sleep(.16)
                             if stopped.is_set() or interrupted.is_set() or client_bounds(hwnd) != region:
                                 break
                             after_b = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
@@ -2515,8 +2599,13 @@ def main():
                 else:
                     valid[:] = 0
                     valid[ACT_IDX["F_LEVEL"]] = 1
-            if live_decision is not None and not testing:
-                act_code = live_decision.act_code
+            if valid[ACT_IDX["AUGMENT"]] > 0.5 and dets["augment_card"] and not testing:
+                act_code = "AUGMENT"
+                act_id = ACT_IDX[act_code]
+                act_label = ACTIONS[act_id][1]
+                neural_24 = pulse(True)
+            elif live_decision is not None and not testing:
+                act_code = "WAIT" if live_decision.act_code == "SELL" else live_decision.act_code
                 act_id = ACT_IDX[act_code]
                 act_label = ACTIONS[act_id][1]
                 neural_24 = live_decision.neural_24
@@ -2540,7 +2629,7 @@ def main():
                     if st_now == stage and shop_visible(recent, ocr_engine):
                         if act_code in ("F_LEVEL", "D_REROLL"):
                             stable = True
-                        else:
+                        elif act_code.startswith("SHOP_"):
                             bal_now = read_balance(recent, ocr_engine)
                             if bal_now is None or bal_now == gold:
                                 slot_chk = int(act_code[-1]) - 1
@@ -2557,7 +2646,7 @@ def main():
                             cards = [b.xywh[0].tolist() for b in check.boxes if check.names[int(b.cls[0])]=="augment_card"]
                             cx,cy,_ = max(dets["augment_card"],key=lambda b:b[2])
                             stable = any(abs(x/512-cx)<.065 and abs(y/512-cy)<.085 for x,y,_,_ in cards)
-                            if not stable and augment_seen_at is not None and (time.monotonic() - augment_seen_at) >= 1.2:
+                            if not stable and augment_seen_at is not None and (time.monotonic() - augment_seen_at) >= 0.35:
                                 # 海克斯畫面已持續超過 1.2 秒且商店未開啟，放行點擊避免被動畫光效卡過倒數
                                 stable = True
                 if stable and time.monotonic() < (min(stop_at, last_hud+25) if playing else deadline) and tft_window_foreground(mon) == "tft":
@@ -2685,7 +2774,7 @@ def main():
                 pop.save_all()
 
             dt = time.time() - t0
-            time.sleep(max(0.04, (.28 if playing else 1.35) - dt))
+            time.sleep(max(0.03, (.11 if playing else 1.25) - dt))
 
         if learner and learner.active:
             learner.abort()

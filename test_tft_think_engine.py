@@ -326,5 +326,49 @@ class TestThinkEngineStageB(unittest.TestCase):
             self.assertTrue(bridge.last_think_summary["deliberating"])
 
 
+    def test_ranked_session_and_lv6_unstick(self):
+        import numpy as np
+        from pc_tft_fly_v3_yolo import ACT_IDX, match_choices
+        from tft_auto_queue import NormalSession
+        from tft_evaluator import GameState, UnitState
+        from tft_ppo_env import A_END, A_LEVEL, A_REROLL, A_SELL_BENCH, N_ACTIONS
+
+        rs = NormalSession(queue_mode="ranked")
+        b = {"left": 0, "top": 0, "width": 2560, "height": 1440}
+        self.assertIsNone(rs.arm("TFT \u7a4d\u5206\u5c0d\u6230\u914d\u5c0d\u5927\u5ef3", {"\u958b\u59cb": (2303, 1330)}, b, 1.0))
+        hit = rs.arm("TFT \u7a4d\u5206\u5c0d\u6230\u914d\u5c0d\u5927\u5ef3", {"\u958b\u59cb": (2303, 1330)}, b, 2.0)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0], "\u958b\u59cb")
+        rs.state = "queued"
+        rs.until = 0.0
+        self.assertIsNone(rs.arm("TFT \u7a4d\u5206\u6230\u7e3e", {"\u518d\u4f86\u4e00\u5834": (2295, 1329)}, b, 10.0))
+        hit2 = rs.arm("TFT \u7a4d\u5206\u6230\u7e3e", {"\u518d\u4f86\u4e00\u5834": (2295, 1329)}, b, 11.0)
+        self.assertIsNotNone(hit2)
+        self.assertEqual(hit2[0], "\u518d\u4f86\u4e00\u5834")
+
+        valid = np.ones(len(ACT_IDX), dtype=float)
+        coach = np.zeros(len(ACT_IDX), dtype=float)
+        dets = {"augment_card": [(0.28, 0.49, 0.45), (0.50, 0.49, 0.42)], "carousel_unit": []}
+        ch = match_choices(valid, coach, "3-2", [], None, 80, ["", "", "", "", ""], dets)
+        self.assertEqual(ch[ACT_IDX["AUGMENT"]], 1.0)
+        self.assertEqual(ch[ACT_IDX["WAIT"]], 0.0)
+
+        from tft_ppo_env import Shared
+        cat = getattr(self, "catalog", None) or (self.shared.catalog if hasattr(self, "shared") else Shared().catalog)
+        engine = ThinkEngine(cat, device="cpu")
+        names = list(cat.champs.keys())
+        board = tuple(UnitState(name=names[i], star=1) for i in range(6))
+        bench = tuple(UnitState(name=names[i % 4], star=1) for i in range(9))
+        st = GameState(stage="4-1", hp=52, gold=110, level=6, xp=0, board=board, bench=bench, shop=(None,)*5)
+        engine.update_comp_routes(st)
+        self.assertGreater(len(engine.get_clearance_queue(st)), 0)
+        mask = np.zeros(N_ACTIONS, dtype=bool)
+        mask[A_END] = mask[A_LEVEL] = mask[A_REROLL] = True
+        for bi in range(9):
+            mask[A_SELL_BENCH + bi] = True
+        rec, _ = engine.deliberate_economy(st, used=(), legal_mask=mask)
+        self.assertIn(rec.act_code, ("F_LEVEL", "SELL", "D_REROLL"))
+
+
 if __name__ == "__main__":
     unittest.main()

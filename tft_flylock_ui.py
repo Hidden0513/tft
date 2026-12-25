@@ -327,9 +327,11 @@ def demo_brain_loop():
 
             if live_active:
                 LIVE_STATE["mode"] = "LIVE AGENT"
-                # 自然衰減爆發強度，確保無決策時畫面安靜下來
                 dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
-                LIVE_STATE["burst_level"] = round(max(0.0, math.exp(-dt_b * 1.85)), 3)
+                think_now = LIVE_STATE.get("think") or {}
+                has_8192 = len(LIVE_STATE.get("neural") or ()) >= 1024
+                floor_b = 0.72 if (think_now.get("deliberating") or has_8192) else 0.18
+                LIVE_STATE["burst_level"] = round(max(floor_b, math.exp(-dt_b * 1.35)), 3)
             elif manual_active:
                 LIVE_STATE["mode"] = "MANUAL TEST"
                 dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
@@ -1594,6 +1596,11 @@ class FlylockHandler(BaseHTTPRequestHandler):
                     LIVE_STATE["last_burst_ts"] = now
                     LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
                 LIVE_STATE["last_agent_push"] = now
+                delib_pulse = bool((LIVE_STATE.get("think") or {}).get("deliberating")) or len(LIVE_STATE.get("neural") or ()) >= 1024
+                if delib_pulse and (now - float(LIVE_STATE.get("last_burst_ts", 0.0))) >= 0.32:
+                    LIVE_STATE["burst_level"] = max(float(LIVE_STATE.get("burst_level", 0.0)), 0.82)
+                    LIVE_STATE["last_burst_ts"] = now
+                    LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
         elif self.path == "/api/test_action":
             with state_lock:
                 act = data.get("action", "WAIT")

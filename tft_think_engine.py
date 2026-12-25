@@ -458,6 +458,13 @@ class ThinkEngine:
                 res = 30
             tag = f"穩血營運(Urg={u:.2f})保{res}金利息"
 
+        if major >= 4 and state.level <= 6 and gold >= 24:
+            res = min(res, 20)
+            tag = f"4階拉7破卡等(Lv{state.level}, 保底{res}金)"
+        elif major >= 4 and state.level == 7 and gold >= 48 and u >= 0.45:
+            res = min(res, 20)
+            tag = f"4階7等拉升/搜牌(Urg={u:.2f}, 保底{res}金)"
+
         self.memory.reserve_gold = res
         return res, tag
 
@@ -557,11 +564,19 @@ class ThinkEngine:
         return board_vals, bench_vals
 
     def get_clearance_queue(self, state: GameState) -> list[UnitValuation]:
-        """回傳備戰席可安全清倉賣出之低價值雜牌佇列（由最低分排到較高分，絕不誤賣對子與核心）。"""
+        """回傳備戰席可安全清倉賣出之低價值雜牌佇列（滿席/擁擠時自動降級清出最低價值1★無裝牌）。"""
         _, bench_vals = self.valuate_units(state)
         junk = [v for v in bench_vals if v.replaceable_junk]
         junk.sort(key=lambda v: (v.score, v.cost))
-        return junk
+        if junk:
+            return junk
+        major, _ = parse_stage(state.stage)
+        crowded = len(state.bench) >= state.max_bench or (len(state.bench) >= state.max_bench - 1 and (major >= 3 or (state.gold or 0) >= 40))
+        if crowded:
+            fb = [v for v in bench_vals if v.name is not None and v.star == 1 and v.items == 0]
+            fb.sort(key=lambda v: (v.is_route_core, v.is_pair, v.score, v.cost))
+            return fb[:3]
+        return []
 
     def rank_item_holders(self, state: GameState, role: str = "carry") -> list[int]:
         """為當前裝備挑選場上最佳過渡打工／主C配戴順位（不苦等未抽到的高費卡）。"""
@@ -867,11 +882,20 @@ class ThinkEngine:
         )
         ppo_prior_w = 0.42 * (1.0 - 0.50 * urgency)
 
+        ideal_lv_now = target_tempo_level(state.stage)
+        hoard_pen = 0.0
+        if gold >= 56:
+            hoard_pen += min(24.0, 0.42 * (gold - 50))
+        if state.level < ideal_lv_now and gold >= max(reserve_floor + 8, 52):
+            hoard_pen += 4.2
+        if urgency >= 0.65 and gold >= 20:
+            hoard_pen += 3.5 * urgency
+
         candidates: list[PlanRecommendation] = [
             PlanRecommendation(
                 act_code="WAIT",
                 ppo_action=A_END,
-                beam_score=base_score + ppo_prior_w * max(-4.0, float(log_probs[A_END])),
+                beam_score=base_score - hoard_pen + ppo_prior_w * max(-4.0, float(log_probs[A_END])),
                 expected_power=objective_combat_power(sim_b0, cat),
                 expected_gold=gold,
                 reason=f"{budget_tag} -> 存錢保息等待",
@@ -982,7 +1006,7 @@ class ThinkEngine:
                             sell_reason = f"2步推演騰位: 賣雜牌 {val_info.name} -> 換買 {info.name}"
 
             if bumps_interest or bench_crowded:
-                clear_bonus = 1.65 if len(state.bench) >= state.max_bench else (1.15 if bumps_interest else 0.75)
+                clear_bonus = 5.2 if len(state.bench) >= state.max_bench else (2.0 if bench_crowded else 1.25)
                 candidates.append(
                     PlanRecommendation(
                         act_code="SELL",
@@ -1026,12 +1050,16 @@ class ThinkEngine:
                         reason=f"多步推演升 Lv{state.level + 1}(需{cost_to_lv}金, 餘{g_lv}金, Urg={urgency:.2f})",
                     )
                 )
-            # 情況 3B：超額金幣 (> 54 金) 或高急迫度落後標準等級時，分段灌經驗推進升級
-            elif (gold - 4) >= max(reserve_floor, 50) or (urgency >= 0.65 and state.level < ideal_lv and gold >= 8):
+            elif (
+                (gold - 4) >= max(reserve_floor, 50)
+                or (state.level < ideal_lv and (gold - 4) >= reserve_floor and gold >= 20)
+                or (urgency >= 0.65 and state.level < ideal_lv and gold >= 8)
+            ):
                 g_step = gold - 4
+                excess_boost = 0.22 * max(0, gold - 50)
+                tempo_boost = 3.6 if state.level < ideal_lv else 0.0
                 sc_step = (
-                    base_score
-                    + (2.4 if gold >= 54 else (1.8 + 2.2 * urgency))
+                    base_score + 2.8 + excess_boost + tempo_boost + 2.4 * urgency
                     + ppo_prior_w * max(-4.0, float(log_probs[A_LEVEL]))
                 )
                 candidates.append(
@@ -1045,21 +1073,20 @@ class ThinkEngine:
                     )
                 )
 
-        # 分支族 4：D_REROLL 搜牌鎖血推演（高 urgency 破息大 D 二星，或 50+ 超額金利息 D 牌）
         if legal_mask[A_REROLL] and gold >= 2:
             g_roll = gold - 2
             ideal_lv = target_tempo_level(state.stage)
-            # 前期低等不亂 D；達 6 等以上且（超額金 >= reserve_floor 或 高 urgency 需搜二星鎖血）才啟動
             can_tempo_roll = (
-                (state.level >= 6 and g_roll >= reserve_floor and (gold >= 52 or urgency >= 0.48))
-                or (urgency >= 0.65 and state.level >= min(6, ideal_lv) and g_roll >= reserve_floor)
+                (state.level >= 6 and g_roll >= reserve_floor and (gold >= 52 or urgency >= 0.45))
+                or (urgency >= 0.62 and state.level >= min(6, ideal_lv) and g_roll >= reserve_floor)
             )
-            if can_tempo_roll and len(state.bench) < state.max_bench:
+            if can_tempo_roll and (len(state.bench) < state.max_bench or gold >= 58 or urgency >= 0.65):
                 roll_gain = self._roll_ev_lookahead(state, g_roll, urgency)
+                at_target_bonus = 3.2 if (state.level >= ideal_lv and state.level >= 7) else 0.0
                 sc_after_cost = self._score_lookahead_state(
                     sim_b0, sim_bn0, g_roll, state.level, state.xp, state.stage, urgency
                 )
-                sc_roll = sc_after_cost + roll_gain + ppo_prior_w * max(-4.0, float(log_probs[A_REROLL]))
+                sc_roll = sc_after_cost + roll_gain + at_target_bonus + ppo_prior_w * max(-4.0, float(log_probs[A_REROLL]))
                 candidates.append(
                     PlanRecommendation(
                         act_code="D_REROLL",

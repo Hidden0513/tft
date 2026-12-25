@@ -345,6 +345,7 @@ class LiveCommanderBridge:
         self.pvp_wins = 0
         self.pvp_total = 0
         self.sell_failed_slots.clear()
+        self.live_xp = 0
         self.failed_shop_slots.clear()
         self.just_bought_this_stage.clear()
         self.swap_pair_cooldown.clear()
@@ -386,6 +387,7 @@ class LiveCommanderBridge:
                     self.persist_commander(f"對局中第 {self.pvp_total} 回合")
             self.last_stage = stage
             self.sell_failed_slots.clear()
+            self.live_xp = int(getattr(self, 'live_xp', 0)) + 2
             self.failed_shop_slots.clear()
             self.just_bought_this_stage.clear()
             self._round_sell_misses_seen = 0
@@ -398,9 +400,17 @@ class LiveCommanderBridge:
     def recent_win_rate(self) -> float:
         return self.pvp_wins / float(self.pvp_total) if self.pvp_total > 0 else 0.5
 
+    def on_level_click(self, clicks: int = 1) -> None:
+        self.live_xp = int(getattr(self, "live_xp", 0)) + 4 * max(1, int(clicks))
+
     def sync_level(self, observed_level: Optional[int], board_len: int) -> int:
+        prev_lv = int(getattr(self, "last_level", 1) or 1)
         if observed_level is not None and 1 <= int(observed_level) <= MAX_LEVEL:
-            self.last_level = max(self.last_level, int(observed_level))
+            obs_lv = int(observed_level)
+            if obs_lv > prev_lv:
+                need = self.catalog.xp_needed(prev_lv) if prev_lv < MAX_LEVEL else 0
+                self.live_xp = max(0, int(getattr(self, "live_xp", 0)) - need)
+            self.last_level = max(self.last_level, obs_lv)
         return max(self.last_level, min(MAX_LEVEL, max(1, int(board_len))))
 
     # ------------------------------------------------------------------
@@ -714,6 +724,7 @@ class LiveCommanderBridge:
             # 1. 上棋（DEPLOY）：依統一保留價值 + 8192 先驗挑最強非重複棋上場
             if len(board) < safe_level and open_space and used.count("BENCH") < 2:
                 unique_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
+                unknown_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
                 dup_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
                 for bi, bu in enumerate(state.bench[:MAX_BENCH]):
                     if bu.slot_key is None:
@@ -728,12 +739,13 @@ class LiveCommanderBridge:
                     if not board_plan.can_fit(name, safe_level, board):
                         continue
                     resolved_n = (self.catalog.resolve(name) or name) if name else None
-                    is_dup_1star = bool(resolved_n and resolved_n in board_known_names and bu.star <= 1)
-                    if is_dup_1star:
+                    if resolved_n is None:
+                        unknown_dep[A_DEPLOY + bi] = (bx, by, name, bi)
+                    elif resolved_n in board_known_names and bu.star <= 1:
                         dup_dep[A_DEPLOY + bi] = (bx, by, name, bi)
                     else:
                         unique_dep[A_DEPLOY + bi] = (bx, by, name, bi)
-                valid_dep_slots = unique_dep if unique_dep else dup_dep
+                valid_dep_slots = unique_dep or unknown_dep or dup_dep
                 if valid_dep_slots:
                     dep_mask = np.zeros(N_ACTIONS, dtype=bool)
                     for act_k in valid_dep_slots:
@@ -801,6 +813,10 @@ class LiveCommanderBridge:
                             (self.catalog.resolve(u.name) or u.name)
                             for k_j, u in enumerate(state.board[:MAX_BOARD])
                             if k_j != fj and u.name
+                        } | {
+                            (self.catalog.resolve(rn) or rn)
+                            for rp, rn in board_plan.roles.items()
+                            if rp != (fx, fy) and rn
                         }
                         if bu.star <= 1 and res_bn in other_board_names:
                             continue
@@ -931,6 +947,10 @@ class LiveCommanderBridge:
                             (self.catalog.resolve(u.name) or u.name)
                             for k_j, u in enumerate(state.board[:MAX_BOARD])
                             if k_j != fj and u.name
+                        } | {
+                            (self.catalog.resolve(rn) or rn)
+                            for rp, rn in board_plan.roles.items()
+                            if rp != (fx, fy) and rn
                         }
                         if bu.star <= 1 and res_bn in other_board_names:
                             continue
@@ -1079,6 +1099,13 @@ class LiveCommanderBridge:
             core_names=core_names,
             catalog=self.catalog,
         )
+        live_xp = int(getattr(self, "live_xp", 0))
+        if live_xp > 0 and state.xp == 0:
+            state = replace(state, xp=live_xp)
+        if self.think_mode and not in_prep:
+            vec_bg, _ = self.deliberate_background(gold=gold, hp=hp, stage=stage)
+            wait_c = ActionCandidate(kind="WAIT", score=0.0, delta=0.0, note="combat_deliberate")
+            return LiveDecision("WAIT", vec_bg, self.last_weights, wait_c, summary="THINK:WAIT(戰鬥背景推演)")
         if board_full_ui and len(state.board) < state.level:
             pad = tuple(UnitState(name=None) for _ in range(state.level - len(state.board)))
             state = replace(state, board=state.board + pad)

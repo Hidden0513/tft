@@ -179,7 +179,7 @@ def observe_mode_cards(frame, engine):
     return {name: matches[name] for row in rows for name in row if name in matches}
 
 
-def observe_normal_lobby(frame, engine):
+def observe_normal_lobby(frame, engine, *, queue_mode="normal"):
     """只有模式標題及右下角開始按鈕相符時，才回報一般對戰。"""
     h, w = frame.shape[:2]
 
@@ -195,7 +195,8 @@ def observe_normal_lobby(frame, engine):
     start = locate((.82, .86, 1, 1), {"開始"})
     if not start:
         return {}
-    if not any(locate((left,0,.12,.055), {"一般對戰","一般對"}) for left in (.032,.037,.03)):
+    hdr_labels = {"積分對戰", "積分對", "積分"} if queue_mode == "ranked" else {"一般對戰", "一般對"}
+    if not any(locate((left,0,.15,.06), hdr_labels) for left in (.032,.037,.03)):
         return {}
     buttons = {"開始": start}
     # 此字型下 RapidOCR 可能將「隊」讀成「隧」。
@@ -215,8 +216,12 @@ def _is_replay_button_text(label: str) -> Optional[str]:
     return None
 
 
-def normal_results(frame,engine):
-    """限定一般對戰戰績頁，要求名次（或明確一般對戰標題）與右下角再來一場同時成立。"""
+def normal_results(frame,engine,*,queue_mode="normal"):
+    """限定一般或積分對戰戰績頁，要求名次或模式標題與右下角再來一場同時成立。"""
+    is_ranked = (queue_mode == "ranked")
+    bad_modes = ("一般", "雙人", "試煉") if is_ranked else ("積分", "雙人", "試煉")
+    mode_kw = "積分" if is_ranked else "一般對"
+    page_name = "TFT 積分戰績" if is_ranked else "TFT 一般戰績"
     h,w = frame.shape[:2]
     x0,y0 = int(.84*w),int(.89*h)
     for raw,box,score in read_ocr(engine,frame[y0:,x0:]):
@@ -226,15 +231,14 @@ def normal_results(frame,engine):
         header = frame[:int(.06*h),int(.04*w):int(.22*w)]
         for scale in (1,2):
             words = [normalize(t) for t,_,p in read_ocr(engine,cv2.resize(header,None,fx=scale,fy=scale)) if p>=.68]
-            if any(bad in t for t in words for bad in ("積分", "雙人", "試煉")):
+            if any(bad in t for t in words for bad in bad_modes):
                 return None
             rank = parse_rank(words)
-            if rank and any("一般對" in t for t in words):
+            if rank and any(mode_kw in t for t in words):
                 cx,cy = box.reshape(-1,2).mean(axis=0)
-                return "TFT 一般戰績",[],{label:(x0+int(cx),y0+int(cy))},rank
+                return page_name,[],{label:(x0+int(cx),y0+int(cy))},rank
             print("[戰績] 標題",words)
 
-    # 2K/全螢幕備援掃描：放寬右下角與左上角 ROI 與對比度，嚴格排除積分／雙人模式
     fx0, fy0 = int(.76 * w), int(.85 * h)
     br_crop = frame[fy0:, fx0:]
     if not br_crop.size:
@@ -252,19 +256,20 @@ def normal_results(frame,engine):
             for scale in (1, 2):
                 img_h = cv2.resize(wide_hdr, None, fx=scale, fy=scale) if scale > 1 else wide_hdr
                 words = [normalize(t) for t, _, p in read_ocr(engine, img_h) if p >= 0.48]
-                if any(bad in t for t in words for bad in ("積分", "雙人", "試煉")):
+                if any(bad in t for t in words for bad in bad_modes):
                     return None
                 rank = parse_rank(words)
-                if any("一般" in t for t in words):
+                ok_hdr = (any("積分" in t for t in words) or (rank is not None and any(k in t for t in words for k in ("聯盟戰棋", "對戰", "戰績")))) if is_ranked else (any("一般" in t for t in words) or (rank is not None and any(k in t for t in words for k in ("聯盟戰棋", "對戰"))))
+                if ok_hdr:
                     cx, cy = box.reshape(-1, 2).mean(axis=0)
-                    return "TFT 一般戰績", [], {canon_lbl: (fx0 + int(cx), fy0 + int(cy))}, rank
+                    return page_name, [], {canon_lbl: (fx0 + int(cx), fy0 + int(cy))}, rank
     return None
 
-
-def observe_lobby(frame, engine):
+def observe_lobby(frame, engine, *, queue_mode="normal"):
     """獨立版首頁、模式卡片與配對大廳只供畫面辨識。"""
     h,w = frame.shape[:2]
-    result_page = normal_results(frame,engine)
+    is_ranked = (queue_mode == "ranked")
+    result_page = normal_results(frame,engine,queue_mode=queue_mode)
     if result_page:
         return result_page
     dialog = frame[int(.445*h):int(.495*h),int(.402*w):int(.598*w)]
@@ -293,9 +298,11 @@ def observe_lobby(frame, engine):
     menu = sorted(set(texts).intersection({"巡演收藏", "商店", "配置", "排行榜", "傳送意見回饋"}))
     if "接受" in buttons and any(any(k in t for k in ("對戰已找到","找到對戰","找到對局","配對成功","找到比賽","找到遊戲","對戰準備","找到一場","找到配對","已找到","找到對手","拒絕")) for t in texts):
         return "TFT 配對確認", menu, buttons, None
+    bad_modes = ("一般", "雙人", "試煉") if is_ranked else ("積分", "雙人", "試煉")
+    mode_kw = "積分" if is_ranked else "一般對"
     if result and ("再來一場" in buttons or "再玩一場" in buttons or "繼續" in buttons) and (
-        rank or any("一般對" in t for t in texts)
-    ) and not any(bad in t for t in texts for bad in ("積分", "雙人", "試煉")):
+        rank or any(mode_kw in t for t in texts)
+    ) and not any(bad in t for t in texts for bad in bad_modes):
         return "TFT 戰績",menu,buttons,rank
     for skip_lbl in ("跳過等待統計", "略過等待統計", "跳過等待結果"):
         if skip_lbl in buttons:
@@ -315,20 +322,23 @@ def observe_lobby(frame, engine):
     elif buttons:
         page = "TFT 大廳"
     else:
-        buttons = observe_normal_lobby(frame, engine)
-        page = "TFT 一般對戰配對大廳" if buttons else "未辨識"
+        buttons = observe_normal_lobby(frame, engine, queue_mode=queue_mode)
+        lobby_name = "TFT 積分對戰配對大廳" if is_ranked else "TFT 一般對戰配對大廳"
+        page = lobby_name if buttons else "未辨識"
         if not buttons:
             h,w = frame.shape[:2]
             tile = frame[int(.899*h):int(.962*h),int(.87*w):int(.967*w)]
             if any(re.fullmatch(r"\d{1,2}[:：][0-5]\d",normalize(t)) and p>=.8
                    for t,_,p in read_ocr(engine,tile)):
-                header = frame[:int(.055*h),int(.03*w):int(.12*w)]
-                is_normal_timer = any(
-                    normalize(t) in ("一般對戰","一般對") and p>=.75
+                header = frame[:int(.06*h),int(.03*w):int(.15*w)]
+                timer_kws = ("積分對戰","積分對","積分") if is_ranked else ("一般對戰","一般對")
+                is_target_timer = any(
+                    normalize(t) in timer_kws and p>=.72
                     for scale in (1,2)
                     for t,_,p in read_ocr(engine,cv2.resize(header,None,fx=scale,fy=scale) if scale>1 else header)
                 )
-                page = "TFT 一般對戰配對中" if is_normal_timer else "TFT 配對中"
+                q_page = "TFT 積分對戰配對中" if is_ranked else "TFT 一般對戰配對中"
+                page = q_page if is_target_timer else "TFT 配對中"
     return page, menu, buttons, rank
 
 
@@ -353,7 +363,8 @@ def end_dialog(frame, engine):
 
 class NormalSession:
     """只接受出自已辨識頁面的操作。支援一般對戰中途配對與對局接管，同時封鎖非一般模式。"""
-    def __init__(self):
+    def __init__(self, queue_mode: str = "normal"):
+        self.queue_mode = "ranked" if str(queue_mode).lower() == "ranked" else "normal"
         self.state = 'init'
         self.last = None
         self.until = 0.
@@ -362,26 +373,31 @@ class NormalSession:
         self.attempts = 0
 
     def arm(self, page, buttons, bounds, now):
-        if page == "TFT 一般對戰配對中":
+        is_ranked = (self.queue_mode == "ranked")
+        target_q_page = "TFT 積分對戰配對中" if is_ranked else "TFT 一般對戰配對中"
+        target_lobby = "TFT 積分對戰配對大廳" if is_ranked else "TFT 一般對戰配對大廳"
+        target_mode_btn = "積分" if is_ranked else "一般"
+        target_result = "TFT 積分戰績" if is_ranked else "TFT 一般戰績"
+        if page == target_q_page:
             self.state = "queued"
             self.last = None
             return
-        if page == "TFT 配對中":
+        if page == "TFT 配對中" or (page.endswith("配對中") and page != target_q_page):
             if self.state == "init":
                 self.state = "menu"
             self.last = None
             return
-        if page == "TFT 模式選擇" and "一般" not in buttons:
+        if page == "TFT 模式選擇" and target_mode_btn not in buttons:
             if self.state == "init":
                 self.state = "menu"
-        if page.endswith("配對大廳") and page != "TFT 一般對戰配對大廳":
+        if page.endswith("配對大廳") and page != target_lobby:
             if self.state == "init":
                 self.state = "menu"
-        label = {"TFT 首頁":"遊玩", "TFT 模式選擇":"一般","TFT 一般對戰配對大廳":"開始",
+        label = {"TFT 首頁":"遊玩", "TFT 模式選擇":target_mode_btn, target_lobby:"開始",
                  "TFT 配對逾時":"返回組隊房間"}.get(page)
         if page=="TFT 配對確認" and self.state in ("queued","init"):
             label = "接受"
-        if page=="TFT 一般戰績":
+        if page == target_result:
             label = "再來一場" if "再來一場" in buttons else "再玩一場"
         if page=="TFT 完賽" and self.state in ("init","match","end"):
             label = "現在離開"
