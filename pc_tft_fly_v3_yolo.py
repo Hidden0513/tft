@@ -932,6 +932,135 @@ def normalize_augment_ocr(raw_text: str) -> str:
     return t
 
 
+def augment_crop(frame, cx, cy):
+    """以本張卡片為界，避免畫面邊緣的負索引切到另一側。"""
+    h, w = frame.shape[:2]
+    return frame[int(max(.08, cy - .21) * h):int(min(.76, cy + .22) * h),
+                 int(max(0., cx - .094) * w):int(min(1., cx + .094) * w)]
+
+
+def augment_lines(rows):
+    """依文字框重建閱讀順序，先接回同一行被拆開的字和等級，再正規化。"""
+    boxes = []
+    for text, box, confidence in rows:
+        if confidence <= .40 or not text:
+            continue
+        points = np.asarray(box).reshape(-1, 2)
+        x, y = points.min(axis=0)
+        height = float(np.ptp(points[:, 1]))
+        if height > 0:
+            boxes.append((y + height / 2, x, height, text))
+    lines = []
+    for cy, x, height, text in sorted(boxes):
+        if not lines or cy - lines[-1][0] > .55 * max(height, lines[-1][1]):
+            lines.append((cy, height, []))
+        lines[-1][2].append((x, text))
+    result = []
+    for cy, height, parts in lines:
+        raw = "".join(t for _, t in sorted(parts))
+        raw = raw.translate(str.maketrans("Ｉｌ１｜／＋", "Il1|/+"))
+        label = normalize_augment_ocr(raw)
+        if label:
+            result.append((label, cy, height))
+    return result
+
+
+def verify_augment_glyphs(title, known, band, height):
+    """僅在候選唯一且字形比 OCR 原文更吻合時校正。不得更動等級或加號。"""
+    parts = re.fullmatch(r"([\u4e00-\u9fff]{4,})(I{1,3}|\+{1,2})?", title)
+    if not parts or height < 10:
+        return title
+    stem, suffix = parts[1], parts[2] or ""
+    candidates = [key[:len(stem)] for key in known
+                  if key[len(stem):] == suffix.lower() and len(key) == len(title)
+                  and re.fullmatch(r"[\u4e00-\u9fff]+", key[:len(stem)])
+                  and 1 <= sum(a != b for a, b in zip(stem, key)) <= 2]
+    if len(candidates) != 1:
+        return title
+    try:
+        from PIL import ImageFont
+        font = ImageFont.truetype("msjhbd.ttc", 48)
+    except (ImportError, OSError):
+        return title
+
+    def similarity(text):
+        mask = font.getmask(text, mode="L")
+        template = np.asarray(mask, dtype=np.uint8).reshape(mask.size[::-1])
+        best = 0.
+        for px in range(round(height * .83), round(height * 1.22)):
+            scale = px / font.size
+            glyphs = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            if glyphs.shape[0] <= band.shape[0] and glyphs.shape[1] <= band.shape[1]:
+                best = max(best, float(cv2.matchTemplate(band, glyphs, cv2.TM_CCOEFF_NORMED).max()))
+        return best
+
+    score = similarity(candidates[0])
+    if score >= .75 and score >= similarity(stem) + .06:
+        return candidates[0] + suffix
+    return title
+
+
+def read_augment_card(engine, crop, known):
+    """只用卡片上方的標題比對名稱，保留說明供原本的決策流程讀取。"""
+    from tft_strategy import clean
+
+    if not crop.size:
+        return "", ""
+    if crop.shape[1] < 450:
+        crop = cv2.resize(crop, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+    lines = augment_lines(read_ocr(engine, crop))
+    limit = int(crop.shape[0] * .70)
+    header = [(s, y, h) for s, y, h in lines if y < limit]
+    title = ""
+    start, end, height = 0, limit, 0
+    words = [s for s, _, _ in lines]
+    title_index = None
+    for i, (s, y, h) in enumerate(header):
+        if not re.search(r"[\u4e00-\u9fffA-Za-z]", s) or re.fullmatch(r"[Il1|+]+", s):
+            continue
+        title = s
+        title_index = i
+        if i + 1 < len(header):
+            tail, next_y, next_h = header[i + 1]
+            joined = normalize_augment_ocr(s + tail)
+            if next_y - y <= 1.65 * max(h, next_h) and (
+                re.fullmatch(r"[IⅠⅡⅢ1l|+]{1,4}", tail)
+                or (clean(s) not in known and clean(joined) in known)
+            ):
+                title = joined
+                words[i + 1] = ""
+        start, end = max(0, int(y - 1.1*h)), min(limit, int(y + 1.1*h))
+        height = h
+        break
+
+    def result():
+        if title_index is not None:
+            words[title_index] = title
+        return title, " ".join(w for w in words if w) or title
+
+    # 未命中時只檢查標題區，不讀取候選的攻略分數。
+    if clean(title) in known or end <= start:
+        return result()
+    band = cv2.cvtColor(crop[start:end], cv2.COLOR_BGR2GRAY)
+    title = verify_augment_glyphs(title, known, band, height)
+    if clean(title) in known:
+        return result()
+
+    band = cv2.resize(band, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
+    band = cv2.cvtColor(cv2.normalize(band, None, 0, 255, cv2.NORM_MINMAX), cv2.COLOR_GRAY2BGR)
+    retry = augment_lines(read_ocr(engine, band))
+    if retry:
+        candidate = retry[0][0]
+        if not title and len(candidate) >= 2 and re.search(r"[\u4e00-\u9fff]", candidate):
+            title = candidate
+        elif title and clean(candidate) in known and len(candidate) == len(title):
+            # 不以另一段文字覆蓋未收錄的卡名，也不可在補讀時變更等級。
+            if (re.search(r"[I+]*$", candidate)[0] == re.search(r"[I+]*$", title)[0]
+                    and sum(a != b for a, b in zip(candidate, title)) == 1):
+                title = candidate
+    return result()
+
+
 def score_augment_card(
     title: str,
     full_text: str = "",
@@ -2289,8 +2418,7 @@ def main():
                     probe_cards = [(0.278, 0.49, 0.85), (0.500, 0.49, 0.85), (0.722, 0.49, 0.85)]
                     hits_aug = 0
                     for pcx, pcy, _ in probe_cards:
-                        pcrop = frame[int(max(.08, pcy - .21) * scr_h):int(min(.76, pcy + .22) * scr_h),
-                                      int((pcx - .094) * scr_w):int((pcx + .094) * scr_w)]
+                        pcrop = augment_crop(frame, pcx, pcy)
                         if pcrop.size:
                             pwords = [normalize_augment_ocr(t) for t, _, p in read_ocr(ocr_engine, pcrop) if p > .42]
                             if any(len(w) >= 2 for w in pwords):
@@ -2303,19 +2431,16 @@ def main():
                     if augment_seen_at is None:
                         augment_seen_at = time.monotonic()
                     cards = sorted(dets["augment_card"], key=lambda b: b[0])
-                    card_texts = []
-                    labels = []
-                    for cx,cy,_ in cards:
-                        crop = frame[int(max(.08,cy-.21)*scr_h):int(min(.76,cy+.22)*scr_h),
-                                     int((cx-.094)*scr_w):int((cx+.094)*scr_w)]
-                        if crop.size and scr_w < 2400:
-                            crop = cv2.resize(crop, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
-                        words = [normalize_augment_ocr(t) for t,_,p in read_ocr(ocr_engine,crop) if p>.40]
-                        words = [w for w in words if w]
-                        hit_word = next((word for word in words if board_plan.guide.augment(stage,[word],fallback=True)==0),"")
-                        title = hit_word or (words[0] if words else "")
-                        labels.append(title)
-                        card_texts.append((title, " ".join(words)))
+                    from tft_strategy import clean as clean_aug
+                    known = set(board_plan.guide.augments)
+                    known.update(name for _, name in board_plan.guide.global_augments)
+                    card_texts = [read_augment_card(ocr_engine, augment_crop(frame, cx, cy), known)
+                                  for cx, cy, _ in cards]
+                    labels = [title for title, _ in card_texts]
+                    missing_titles = [i + 1 for i, title in enumerate(labels) if not title]
+                    unmatched = {i + 1: title for i, title in enumerate(labels) if title and clean_aug(title) not in known}
+                    if missing_titles or unmatched:
+                        print(f"[海克斯] 未命中攻略表 {stage} 無標題卡位={missing_titles} 已讀但未匹配={unmatched}")
                     rerolled_set = {i for i in range(len(cards)) if f"AUG_REROLL_{i}" in used}
                     active_traits = []
                     for _ch in board_plan.roles.values():
