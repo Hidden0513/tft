@@ -173,7 +173,7 @@ def shop_visible(frame, engine):
     return {"購買經驗值", "重抽"} <= labels
 
 
-def observe_client(sct, hwnd, engine):
+def observe_client(sct, hwnd, engine, queue_mode="normal"):
     region = client_bounds(hwnd)
     if region is None:
         return None
@@ -1350,7 +1350,7 @@ def main():
                         time.sleep(.08)
                         continue
                     else:
-                        resumed = observe_client(sct,hwnd,ocr_engine)
+                        resumed = observe_client(sct,hwnd,ocr_engine, queue_mode=queue_mode)
                         if resumed and resumed[0]==previous_stage and client_bounds(hwnd)==resumed[2] and time.monotonic()-lost_at<=3:
                             interrupted.clear()
                             print(f"[單場] 已重新確認相同回合 {previous_stage}")
@@ -1373,7 +1373,7 @@ def main():
                     bounds = client_bounds(hwnd)
                     if bounds:
                         last_capture_region = bounds
-                    observation = observe_client(sct, hwnd, ocr_engine)
+                    observation = observe_client(sct, hwnd, ocr_engine, queue_mode=queue_mode)
                     if observation is None:
                         if not session:
                             playing = False
