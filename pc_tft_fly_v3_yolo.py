@@ -2147,6 +2147,9 @@ def main():
                                         continue
                                 plan = _pick_board_plan(frame)
                                 print(f"[備戰] 等級={level} 已上場={len(board)} 候補={len(bench)} 裝備={list(board_plan.items(frame))} 血條={bench}")
+                                if plan and plan[0] == "EQUIP" and board_plan.equipment_full((plan[2][0], plan[2][1] - 48)):
+                                    # 外部決策也要核對可用欄位，不自行改派另一隻棋子。
+                                    plan = None
                                 if plan and plan[0]=="EQUIP" and recycle and not recycle.equipped_only and recycle.state=="search" and not stage.startswith(("4-","5-","6-","7-")):
                                     plan=None
                                 if plan and safe():
@@ -2253,7 +2256,9 @@ def main():
                                         before_tile = current()[sy - 15:sy + 15, 17:47]
                                         indicate("WAIT", f"穿戴{sinfo['name']}")
                                         used.append("SPECIAL_EQUIP")
-                                        drag_unit(*screen(sx, sy_c), *screen(tx, ty + 48), guard=safe)
+                                        if not drag_unit(*screen(sx, sy_c), *screen(tx, ty + 48), guard=safe):
+                                            special_acted = True
+                                            break
                                         time.sleep(.62)
                                         ok_sp = False
                                         if safe():
@@ -2262,6 +2267,12 @@ def main():
                                             ok_sp = bool(after_tile.std() < 34 or cv2.absdiff(before_tile, after_tile).mean() > 8.5)
                                             if ok_sp and sinfo["kind"] == "equip":
                                                 board_plan.itemized.add(target_u)
+                                                # 確認來源變化持續且目標仍在場，才累計跨回合的成裝格數。
+                                                time.sleep(.14)
+                                                if safe():
+                                                    board_plan.verify_special_slots(
+                                                        target_u, sinfo["name"], sy, before_tile, after_sp, current()
+                                                    )
                                             elif not ok_sp:
                                                 board_plan.special_failed.add((sy, target_u))
                                         print(f"[特殊道具] {stage} 穿戴 {sinfo['name']}({sinfo['role']}) -> {board_plan.roles.get(target_u, target_u)} 成功={ok_sp}")

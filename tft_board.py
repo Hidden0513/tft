@@ -279,6 +279,7 @@ class BoardPlan:
         self.inspected = {}
         self.board_inspected = {}
         self.itemized = set()
+        self.equipment_slots = {}  # 血條座標 -> 已確認成裝佔用的格數，不按棋名共用
         self.swap_failed = set()
         self.special_cache = []
         self.special_failed = set()
@@ -397,6 +398,7 @@ class BoardPlan:
             self.failed.clear()
             self.special_unknown_stage = None
         self.known = {u:name for x,name in self.known.items() for u,_ in bench if abs(x-u)<22}
+        self._sync_equipment_slots(board)
         self.roles = {new:name for pos,name in self.roles.items() if (new:=self.same_tile(pos,board))}
         self.itemized = {new for pos in self.itemized if (new:=self.same_tile(pos,board))}
         return True
@@ -660,12 +662,12 @@ class BoardPlan:
 
     def pick_special_target(self, info, board, exclude=()):
         """依道具類型與攻略契合度挑選場上最佳配戴單位。"""
-        candidates = [p for p in board if p not in exclude]
+        is_equip = info.get("kind") == "equip"
+        candidates = [p for p in board if p not in exclude and not (is_equip and self.equipment_full(p))]
         if not candidates:
             return None
         role = info.get("role", "carry")
         name = info.get("name", "")
-        is_equip = info.get("kind") == "equip"
 
         def score_unit(p):
             champ = self.roles.get(p)
@@ -687,8 +689,58 @@ class BoardPlan:
 
         return max(candidates, key=score_unit)
 
+    def _sync_equipment_slots(self, board):
+        """持裝、升星時血條會上移。只在新舊位置能一對一核對時保留格數。"""
+        def nearby(pos, positions):
+            return [p for p in positions if abs(p[0]-pos[0]) < 30 and abs(p[1]-pos[1]) < 45]
+
+        updated = {}
+        for old, used in self.equipment_slots.items():
+            matches = nearby(old, board)
+            if len(matches) != 1:
+                continue
+            pos = matches[0]
+            if len(nearby(pos, self.equipment_slots)) != 1:
+                continue
+            if old in self.roles and pos in self.roles and self.roles[old] != self.roles[pos]:
+                continue
+            updated[pos] = used
+        self.equipment_slots = updated
+
+    def equipment_full(self, pos):
+        tile = self.same_tile(pos, self.equipment_slots)
+        return tile is not None and self.equipment_slots[tile] >= 3
+
+    def record_completed_item(self, pos, name):
+        """只記錄已驗證的成裝。竊賊手套會佔用全部三格。"""
+        old = self.same_tile(pos, self.equipment_slots)
+        used = self.equipment_slots.pop(old, 0)
+        self.equipment_slots[pos] = 3 if name == "竊賊手套" else min(3, used + 1)
+
+    def verify_special_slots(self, target, name, y, before_tile, first, second):
+        """整件穿戴只在原格持續改變、同一目標仍可見時記帳。"""
+        if not name or name in COMPONENT_ITEMS.values():
+            return
+        previous = None
+        first_tile = first[y-15:y+15, 17:47]
+        for frame in (first, second):
+            board, bench = roster(frame)
+            pos = self.same_tile(target, board)
+            if pos is None or not bench or self.collapsed(bench):
+                return
+            tile = frame[y-15:y+15, 17:47]
+            change = cv2.absdiff(before_tile, tile).mean()
+            if change <= 8.5 or cv2.absdiff(first_tile, tile).mean() >= change:
+                return
+            if previous is not None and not self.same_tile(previous, [pos]):
+                return
+            previous = pos
+        self.record_completed_item(previous, name)
+
     def _is_equip_blacklisted(self, pos):
-        return any(abs(pos[0] - bx) < 35 and abs(pos[1] - by) < 35 for bx, by in self.equip_failed_targets)
+        return self.equipment_full(pos) or any(
+            abs(pos[0] - bx) < 35 and abs(pos[1] - by) < 35 for bx, by in self.equip_failed_targets
+        )
 
     def record_equip_failure(self, target_xy):
         """記錄本回合給裝失敗座標（通常已滿 3 裝或偏移），立刻換配次佳單位。"""
@@ -843,6 +895,10 @@ class BoardPlan:
             unchanged = unchanged + 1 if len(slots) == count and src in slots else 0
             if consumed >= confirmations:
                 self.itemized.add(pos)
+                if need is None and self.pending_pair and confirmations >= 2:
+                    expected, holder, recipe = self.pending_pair
+                    if expected == kind_id and recipe == result and self.same_tile(holder, [pos]):
+                        self.record_completed_item(pos, result)
                 self.pending_pair = (need, pos, result) if need else None
                 return True
         # 留足道具欄更新時間，不能在前兩幀仍未更新時就判定失敗。
@@ -887,6 +943,7 @@ class BoardPlan:
             return ("placed" if strict else "check_name"), pos, source
 
         def commit(pos, replacement=None):
+            self.equipment_slots.pop(self.same_tile(pos, self.equipment_slots), None)
             for k in keys:
                 self.known.pop(k, None)
             if name:
@@ -983,6 +1040,7 @@ class BoardPlan:
         if len(names) == 1 and all(names):
             self.roles[dest] = names.pop()
         self.itemized = {dest if moved(p) else p for p in self.itemized}
+        self.equipment_slots = {dest if moved(p) else p: used for p, used in self.equipment_slots.items()}
         if self.pending_pair:
             need, pos, result = self.pending_pair
             if moved(pos):
@@ -1008,6 +1066,7 @@ class BoardPlan:
             self.known.pop(x)
         for pos in [p for p in self.roles if self.same_tile(board_pos, [p])]:
             self.roles.pop(pos)
+        old_slots = self.equipment_slots.pop(self.same_tile(board_pos, self.equipment_slots), None)
         self.inspected.pop(slot, None)
         self.board_inspected.pop(tile, None)
 
@@ -1038,6 +1097,8 @@ class BoardPlan:
         if observed == original:
             self.swap_failed.add((slot, *tile))
             self.roles[pos], self.known[x] = board_name, bench_name
+            if old_slots is not None:
+                self.equipment_slots[pos] = old_slots
             return False
         self.roles[pos], self.known[x] = bench_name, board_name
         return True
