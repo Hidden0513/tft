@@ -891,22 +891,68 @@ class BoardPlan:
         if used.count("EQUIP") < 4:
             return self.equip(frame,board,strict=bool(self.observed_stage))
 
-    def verify_equip_frames(self, plan, frames, *, confirmations=2):
+    def verify_equip_frames(self, plan, frames, *, confirmations=2, before=None):
         """只覆核同一次拖曳。穩定扣件才接續合裝，來源持續未動才計失敗。"""
         _, src, (tx, ty), (kind_id, need, count, result) = plan
+        target = (tx, ty - 48)
+        if before is not None:
+            original = self.components(before)
+            if ((kind_id, src) not in original or sum(k == kind_id for k, _ in original) != count
+                    or self.same_tile(target, roster(before)[0]) is None):
+                print("[裝備覆核] 拖前原格、數量或目標不符")
+                return None
+            remaining = original.copy()
+            remaining.remove((kind_id, src))
+            expected_kinds = sorted(k for k, _ in remaining)
+            # 同類補位時原圖不會變。依原順序推算整列前移，至少要有異種圖示移入同類舊格。
+            shifted = [(k, xy) for (k, _), (_, xy) in zip(remaining, original)]
+            visible_shift = any(k != kind_id and (kind_id, xy) in original
+                                for k, xy in shifted if xy[1] > src[1])
+            sx, sy = src
+            roi = np.s_[sy-15:sy+15, sx-15:sx+15]
+            source = before[roi]
+
+        trace = []
+        previous = None
+        saw_drop = False
         consumed = unchanged = 0
         for frame in frames:
             if frame is None:
+                print(f"[裝備覆核] 觀察中斷 前幀={trace}")
                 return None
             board, bench = roster(frame)
-            pos = self.same_tile((tx, ty - 48), board)
+            pos = self.same_tile(target, board)
             if pos is None or not bench or self.collapsed(bench):
+                trace.append("目標不明" if pos is None else "候補不穩")
                 consumed = unchanged = 0
+                previous = None
                 continue
-            slots = [xy for i, xy in self.components(frame) if i == kind_id]
-            consumed = consumed + 1 if len(slots) == count - 1 else 0
-            unchanged = unchanged + 1 if len(slots) == count and src in slots else 0
+            parts = self.components(frame)
+            slots = [xy for i, xy in parts if i == kind_id]
+            dropped = len(slots) == count - 1
+            stayed = len(slots) == count and src in slots
+            if before is not None:
+                saw_drop |= dropped
+                tile = frame[roi]
+                change = cv2.absdiff(source, tile).mean()
+                # 原格變暗可能只讓組件分類器漏讀，須排除仍看得到同一圖案的情況。
+                cleared = (src not in slots and change > 8.5
+                           and cv2.matchTemplate(tile, source, cv2.TM_CCOEFF_NORMED)[0, 0] < .90)
+                compacted = src in slots and visible_shift and parts == shifted
+                dropped = dropped and sorted(k for k, _ in parts) == expected_kinds and (cleared or compacted)
+                stayed = stayed and parts == original and change <= 8.5
+                if previous is not None:
+                    last_pos, last_parts, last_tile = previous
+                    if (not self.same_tile(last_pos, [pos]) or last_parts != parts
+                            or cv2.absdiff(last_tile, tile).mean() > 8.5):
+                        consumed = unchanged = 0
+                previous = pos, parts, tile
+            trace.append("扣件" if dropped else "原格未動" if stayed else f"欄位不穩({len(slots)}/{count})")
+            consumed = consumed + 1 if dropped else 0
+            unchanged = unchanged + 1 if stayed else 0
             if consumed >= confirmations:
+                if before is not None:
+                    print(f"[裝備覆核] 目標={pos} 逐幀={trace}")
                 self.itemized.add(pos)
                 if need is None and self.pending_pair and confirmations >= 2:
                     expected, holder, recipe = self.pending_pair
@@ -915,7 +961,9 @@ class BoardPlan:
                 self.pending_pair = (need, pos, result) if need else None
                 return True
         # 留足道具欄更新時間，不能在前兩幀仍未更新時就判定失敗。
-        if unchanged >= confirmations:
+        if before is not None:
+            print(f"[裝備覆核] 目標={target} 逐幀={trace}")
+        if unchanged >= confirmations and not saw_drop:
             self.failed[kind_id] = self.failed.get(kind_id, 0) + 1
             return False
         return None

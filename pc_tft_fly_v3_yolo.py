@@ -2330,18 +2330,33 @@ def main():
                         def current():
                             return canonical(cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR))
 
-                        def drag_frames(*, bench_drop=False, deploying=False):
+                        def drag_frames(*, bench_drop=False, deploying=False, equipping=False):
                             delays = (.36, .14, .14, .14)
-                            if bench_drop:
+                            if bench_drop or equipping:
                                 delays += (.20, .22)
-                            if deploying:
+                            if deploying or equipping:
                                 delays += (.22, .26)
+                            if equipping:
+                                # canonical 畫面的回合區，與 match_stage 的裁切一致。
+                                strip = np.s_[:int(.043*1057), int(.39*1920):int(.465*1920)]
+                                checked = frame[strip]
                             for delay in delays:
                                 time.sleep(delay)
                                 if not safe():
                                     yield None
                                     return
-                                yield current()
+                                sample = current()
+                                if equipping:
+                                    if not np.array_equal(checked, sample[strip]):
+                                        if match_stage(sample, ocr_engine) != stage:
+                                            print(f"[裝備覆核] {stage} 回合已變或無法確認")
+                                            yield None
+                                            return
+                                        checked = sample[strip]
+                                    if not safe():
+                                        yield None
+                                        return
+                                yield sample
 
                         def near(p, q):
                             return abs(p[0]-q[0]) < .026 and abs(p[1]-q[1]) < .046
@@ -2714,7 +2729,8 @@ def main():
                                         if not dragged:
                                             print(f"[裝備] {stage} 目標 {plan[2]} 拖曳中斷，未驗證")
                                             continue
-                                        ok = board_plan.verify_equip_frames(plan, drag_frames())
+                                        ok = board_plan.verify_equip_frames(
+                                            plan, drag_frames(equipping=True), before=fresh)
                                         if ok is False:
                                             board_plan.record_equip_failure(plan[2])
                                             print(f"[裝備] {stage} 目標 {plan[2]} 組件仍在原格，加入本回合黑名單")
