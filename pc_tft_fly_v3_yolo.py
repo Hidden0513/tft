@@ -2244,9 +2244,32 @@ def main():
                                             print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因={reason}")
                                             continue
                                     elif code == "SWAP":
+                                        def retry_swap(bench_bar, field_bar):
+                                            # 只校正同一對棋子的抓取點，不重新選棋或累加決策次數。
+                                            if not safe():
+                                                return
+                                            check = current()
+                                            if match_stage(check, ocr_engine) != stage or not shop_visible(check, ocr_engine):
+                                                return
+                                            if not safe():
+                                                return
+                                            field_now, bench_now = roster(current())
+                                            src = board_plan.same_tile(bench_bar, bench_now)
+                                            dst = board_plan.same_tile(field_bar, field_now)
+                                            if not src or not dst or board_plan.collapsed(bench_now):
+                                                return
+                                            # 使用剛才成功開啟詳情的角色中心，避開偏高的血條。
+                                            sx, sy = src
+                                            fx, fy = dst
+                                            print(f"[交換覆核] {stage} 兩格棋名未變，原配對校正一次 {src} → {dst}")
+                                            if drag_unit(*screen(sx, sy + (62 if sy < 675 else 48)),
+                                                         *screen(fx, fy + 62), guard=safe):
+                                                return drag_frames(bench_drop=True)
+
                                         ok = board_plan.verify_swap_frames(
-                                            plan, drag_frames(), inspect_slot,
+                                            plan, drag_frames(bench_drop=True), inspect_slot,
                                             lambda: current() if safe() else None,
+                                            retry_drag=retry_swap,
                                         )
                                         if ok is None:
                                             # 保留摘要工具的驗證失敗計數，但不把未確認的交換列入黑名單。

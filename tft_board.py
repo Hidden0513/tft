@@ -1046,7 +1046,7 @@ class BoardPlan:
             if moved(pos):
                 self.pending_pair = (need, dest, result)
 
-    def verify_swap_frames(self, plan, frames, inspect_slot, current):
+    def verify_swap_frames(self, plan, frames, inspect_slot, current, *, retry_drag=None):
         """核對原交換格。血條只用來定位，交換結果以詳情面板的棋名為準。"""
         board_pos, bench_x, bench_name, board_name = plan[3]
         slot = bench_slot(bench_x)
@@ -1056,10 +1056,24 @@ class BoardPlan:
             if frame is None:
                 return None
             board, bench = roster(frame)
-            pos = self.same_tile(board_pos, board)
+            # 換人後身高、持裝或星級會改變血條高度。只放寬交換格的垂直範圍。
+            targets = [p for p in board if abs(p[0]-board_pos[0]) < 30 and abs(p[1]-board_pos[1]) < 45]
             matches = [p for p in bench if bench_slot(p[0]) == slot]
-            if pos is not None and len(matches) == 1 and not self.collapsed(bench):
-                return pos, matches[0]
+            if len(targets) == len(matches) == 1 and not self.collapsed(bench):
+                return targets[0], matches[0]
+
+        def same_pair(a, b):
+            return a and b and all(self.same_tile(old, [new]) for old, new in zip(a, b))
+
+        def stable_pair(samples):
+            previous = None
+            for frame in samples:
+                if frame is None:
+                    return None
+                pair = locate(frame)
+                if same_pair(previous, pair):
+                    return pair
+                previous = pair
 
         # 先清除兩格的舊座標，避免血條漂移留下重複棋名，或未確認時沿用舊身分。
         for x in [x for x in self.known if bench_slot(x) == slot]:
@@ -1070,38 +1084,49 @@ class BoardPlan:
         self.inspected.pop(slot, None)
         self.board_inspected.pop(tile, None)
 
-        previous = None
-        for frame in frames:
-            if frame is None:
-                return None
-            pair = locate(frame)
-            if pair and previous and all(self.same_tile(old, [new]) for old, new in zip(previous, pair)):
-                break
-            previous = pair
-        else:
-            return None
-
         if not bench_name or not board_name or bench_name == board_name:
             return None
-        (fx, fy), (bx, by) = pair
-        # 原備戰格應出現下場的棋。讀不到時改核對場上格，不再拖曳。
-        observed = inspect_slot(bx, by + 48, verify_only=True)
-        expected, original = board_name, bench_name
-        if not observed:
-            observed = inspect_slot(fx, fy + 48, field=True, verify_only=True)
-            expected, original = bench_name, board_name
-        latest = locate(current())
-        if not latest or observed not in (expected, original):
-            return None
-        pos, (x, _) = latest
-        if observed == original:
+        for attempt in range(2):
+            frames = iter(frames)
+            pair = stable_pair(frames)
+            if not pair:
+                return None
+            (fx, fy), (bx, by) = pair
+            bench_read = inspect_slot(bx, by + 48, verify_only=True)
+            field_read = None
+            # 大幅偏移時以場上棋名覆核。補拖前兩格都必須仍是原來的棋子。
+            shifted = not self.same_tile(board_pos, [(fx, fy)])
+            if not bench_read or shifted or (retry_drag and bench_read == bench_name):
+                field_read = inspect_slot(fx, fy + 48, field=True, verify_only=True)
+            if not (bench_read or field_read) or (shifted and not field_read):
+                return None
+            latest_frame = current()
+            latest = locate(latest_frame)
+            if latest_frame is not None and not latest:
+                # 詳情面板剛關閉時可能遮住血條，只沿用尚未取樣的幀補讀。
+                latest = stable_pair(frames)
+            if not same_pair(pair, latest):
+                return None
+
+            def matches(bench, field):
+                return (not bench_read or bench_read == bench) and (not field_read or field_read == field)
+
+            pos, (x, _) = latest
+            if matches(board_name, bench_name):
+                self.roles[pos], self.known[x] = bench_name, board_name
+                return True
+            if not matches(bench_name, board_name):
+                return None
+            if attempt == 0 and retry_drag and bench_read == bench_name and field_read == board_name:
+                frames = retry_drag(latest[1], pos)
+                if frames is None:
+                    return None
+                continue
             self.swap_failed.add((slot, *tile))
             self.roles[pos], self.known[x] = board_name, bench_name
             if old_slots is not None:
                 self.equipment_slots[pos] = old_slots
             return False
-        self.roles[pos], self.known[x] = bench_name, board_name
-        return True
 
     def verify(self, plan, frame):
         if plan[0] == "EQUIP":
