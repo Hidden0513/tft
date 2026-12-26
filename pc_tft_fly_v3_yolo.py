@@ -840,6 +840,68 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
     return reason
 
 
+def level_button_visible(frame, engine):
+    """F 的目標是購買經驗值，重抽按鈕與五張商店牌可獨立變動。"""
+    h, w = frame.shape[:2]
+    area = frame[int(.805*h):int(.935*h), int(.145*w):int(.25*w)]
+    sc = _ocr_scale(w)
+    tile = cv2.resize(area, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+    labels = [normalize(t) for t, _, p in read_ocr(engine, tile) if p >= .75]
+    return "購買經驗值" in "".join(labels)
+
+
+def verify_level_target(before, stage, gold, engine, capture, expires):
+    """原圖已確認商店與回合。僅重看變動的區域，不在覆核內送出任何按鍵。"""
+    if not stage or gold is None:
+        return "缺少原始回合或金幣"
+    h, w = before.shape[:2]
+    round_roi = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
+    coins = np.s_[int(.812*h):int(.851*h), int(.493*w):int(.519*w)]
+    button = np.s_[int(.805*h):int(.935*h), int(.145*w):int(.25*w)]
+
+    def unchanged(a, b, roi):
+        diff = cv2.absdiff(a[roi], b[roi])
+        # 單點閃光不應觸發重讀。數字區較小，避免漏掉單一筆畫的變化。
+        tolerance = .01 if roi is button else .001
+        return diff.mean() < 1 and np.count_nonzero(diff >= 24) <= diff.size * tolerance
+
+    for attempt in range(2):
+        if attempt:
+            time.sleep(.08)
+        if time.monotonic() >= expires:
+            return "畫面已過期"
+        current = capture()
+        if current is None or current.shape != before.shape:
+            return "視窗或控制狀態已變"
+        if not unchanged(before, current, round_roi):
+            observed = match_stage(current, engine)
+            if not observed:
+                reason = "回合未讀到"
+                continue
+            if observed != stage:
+                return "回合已變"
+        if not unchanged(before, current, coins):
+            balance = read_balance(current, engine)
+            if balance is None:
+                reason = "金幣未讀到"
+                continue
+            if balance != gold:
+                return "金幣已變"
+        if not unchanged(before, current, button) and not level_button_visible(current, engine):
+            reason = "購買經驗值未確認"
+            continue
+        # 補讀可能耗時，在最新畫面重新確認，不能用第一次 OCR 放行過期的操作。
+        final = capture()
+        if time.monotonic() >= expires:
+            return "畫面已過期"
+        if final is None or final.shape != before.shape:
+            return "視窗或控制狀態已變"
+        if all(unchanged(current, final, r) for r in (round_roi, coins, button)):
+            return "通過"
+        reason = "覆核期間畫面變動"
+    return reason
+
+
 def verify_reroll_frames(before, frames, engine, stage, shop_names, gold):
     """一次 D 只覆核畫面。未扣金時，至少三格要同時有穩定的新卡圖和不同的牌名。"""
     def portraits(frame):
@@ -2777,6 +2839,15 @@ def main():
                           f"覆核={now-start:.2f}s dt={now-last_hud:.2f}s 結果={reason}")
                     return reason == "通過"
 
+                def confirm_level(source):
+                    start = time.monotonic()
+                    reason = (verify_level_target(source, stage, gold, ocr_engine, capture_shop, buy_deadline)
+                              if shop_open else "原畫面商店未確認")
+                    now = time.monotonic()
+                    print(f"[升等覆核] {stage} 金幣={gold} 覆核={now-start:.2f}s "
+                          f"dt={now-last_hud:.2f}s 結果={reason}")
+                    return reason == "通過"
+
             fly = pop.active_fly
             live_decision = None
             if playing and stage:
@@ -2906,6 +2977,7 @@ def main():
                     else:
                         burst_actions_done = 0
                         burst_buy_checked = False
+                        burst_level_checked = False
                         cur_raw = frame
                         for burst_idx in range(MAX_ECON_BURST):
                             if not safe() or key_pressed_once(VK_F9, key_state):
@@ -3034,13 +3106,14 @@ def main():
 
                             # C. 經濟連發執行（F_LEVEL / D_REROLL / SHOP_1..5）
                             burst_buy_checked = b_code.startswith("SHOP_")
+                            burst_level_checked = b_code == "F_LEVEL"
                             if tft_window_foreground(mon) != "tft" or client_bounds(hwnd) != region:
                                 break
                             if burst_buy_checked:
                                 if not confirm_purchase(cur_raw, b_code):
                                     print(f"[略過] {stage} {b_code} 未通過送出檢查 (stable=False, dt={time.monotonic()-last_hud:.1f}s, fg={tft_window_foreground(mon)})")
                                     break
-                            else:
+                            elif not burst_level_checked:
                                 recent_b = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
                                 if match_stage(recent_b, ocr_engine) != stage or not shop_visible(recent_b, ocr_engine):
                                     break
@@ -3048,6 +3121,9 @@ def main():
                             b_id = ACT_IDX[b_code]
                             b_label = ACTIONS[b_id][1]
                             if b_code == "F_LEVEL":
+                                if not confirm_level(cur_raw):
+                                    print(f"[略過] {stage} {b_code} 未通過送出檢查 (stable=False, dt={time.monotonic()-last_hud:.1f}s, fg={tft_window_foreground(mon)})")
+                                    break
                                 lv_now = live_bridge.sync_level(cur_lv, len(cur_board))
                                 xp_need_b = live_bridge.catalog.xp_needed(lv_now) if lv_now < 10 else 0
                                 rem_xp_b = max(4, xp_need_b - int(getattr(live_bridge, "live_xp", 0)))
@@ -3059,10 +3135,13 @@ def main():
                                 emit_flylock(b_code, f"{b_label} x{n_f}", live_decision.neural_24, hp, gold, controlling=True)
                                 f_sent = 0
                                 for _fi in range(n_f):
-                                    if not (client_bounds(hwnd) == region and not interrupted.is_set() and not stopped.is_set()):
+                                    if not buy_guard():
+                                        print(f"[輸入] {stage} F_LEVEL 連發中止，視窗、控制狀態或期限已變")
                                         break
-                                    if tap_key("f"):
-                                        f_sent += 1
+                                    if not tap_key("f"):
+                                        print(f"[輸入] {stage} F_LEVEL 未完成，等待重新辨識")
+                                        break
+                                    f_sent += 1
                                     if _fi + 1 < n_f:
                                         time.sleep(.06)
                                 if f_sent <= 0:
@@ -3129,8 +3208,8 @@ def main():
                             if not ok_b:
                                 break
 
-                        # 連發若已攔下買牌或點擊未完成，丟棄該次輸入，不能在外層再送一次。
-                        if burst_actions_done > 0 or burst_buy_checked:
+                        # 覆核攔截或送出結果不明，都不能在外層沿用同一筆買牌或升等決策。
+                        if burst_actions_done > 0 or burst_buy_checked or burst_level_checked:
                             continue
                 elif shop_open:
                     savings = bank_reserve(stage,gold,hp,streak)
@@ -3219,8 +3298,10 @@ def main():
             if (testing or playing) and stage and act_code != "WAIT" and hwnd == (args.test_match or args.play_match) and client_bounds(hwnd) == region:
                 if playing and act_code.startswith("SHOP_"):
                     stable = shop_open and confirm_purchase(frame, act_code)
+                elif playing and act_code == "F_LEVEL":
+                    stable = confirm_level(frame)
                 else:
-                    # 非買牌動作沿用原本的回合、金幣、商店覆核。
+                    # 其他動作沿用原本的回合、金幣、商店覆核。
                     recent = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
                     stable = all(cv2.absdiff(frame[y1:y2, x1:x2], recent[y1:y2, x1:x2]).mean() < 2.0
                                  for x1, y1, x2, y2 in (
@@ -3228,7 +3309,7 @@ def main():
                                      (int(.49*scr_w), int(.81*scr_h), int(.52*scr_w), int(.85*scr_h)),
                                      (int(.25*scr_w), int(.965*scr_h), int(.76*scr_w), scr_h),
                                      (int(.15*scr_w), int(.86*scr_h), int(.206*scr_w), int(.92*scr_h))))
-                    if not stable and playing and shop_open and act_code in ("F_LEVEL", "D_REROLL"):
+                    if not stable and playing and shop_open and act_code == "D_REROLL":
                         stable = match_stage(recent, ocr_engine) == stage and shop_visible(recent, ocr_engine)
                     if playing and act_code=="AUGMENT":
                         stable = not shop_open and confirm_augment()
@@ -3253,7 +3334,7 @@ def main():
                         continue
                     sent = execute_action(act_code, dets, mon_left, mon_top, scr_w, scr_h,
                                           guard=augment_safe if playing and act_code == "AUGMENT" else
-                                          buy_guard if playing and act_code.startswith("SHOP_") else
+                                          buy_guard if playing and (act_code.startswith("SHOP_") or act_code == "F_LEVEL") else
                                           lambda: client_bounds(hwnd)==region and not interrupted.is_set() and not stopped.is_set())
                     if not sent:
                         print(f"[輸入] {stage} {act_code} 未完成，等待重新辨識")
