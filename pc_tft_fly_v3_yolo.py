@@ -240,6 +240,11 @@ def move_and_click(x: int, y: int, right: bool = False, guard=lambda: True):
     return True
 
 
+def bench_grab_y(bar_y):
+    """首拖和補拖都沿用候補右鍵認名的棋身高度。"""
+    return bar_y + (62 if bar_y < 675 else 48)
+
+
 def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True, *, bench_retry=False):
     if not guard():
         return False
@@ -2582,7 +2587,8 @@ def main():
                                     label = {"BENCH":"上棋", "POSITION":"調整站位", "EQUIP":"分配裝備", "SWAP":"替換核心上陣"}[code]
                                     indicate({"BENCH":"BENCH", "POSITION":"POSITION", "SWAP":"POSITION"}.get(code, "WAIT"), label)
                                     used.append(code)
-                                    dragged = drag_unit(*screen(x,y),*screen(tx,ty),guard=safe)
+                                    grab_y = bench_grab_y(y - 47) if code == "BENCH" else y
+                                    dragged = drag_unit(*screen(x,grab_y),*screen(tx,ty),guard=safe)
                                     if code == "EQUIP":
                                         if not dragged:
                                             print(f"[裝備] {stage} 目標 {plan[2]} 拖曳中斷，未驗證")
@@ -2617,7 +2623,7 @@ def main():
                                             # 沿用右鍵已命中棋身的位置；只放慢抓取，不改棋子或落點。
                                             bx, by = bar
                                             print(f"[上棋覆核] {stage} 原棋未移動，補拖一次 {bar} → {(tx, ty)}")
-                                            if drag_unit(*screen(bx, by + (62 if by < 675 else 48)),
+                                            if drag_unit(*screen(bx, bench_grab_y(by)),
                                                          *screen(tx, ty), guard=safe, bench_retry=True):
                                                 return drag_frames(bench_drop=True, deploying=True)
                                             return None

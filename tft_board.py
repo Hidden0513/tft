@@ -932,10 +932,13 @@ class BoardPlan:
         keys = [k for k in self.known if bench_slot(k) == slot]
         names = {self.known[k] for k in keys}
         name = names.pop() if len(names) == 1 else None
+        last_seen = None
 
         def observe_drop(frame):
+            nonlocal last_seen
             board, bench = roster(frame)
             visible = {bench_slot(x) for x, _ in bench}
+            last_seen = (len(board), sorted(visible))
             if len(visible) != len(bench):
                 return "unstable", None, None
             matched = {self.same_tile(pos, board) for pos in original}
@@ -943,7 +946,8 @@ class BoardPlan:
             source = next((p for p in bench if bench_slot(p[0]) == slot), None)
             if len(board) == count and intact and visible == slots:
                 return "unchanged", None, source
-            refill = len(slots) == 9 and visible == slots
+            # 未滿席時原格也可能立刻補位。席位不變只能進入雙向認名，不能直接通過。
+            refill = visible == slots and intact
             # 舊棋血條短暫漏讀時仍可追蹤新落點，但不能靠候補減一就認定上棋成功。
             partial = (visible == remaining and len(board) == count
                        and None in matched and len(matched) == count)
@@ -960,14 +964,20 @@ class BoardPlan:
             strict = intact and not refill and abs(pos[0] - tx) < 70
             return ("placed" if strict else "check_name"), pos, source
 
-        def commit(pos, replacement=None):
-            self.equipment_slots.pop(self.same_tile(pos, self.equipment_slots), None)
+        def same_source(a, b):
+            return a == b if a is None or b is None else self.same_tile(a, [b]) is not None
+
+        def replace_source(replacement):
             for k in keys:
                 self.known.pop(k, None)
-            if name:
-                self.roles[pos] = name
             if replacement:
                 self.known[replacement[0]] = replacement[1]
+
+        def commit(pos, replacement=None):
+            self.equipment_slots.pop(self.same_tile(pos, self.equipment_slots), None)
+            replace_source(replacement)
+            if name:
+                self.roles[pos] = name
             self.bench_failed_slots.discard(slot)
             self.capacity = len(remaining) + int(replacement is not None)
             return True
@@ -983,38 +993,52 @@ class BoardPlan:
             saw_drop |= pos is not None
             unchanged = unchanged + 1 if status == "unchanged" else 0
             stable = bool(pos and previous and self.same_tile(pos, [previous[1]])
-                          and (source is None) == (previous[2] is None))
+                          and same_source(source, previous[2]))
             if stable and status == previous[0] == "placed":
                 return commit(pos)
             previous = (status, pos, source) if pos else None
 
+        if previous and not stable and name and inspect_slot and current:
+            # 最後一幀才看見落點時，補看一次同回合畫面，仍須認名與關閉面板後覆核。
+            late = current()
+            if late is None:
+                return None
+            _, dest, bar = observe_drop(late)
+            if dest and self.same_tile(pos, [dest]) and same_source(source, bar):
+                stable, pos, source = True, dest, bar
+
         if stable and name and inspect_slot and current:
-            # 等到動畫結束才補讀；滿席時還需證實原格已換成另一隻棋。
             print(f"[上棋覆核] 原格={slot} 目標={(tx, ty)} 新血條={pos} 原格血條={source}")
             if inspect_slot(pos[0], pos[1]+48, field=True, verify_only=True) != name:
+                print(f"[上棋覆核] 原格={slot} 落點棋名未確認")
                 return None
             occupant = None
             if source:
                 occupant = inspect_slot(source[0], source[1]+48, verify_only=True)
                 if not occupant or occupant == name:
+                    print(f"[上棋覆核] 原格={slot} 補位棋名未確認")
                     return None
             final = current()
             if final is None:
                 return None
             final_state, dest, bar = observe_drop(final)
             if (final_state not in ("placed", "check_name") or not self.same_tile(pos, [dest])
-                    or bool(bar) != bool(source)):
+                    or not same_source(source, bar)):
                 return None
+            if bar:
+                print(f"[上棋覆核] 原格={slot} 已確認補位 候補={len(slots)} 落點={dest}")
             return commit(dest, (bar[0], occupant) if bar else None)
 
         # 用完觀察時間且最後兩幀仍維持原狀，才認定該格沒有移動。
         if unchanged >= 2:
             if saw_drop:
+                print(f"[上棋覆核] 原格={slot} 曾見新落點後消失，不補拖")
                 return None
             if name and retry_drag and inspect_slot and current:
                 if any(abs(x-tx) < 85 and abs(y+48-ty) < 55 for x, y in original):
                     return None
-                if inspect_slot(source[0], source[1]+48, verify_only=True) != name:
+                observed = inspect_slot(source[0], source[1]+48, verify_only=True)
+                if not observed:
                     print(f"[上棋覆核] 原格={slot} 原棋身分未確認，不補拖")
                     return None
                 final = current()
@@ -1022,6 +1046,11 @@ class BoardPlan:
                     return None
                 latest, _, bar = observe_drop(final)
                 if latest != "unchanged" or not self.same_tile(source, [bar]):
+                    return None
+                if observed != name:
+                    # 原格已有不同棋子，更新觀察供下一次決策，禁止沿用舊指令。
+                    replace_source((bar[0], observed))
+                    print(f"[上棋覆核] 原格={slot} 棋名已變，已更新辨識，不補拖")
                     return None
                 retry_frames = retry_drag(bar)
                 if retry_frames is None:
@@ -1031,7 +1060,8 @@ class BoardPlan:
                                                 current=current)
             self.bench_failed_slots.add(slot)
             return False
-        print(f"[上棋覆核] 原格={slot} 目標={(tx, ty)} 連續畫面不足或棋盤與候補不符")
+        print(f"[上棋覆核] 原格={slot} 目標={(tx, ty)} 連續畫面不足或棋盤與候補不符 "
+              f"原場上={count} 原候補格={sorted(slots)} 末幀場上與候補格={last_seen} 曾見落點={saw_drop}")
         return None
 
     def verify_position_frames(self, plan, before, frames, *, inspect_slot=None, current=None, retry_drag=None):
