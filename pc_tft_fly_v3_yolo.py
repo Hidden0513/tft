@@ -1510,7 +1510,7 @@ def read_augment_card(engine, crop, known, *, rows=None, with_band=False, origin
     return result()
 
 
-def same_augment_title(before, after, card, band):
+def same_augment_title(before, after, card, band, *, sending=False):
     """以原卡標題的亮字筆畫比對同一位置，容許少量動畫位移和背景亮度變化。"""
     if band is None or before.shape != after.shape:
         return False
@@ -1519,7 +1519,7 @@ def same_augment_title(before, after, card, band):
     h, w = old.shape[:2]
     top, bottom = round(band[0]*h), round(band[1]*h)
     pad = max(2, round(w * .012))
-    if bottom - top < 8 or w < 8 * pad:
+    if top < 0 or bottom > h or bottom - top < 8 or w < 8 * pad:
         return False
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2*pad+1, 2*pad+1))
 
@@ -1531,8 +1531,68 @@ def same_augment_title(before, after, card, band):
     ref = strokes(old)[top:bottom, 3*pad:-3*pad]
     if np.count_nonzero(ref) < max(24, ref.size * .01):
         return False
-    search = strokes(new)[max(0, top-pad):bottom+pad, 2*pad:-2*pad]
-    return cv2.matchTemplate(search, ref, cv2.TM_CCORR_NORMED).max() >= .91
+    # 送出時只在原卡內加倍搜尋半徑。逾時後的文字快取仍限原搜尋範圍。
+    radius = 2 * pad if sending else pad
+    margin = 3 * pad - radius
+    y0 = max(0, top - radius)
+    search = strokes(new)[y0:bottom+radius, margin:-margin]
+    scores = cv2.matchTemplate(search, ref, cv2.TM_CCORR_NORMED)
+    _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+    shifted = abs(dx - radius) > pad or abs(y0 + dy - top) > pad
+    if score < (.96 if shifted else .91):
+        return False
+    # 全行相似仍可能多一個 + 或少一筆等級。比對對齊後局部增減的亮字。
+    aligned = search[dy:dy+ref.shape[0], dx:dx+ref.shape[1]]
+    changed = ((ref >= 80) & (aligned == 0)) | ((aligned >= 80) & (ref == 0))
+    local = cv2.boxFilter(changed.astype(np.uint8), cv2.CV_32F, (3*pad, 3*pad), normalize=False)
+    return local.max() < max(5, pad * pad * .5)
+
+
+def augment_reroll_band(frame, cards, readings, index):
+    """另兩格已讀標題只用來縮小搜尋範圍，不作為重抽格的身分證明。"""
+    if len(cards) != 3 or len(readings) != 3 or not 0 <= index < 3:
+        return None
+    if readings[index][0] or any(b[0] - a[0] < .16 for a, b in zip(cards, cards[1:])):
+        return None
+    centers, heights = [], []
+    for i, ((x, y, _), (title, _, band)) in enumerate(zip(cards, readings)):
+        if i == index:
+            continue
+        if not title or not band or not 0 <= band[0] < band[1] <= .70:
+            return None
+        h = augment_crop(frame, x, y).shape[0]
+        centers.append(int(max(.08, y-.21)*frame.shape[0]) + sum(band)*h/2)
+        heights.append((band[1]-band[0])*h)
+    span = min(heights)
+    if span < 12 or abs(centers[0]-centers[1]) > .35*span:
+        return None
+    x, y, _ = cards[index]
+    h = augment_crop(frame, x, y).shape[0]
+    center = sum(centers)/2 - int(max(.08, y-.21)*frame.shape[0])
+    if center < .5*span or center + .5*span > .70*h:
+        return None
+    return (center-.5*span)/h, (center+.5*span)/h
+
+
+def read_augment_anchor(frame, card, band, engine):
+    """只讀原格標題列，不從說明、卡片圖示或鄰卡猜名稱。"""
+    crop = augment_crop(frame, *card[:2])
+    h, w = crop.shape[:2]
+    tile = crop[round(band[0]*h):round(band[1]*h)]
+    if tile.shape[0] < 8 or not w:
+        return ""
+    rows = read_ocr(engine, tile)
+    if len(rows) != 1:
+        return ""
+    text, box, confidence = rows[0]
+    pts = np.asarray(box).reshape(-1, 2)
+    height = tile.shape[0]
+    if (confidence < .75 or abs(pts[:, 0].mean()-w/2) > .18*w
+            or abs(pts[:, 1].mean()-height/2) > .22*height
+            or not .25*height <= np.ptp(pts[:, 1]) <= .85*height):
+        return ""
+    label = re.sub(r"\s+", "", text)
+    return label if len(re.findall(r"[\u4e00-\u9fff]", label)) >= 2 else ""
 
 
 def retry_augment_text(cache, frame, stage, cards):
@@ -1550,10 +1610,20 @@ def retry_augment_text(cache, frame, stage, cards):
     return readings
 
 
-def verify_augment_target(before, card, band, stage, engine, capture, expires):
+def verify_augment_target(before, card, band, stage, engine, capture, expires, *, reroll_band=None):
     """僅重看畫面，不能以等待時間取代卡片身分。回傳原因供送出紀錄使用。"""
+    if not stage:
+        return "缺少原始回合"
+    anchor = ""
     if band is None:
-        return "無標題定位"
+        if reroll_band is None:
+            return "無標題定位"
+        if time.monotonic() >= expires:
+            return "畫面已過期"
+        band = reroll_band
+        anchor = read_augment_anchor(before, card, band, engine)
+        if not anchor:
+            return "重抽原格標題未確認"
     h, w = before.shape[:2]
     stage_roi = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
     shop_roi = np.s_[int(.805*h):, int(.145*w):int(.25*w)]
@@ -1563,9 +1633,9 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires):
         if time.monotonic() >= expires:
             return "畫面已過期"
         recent = capture()
-        if recent is None:
+        if recent is None or recent.shape != before.shape:
             return "視窗或控制狀態已變"
-        if not same_augment_title(before, recent, card, band):
+        if not same_augment_title(before, recent, card, band, sending=True):
             reason = "所選卡標題不符"
             continue
         # 原圖已確認回合與商店，像素完全一致才沿用該區的 OCR。
@@ -1577,13 +1647,22 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires):
         if not observed:
             reason = "回合未讀到"
             continue
+        if anchor:
+            observed_title = read_augment_anchor(recent, card, band, engine)
+            if time.monotonic() >= expires:
+                return "畫面已過期"
+            if observed_title and observed_title != anchor:
+                return "重抽原格標題已變"
+            if not observed_title:
+                reason = "重抽原格標題未讀到"
+                continue
         # OCR 也可能耗時，送出前再以新截圖確認相同標題仍在。
         final = capture()
         if time.monotonic() >= expires:
             return "畫面已過期"
-        if final is None:
+        if final is None or final.shape != before.shape:
             return "視窗或控制狀態已變"
-        if not same_augment_title(before, final, card, band):
+        if not same_augment_title(before, final, card, band, sending=True):
             reason = "驗證期間換牌"
             continue
         if any(cv2.absdiff(recent[roi], final[roi]).mean() > 6 for roi in (stage_roi, shop_roi)):
@@ -3243,15 +3322,18 @@ def main():
                     def confirm_augment():
                         nonlocal augment_retry
                         started = time.monotonic()
+                        hint = (augment_reroll_band(frame, cards, readings, aug_idx)
+                                if aug_mode == "REROLL" and title_band is None else None)
                         reason = verify_augment_target(frame, selected_card, title_band, stage,
-                                                       ocr_engine, capture_augment, augment_deadline)
+                                                       ocr_engine, capture_augment, augment_deadline,
+                                                       reroll_band=hint)
                         now = time.monotonic()
                         if reason == "畫面已過期" and not reused_text and now < stop_at:
                             augment_retry = (frame, stage, cards, readings)
                         print(f"[海克斯覆核] {stage} {aug_mode} 第{aug_idx+1}格 首讀={aug_scanned-aug_start:.2f}s "
                               f"補讀={aug_read-aug_scanned:.2f}s 決策={aug_decided-aug_read:.2f}s "
                               f"覆核={now-started:.2f}s 畫面年齡={now-observed_at:.2f}s "
-                              f"沿用文字={reused_text} 結果={reason}")
+                              f"沿用文字={reused_text} 重抽補定位={hint is not None} 結果={reason}")
                         return reason == "通過"
 
                     if aug_mode == "REROLL":
