@@ -1699,6 +1699,7 @@ def main():
     carousel_contact_at = None
     playing = bool(args.play_match)
     used = []
+    position_retries = []
     last_hud = time.monotonic()
     stop_at = float('inf') if session else last_hud + 3600
     started = threading.Event()
@@ -1978,6 +1979,7 @@ def main():
                         playing = False
                     if stage != previous_stage:
                         used.clear()
+                        position_retries.clear()
                         carousel_heading = None
                         carousel_zero_streak = 0
                         carousel_fail_since = None
@@ -2536,7 +2538,31 @@ def main():
                                         if ok and live_bridge is not None:
                                             live_bridge.record_swap(key[2], key[3], stage)
                                     elif code == "POSITION":
-                                        ok = board_plan.verify_position_frames(plan, fresh, drag_frames())
+                                        def position_frame():
+                                            if not safe():
+                                                return None
+                                            check = current()
+                                            if match_stage(check, ocr_engine) != stage or not shop_visible(check, ocr_engine):
+                                                return None
+                                            return current() if safe() else None
+
+                                        def retry_position(bar):
+                                            if not safe():
+                                                return None
+                                            # 詳情右鍵已在血條下方 62px 命中，沿用同一棋身和原定落點。
+                                            position_retries.append((bar, (tx, ty)))
+                                            print(f"[站位覆核] {stage} 原棋未移動，校正抓取一次 {bar} → {(tx, ty)}")
+                                            if drag_unit(*screen(bar[0], bar[1]+62), *screen(tx, ty), guard=safe):
+                                                return drag_frames(bench_drop=True)
+                                            return None
+
+                                        retried = any(dest == (tx, ty) and board_plan.same_tile((x, y-48), [bar])
+                                                      for bar, dest in position_retries)
+                                        ok = board_plan.verify_position_frames(
+                                            plan, fresh, drag_frames(bench_drop=True),
+                                            inspect_slot=inspect_slot, current=position_frame,
+                                            retry_drag=None if retried else retry_position,
+                                        )
                                         if ok is not True:
                                             reason = "棋子仍在原格" if ok is False else "原格與指定落點無法確認"
                                             print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因={reason}")

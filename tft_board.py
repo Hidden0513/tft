@@ -992,42 +992,78 @@ class BoardPlan:
             return False
         return None
 
-    def verify_position_frames(self, plan, before, frames):
-        """核對一次場內移動，前排人數沒有改變也可以確認到位。"""
+    def verify_position_frames(self, plan, before, frames, *, inspect_slot=None, current=None, retry_drag=None):
+        """核對原格與指定落點。只有確定原棋未移動時才允許校正一次抓取點。"""
         _, (sx, sy), (tx, ty), _ = plan
         original, bench = roster(before)
         source = self.same_tile((sx, sy - 48), original)
         if source is None or not bench or self.collapsed(bench):
             return None
         others = [p for p in original if p != source]
-        previous = None
-        unchanged = 0
-        for frame in frames:
+
+        def near_target(pos):
+            return abs(pos[0] - tx) < 70 and abs(pos[1] + 48 - ty) < 55
+
+        def locate(frame):
             if frame is None:
-                return None
-            board, bench = roster(frame)
-            # 除了被拖曳的棋子，其餘血條應能逐一對回原格。
-            matched = {self.same_tile(p, board) for p in others}
-            if (not bench or self.collapsed(bench) or len(board) != len(original)
-                    or None in matched or len(matched) != len(others)):
-                previous = None
-                unchanged = 0
-                continue
+                return "unknown", None
+            board, reserve = roster(frame)
+            if not reserve or self.collapsed(reserve) or len(board) != len(original):
+                return "unknown", None
+            # 其餘血條須逐一對回原格。只允許旁邊棋子的血條垂直偏移，落點範圍不放寬。
+            matched = set()
+            shifted = False
+            for x, y in others:
+                hits = [p for p in board if abs(p[0]-x) < 30 and abs(p[1]-y) < 45]
+                if len(hits) != 1 or hits[0] in matched:
+                    return "unknown", None
+                matched.add(hits[0])
+                shifted |= abs(hits[0][1]-y) >= 32
             pos = next(p for p in board if p not in matched)
             if self.same_tile(source, [pos]):
-                previous = None
-                unchanged += 1
-                continue
-            unchanged = 0
-            # 與上棋驗證相同，依角色中心和血條中心的偏移核對實際落點。
-            if abs(pos[0] - tx) >= 70 or abs(pos[1] + 48 - ty) >= 55:
-                previous = None
-                continue
-            if previous is not None and self.same_tile(previous, [pos]):
-                self._move_position_cache(original, source, pos)
+                if shifted or any(near_target(p) for p in board):
+                    return "unknown", None
+                return "unchanged", pos
+            if not near_target(pos) or self.same_tile(source, board):
+                return "unknown", None
+            return ("check_name" if shifted else "placed"), pos
+
+        for attempt in range(2):
+            previous = None
+            stable = False
+            for frame in frames:
+                if frame is None:
+                    return None
+                state, pos = locate(frame)
+                stable = bool(pos and previous and state == previous[0]
+                              and self.same_tile(previous[1], [pos]))
+                if stable and state == "placed":
+                    self._move_position_cache(original, source, pos)
+                    return True
+                previous = (state, pos) if pos else None
+
+            if not stable:
+                return None
+            unchanged = state == "unchanged"
+            if unchanged and (attempt or not retry_drag):
+                return False
+            if not inspect_slot or not current:
+                return None
+            name = self.roles.get(self.same_tile(source, self.roles))
+            if not name or inspect_slot(pos[0], pos[1]+48, field=True, verify_only=True) != name:
+                return None
+            # 右欄關閉後重認原棋與空格，避免在辨識期間已移動或換回合。
+            latest, bar = locate(current())
+            if not bar or not self.same_tile(pos, [bar]):
+                return None
+            if not unchanged and latest in ("placed", "check_name"):
+                self._move_position_cache(original, source, bar)
                 return True
-            previous = pos
-        return False if unchanged >= 2 else None
+            if latest != "unchanged" or not unchanged:
+                return None
+            frames = retry_drag(bar)
+            if frames is None:
+                return None
 
     def _move_position_cache(self, original, source, dest):
         """只在移動確認後，讓棋名、持裝及待合裝紀錄跟著原棋子移動。"""
