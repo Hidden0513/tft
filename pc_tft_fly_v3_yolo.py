@@ -9,6 +9,8 @@ import re
 import threading
 import time
 from collections import deque
+from copy import copy
+from functools import lru_cache
 from pathlib import Path
 
 from tft_runtime import resolve_device
@@ -172,6 +174,181 @@ def shop_visible(frame, engine, *, native=False):
     tile = area if native else cv2.resize(area, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
     labels = {normalize(t) for t, _, p in read_ocr(engine, tile) if p >= .75}
     return {"購買經驗值", "重抽"} <= labels
+
+
+TRUE_DAMAGE_LABELS = ("繼續累積", "收取獎勵")
+
+
+@lru_cache(maxsize=192)
+def reward_glyphs(label, font_name, size):
+    try:
+        from PIL import ImageFont
+        mask = ImageFont.truetype(font_name, size).getmask(label, mode="L")
+        return np.asarray(mask, np.uint8).reshape(mask.size[::-1])
+    except (ImportError, OSError):
+        return None
+
+
+def reward_label_matches(gray, rect, label):
+    """OCR 漏字時要求原圖四字逐一吻合，同時支援深底與淺底按鈕。"""
+    x, y, w, h = rect
+    pad = max(4, h // 3)
+    tile = gray[y-pad:y+h+pad, x-pad:x+w+pad]
+    for font in ("msjhbd.ttc", "msjh.ttc"):
+        for size in range(max(10, w//4-1), w//4+4):
+            glyphs = reward_glyphs(label, font, size)
+            if glyphs is None or any(a > b for a, b in zip(glyphs.shape, tile.shape)):
+                continue
+            scores = cv2.matchTemplate(tile, glyphs, cv2.TM_CCOEFF_NORMED)
+            _, peak, _, (u, v) = cv2.minMaxLoc(np.abs(scores))
+            if peak < .80:
+                continue
+            region = tile[v:v+glyphs.shape[0], u:u+glyphs.shape[1]]
+            sign = np.sign(scores[v, u])
+            if all(sign * cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] >= .65
+                   for a, b in zip(np.array_split(region, 4, axis=1), np.array_split(glyphs, 4, axis=1))):
+                return True
+    return False
+
+
+def true_damage_buttons(frame, engine):
+    """只對成對的四字文字區做 OCR。None 表示未見提示，空字典表示無法安全定位。"""
+    h, w = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 90, 180)
+    kernel = np.ones((3, round(h * .007) | 1), np.uint8)
+    linked = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+    boxes = [(int(x), int(y), int(bw), int(bh))
+             for x, y, bw, bh, area in cv2.connectedComponentsWithStats(linked)[2][1:]
+             if .012*h <= bh <= .045*h and 3.0*bh <= bw <= 5.5*bh and area > .35*bw*bh
+             and .08*w < x < .92*w-bw and .10*h < y < .92*h-bh]
+
+    def paired(a, b):
+        x, y, width, height = a
+        u, v, bw, bh = b
+        dx, dy = abs(x+width/2-u-bw/2), abs(y+height/2-v-bh/2)
+        return (.8 <= width/bw <= 1.25 and .75 <= height/bh <= 1.33
+                and ((dy < max(height, bh) and dx > 1.2*max(width, bw))
+                     or (dx < .25*max(width, bw) and 1.8*max(height, bh) < dy < .30*h)))
+
+    # 一般棋盤不應逐幀跑全畫面文字辨識。過多候選時不猜測按鈕。
+    if not 2 <= len(boxes) <= 32:
+        return None
+    boxes = [a for a in boxes if any(paired(a, b) for b in boxes)]
+    if not 2 <= len(boxes) <= 10:
+        return None
+    sheet = np.zeros((96*len(boxes), 240, 3), dtype=np.uint8)
+    for i, (x, y, bw, bh) in enumerate(boxes):
+        pad = bh // 2
+        tile = frame[y-pad:y+bh+pad, x-pad:x+bw+pad]
+        sheet[i*96+8:i*96+88, 8:232] = cv2.resize(tile, (224, 80), interpolation=cv2.INTER_CUBIC)
+    found = {}
+    for text, box, score in read_ocr(engine, sheet):
+        label = normalize(text)
+        matches = [s for s in TRUE_DAMAGE_LABELS if len(label) >= 2 and label in s]
+        if len(matches) != 1:
+            continue
+        target = matches[0]
+        cx, cy = np.asarray(box).reshape(-1, 2).mean(axis=0)
+        index = int(cy // 96)
+        if not 0 <= index < len(boxes) or abs(cx-120) > 60 or abs(cy % 96-48) > 18:
+            continue
+        if label != target and not reward_label_matches(gray, boxes[index], target):
+            continue
+        if score < .85 or target in found:
+            return {}
+        found[target] = boxes[index]
+    if not found:
+        return None
+    if len(found) != 2 or not paired(*found.values()):
+        return {}
+    return found
+
+
+def same_reward_buttons(before, after, buttons):
+    """按鈕文字與原位置須同時穩定；不能只看其中一個選項。"""
+    if after is None or after.shape != before.shape:
+        return False
+    for x, y, w, h in buttons.values():
+        a, b = (img[y:y+h, x:x+w] for img in (before, after))
+        if a.std() < 12 or b.std() < 12 or cv2.absdiff(a, b).mean() > 5:
+            return False
+    return True
+
+
+def fly_reward_label(fly, last_pn, hp, gold, stage):
+    """只在雙按鈕提示內，將果蠅的等待／拾取輸出翻譯成對應按鈕。"""
+    actions = {ACT_IDX["WAIT"]: "繼續累積", ACT_IDX["LOOT_ORB"]: "收取獎勵"}
+    pn = last_pn.copy() if last_pn is not None else np.zeros(24, dtype=np.float32)
+    pn[5:8] = min(1., (gold or 0)/50), (hp or 0)/100, 1.
+    pn[16:18] = [int(number) / 7 for number in stage.split("-")]
+    mask = np.zeros(len(ACTIONS), dtype=np.float32)
+    mask[list(actions)] = 1
+    # forward 即使不記錄也會更新 last_kc，用淺複本隔離這次介面讀出。
+    action, _ = copy(fly).forward(pn, mask, np.zeros_like(mask), record=False)
+    return actions.get(action)
+
+
+def handle_true_damage(before, stage, engine, used, choose, capture, click, guard):
+    """回傳是否由獎勵介面接管本幀。任何結果不明都不補點或切換選項。"""
+    if not stage or not guard():
+        return True
+    buttons = true_damage_buttons(before, engine)
+    if not guard():
+        return True
+    if buttons is None:
+        return False
+    if "TRUE_DAMAGE" in used:
+        return True
+    if not buttons:
+        print(f"[True Damage] {stage} 選項缺漏、重複或信心不足，等待重新辨識")
+        return True
+
+    def snapshot():
+        if not guard():
+            return None
+        img = capture()
+        if img is None or img.shape != before.shape or not guard():
+            return None
+        h, w = before.shape[:2]
+        strip = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
+        if not np.array_equal(before[strip], img[strip]) and match_stage(img, engine) != stage:
+            return None
+        return img if guard() else None
+
+    recent = snapshot()
+    if not same_reward_buttons(before, recent, buttons):
+        print(f"[True Damage] {stage} 兩格文字、回合或視窗不穩，取消")
+        return True
+    confirmed = true_damage_buttons(recent, engine)
+    if not confirmed or not guard() or any(
+            max(abs(a-b) for a, b in zip(rect, confirmed[label])) > 3
+            for label, rect in buttons.items()):
+        print(f"[True Damage] {stage} 兩格定位未通過覆核")
+        return True
+    label = choose()
+    if label not in confirmed or not same_reward_buttons(recent, snapshot(), confirmed) or not guard():
+        print(f"[True Damage] {stage} 未確認選項或送出前畫面已變")
+        return True
+    x, y, w, h = confirmed[label]
+    # 滑鼠事件可能只完成一半。嘗試送出後鎖定本回合，送出結果另行記錄。
+    used.append("TRUE_DAMAGE")
+    if not click(x+w//2, y+h//2):
+        print(f"[True Damage] {stage} 選項={label} 輸入未完成，不重送")
+        return True
+    gone = 0
+    for delay in (.25, .15, .20, .25):
+        time.sleep(delay)
+        after = snapshot()
+        if after is None:
+            break
+        changed = all(cv2.absdiff(recent[v:v+bh, u:u+bw], after[v:v+bh, u:u+bw]).mean() > 12
+                      for u, v, bw, bh in confirmed.values())
+        gone = gone + 1 if changed and true_damage_buttons(after, engine) is None and guard() else 0
+        if gone == 2:
+            break
+    print(f"[True Damage] {stage} 選項={label} 點擊={(x+w//2, y+h//2)} 送出=True 介面關閉確認={gone == 2}")
+    return True
 
 
 def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False):
@@ -2240,6 +2417,7 @@ def main():
                             mid_attach = not stage.startswith("1-")
                             resumed_stage = stage if mid_attach else None
                             previous_stage = hp = gold = None
+                            last_pn = None
                             used.clear()
                             board_plan = BoardPlan(hwnd)
                             orb_ignore.clear()
@@ -2273,6 +2451,22 @@ def main():
                         resumed_stage = None
                     last_hud = time.monotonic()
                     previous_stage = stage
+                    # 獎勵提示可能蓋在商店或棋盤上，先核對，不能讓後續操作穿透提示。
+                    if playing and stage != resumed_stage and not anvil_pending:
+                        def reward_safe():
+                            return (time.monotonic() < min(stop_at, observed_at + 25)
+                                    and not stopped.is_set() and not interrupted.is_set()
+                                    and not quit_requested.is_set() and hwnd == args.play_match
+                                    and client_bounds(hwnd) == region)
+
+                        if handle_true_damage(
+                                frame, stage, ocr_engine, used,
+                                lambda: fly_reward_label(pop.active_fly, last_pn, hp, gold, stage),
+                                lambda: cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR),
+                                lambda x, y: move_and_click(mon_left+x, mon_top+y, guard=reward_safe),
+                                reward_safe):
+                            time.sleep(.15)
+                            continue
                     shop_open = shop_visible(frame, ocr_engine)
                     if (playing and stage!=resumed_stage and stage[0] != "1" and stage.endswith("-4")
                             and not shop_open and not anvil_pending and carousel_visible(frame)):
