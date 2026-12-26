@@ -775,6 +775,71 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=T
     return shop_names, hp, gold
 
 
+def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expires):
+    """只驗指揮官指定的格子。短暫遮擋可補看一次，不重送、不改買其他格。"""
+    if not name or gold is None or not 0 <= slot < 5:
+        return "缺少原始牌名或金幣"
+    h, w = before.shape[:2]
+    left = .250 + .105 * slot
+    title = np.s_[int(.958*h):int(.999*h), int(left*w):int((left+.082)*w)]
+    portrait = np.s_[int(.865*h):int(.945*h), int((left+.01)*w):int((left+.09)*w)]
+    round_roi = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
+    buttons = np.s_[int(.805*h):, int(.145*w):int(.25*w)]
+    coins = np.s_[int(.812*h):int(.851*h), int(.493*w):int(.519*w)]
+
+    def similar(a, b, roi):
+        # 容許懸停造成的亮度差異，保留圖案和文字筆畫的檢查。
+        x, y = (cv2.cvtColor(img[roi], cv2.COLOR_BGR2GRAY) for img in (a, b))
+        return (x.std() > 5 and y.std() > 5 and abs(x.mean()-y.mean()) < 42
+                and cv2.matchTemplate(x, y, cv2.TM_CCOEFF_NORMED)[0, 0] >= .94)
+
+    for attempt in range(2):
+        if attempt:
+            time.sleep(.08)
+        if time.monotonic() >= expires:
+            return "畫面已過期"
+        current = capture()
+        if current is None or current.shape != before.shape:
+            return "視窗或控制狀態已變"
+        if not similar(before, current, portrait):
+            reason = "目標格卡圖不符"
+            continue
+        if not np.array_equal(before[round_roi], current[round_roi]):
+            observed = match_stage(current, engine)
+            if observed and observed != stage:
+                return "回合已變"
+            if not observed:
+                reason = "回合未讀到"
+                continue
+        if not np.array_equal(before[buttons], current[buttons]) and not shop_visible(current, engine):
+            reason = "商店未確認"
+            continue
+        if not np.array_equal(before[coins], current[coins]):
+            balance = read_balance(current, engine)
+            if balance is None:
+                reason = "金幣未讀到"
+                continue
+            if balance != gold:
+                return "金幣已變"
+        if not similar(before, current, title):
+            sc = _ocr_scale(w)
+            tile = cv2.resize(current[title], None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+            if normalize(extract_ocr_text(engine, tile)) != normalize(name):
+                reason = "目標格牌名不符"
+                continue
+        # OCR 期間可能刷新商店，不能只憑較早那一幀按下去。
+        final = capture()
+        if time.monotonic() >= expires:
+            return "畫面已過期"
+        if final is None or final.shape != before.shape:
+            return "視窗或控制狀態已變"
+        if (similar(before, final, portrait) and similar(current, final, title)
+                and all(cv2.absdiff(current[r], final[r]).mean() < 2 for r in (round_roi, coins, buttons))):
+            return "通過"
+        reason = "覆核期間畫面變動"
+    return reason
+
+
 def verify_reroll_frames(before, frames, engine, stage, shop_names, gold):
     """一次 D 只覆核畫面。未扣金時，至少三格要同時有穩定的新卡圖和不同的牌名。"""
     def portraits(frame):
@@ -2691,6 +2756,27 @@ def main():
             # 6. 果蠅大腦／統一指揮官前向決策
             if playing and stage:
                 last_hud = time.monotonic()
+                buy_deadline = min(stop_at, last_hud + 25)
+
+                def buy_guard():
+                    return (time.monotonic() < buy_deadline and not interrupted.is_set()
+                            and not stopped.is_set() and client_bounds(hwnd) == region)
+
+                def capture_shop():
+                    if not buy_guard():
+                        return None
+                    return cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
+
+                def confirm_purchase(source, code):
+                    slot = int(code[-1]) - 1
+                    start = time.monotonic()
+                    reason = verify_shop_purchase(source, slot, shop_names[slot], gold, stage,
+                                                  ocr_engine, capture_shop, buy_deadline)
+                    now = time.monotonic()
+                    print(f"[買棋覆核] {stage} {code} 目標={shop_names[slot]!r} 金幣={gold} "
+                          f"覆核={now-start:.2f}s dt={now-last_hud:.2f}s 結果={reason}")
+                    return reason == "通過"
+
             fly = pop.active_fly
             live_decision = None
             if playing and stage:
@@ -2819,6 +2905,7 @@ def main():
                         live_decision = None
                     else:
                         burst_actions_done = 0
+                        burst_buy_checked = False
                         cur_raw = frame
                         for burst_idx in range(MAX_ECON_BURST):
                             if not safe() or key_pressed_once(VK_F9, key_state):
@@ -2946,18 +3033,16 @@ def main():
                                 break
 
                             # C. 經濟連發執行（F_LEVEL / D_REROLL / SHOP_1..5）
+                            burst_buy_checked = b_code.startswith("SHOP_")
                             if tft_window_foreground(mon) != "tft" or client_bounds(hwnd) != region:
                                 break
-                            recent_b = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
-                            if match_stage(recent_b, ocr_engine) != stage or not shop_visible(recent_b, ocr_engine):
-                                break
-                            if b_code.startswith("SHOP_"):
-                                slot_chk = int(b_code[-1]) - 1
-                                cur_names_b, _, bal_b = parse_shop_and_hud(recent_b, ocr_engine, None, None)
-                                if bal_b is not None and gold is not None and bal_b != gold:
+                            if burst_buy_checked:
+                                if not confirm_purchase(cur_raw, b_code):
+                                    print(f"[略過] {stage} {b_code} 未通過送出檢查 (stable=False, dt={time.monotonic()-last_hud:.1f}s, fg={tft_window_foreground(mon)})")
                                     break
-                                mapped_b = board_plan.shop(cur_names_b)
-                                if not shop_names[slot_chk] or mapped_b[slot_chk] != shop_names[slot_chk]:
+                            else:
+                                recent_b = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
+                                if match_stage(recent_b, ocr_engine) != stage or not shop_visible(recent_b, ocr_engine):
                                     break
 
                             b_id = ACT_IDX[b_code]
@@ -3004,7 +3089,8 @@ def main():
                             emit_flylock(b_code, b_label, live_decision.neural_24, hp, gold, controlling=True)
                             sent_b = execute_action(
                                 b_code, dets, mon_left, mon_top, scr_w, scr_h,
-                                guard=lambda: client_bounds(hwnd) == region and not interrupted.is_set() and not stopped.is_set(),
+                                guard=buy_guard if b_code.startswith("SHOP_") else
+                                lambda: client_bounds(hwnd) == region and not interrupted.is_set() and not stopped.is_set(),
                             )
                             if not sent_b:
                                 print(f"[輸入] {stage} {b_code} 連發送出未完成，等待重新辨識")
@@ -3043,7 +3129,8 @@ def main():
                             if not ok_b:
                                 break
 
-                        if burst_actions_done > 0:
+                        # 連發若已攔下買牌或點擊未完成，丟棄該次輸入，不能在外層再送一次。
+                        if burst_actions_done > 0 or burst_buy_checked:
                             continue
                 elif shop_open:
                     savings = bank_reserve(stage,gold,hp,streak)
@@ -3130,29 +3217,21 @@ def main():
                 act_id, neural_24 = fly.forward(pn, valid, coach, eps=0.12 if acting else 0.08, record=acting)
                 act_code, act_label = ACTIONS[act_id]
             if (testing or playing) and stage and act_code != "WAIT" and hwnd == (args.test_match or args.play_match) and client_bounds(hwnd) == region:
-                # 推論期間可能換回合或開啟遮罩，送出前再比較回合、金幣、商店三個區域。
-                recent = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
-                stable = all(cv2.absdiff(frame[y1:y2, x1:x2], recent[y1:y2, x1:x2]).mean() < 2.0
-                             for x1, y1, x2, y2 in (
-                                 (int(.398*scr_w), 0, int(.46*scr_w), int(.034*scr_h)),
-                                 (int(.49*scr_w), int(.81*scr_h), int(.52*scr_w), int(.85*scr_h)),
-                                 (int(.25*scr_w), int(.965*scr_h), int(.76*scr_w), scr_h),
-                                 (int(.15*scr_w), int(.86*scr_h), int(.206*scr_w), int(.92*scr_h))))
-                if not stable and playing and shop_open and act_code!="AUGMENT":
-                    # F_LEVEL / D_REROLL 不依賴商店像素穩定；SHOP 僅核對目標格
-                    st_now = match_stage(recent, ocr_engine)
-                    if st_now == stage and shop_visible(recent, ocr_engine):
-                        if act_code in ("F_LEVEL", "D_REROLL"):
-                            stable = True
-                        elif act_code.startswith("SHOP_"):
-                            bal_now = read_balance(recent, ocr_engine)
-                            if bal_now is None or bal_now == gold:
-                                slot_chk = int(act_code[-1]) - 1
-                                current_names, _, _ = parse_shop_and_hud(recent, ocr_engine, None, None)
-                                mapped_now = board_plan.shop(current_names)
-                                stable = bool(shop_names[slot_chk]) and mapped_now[slot_chk] == shop_names[slot_chk]
-                if playing and act_code=="AUGMENT":
-                    stable = not shop_open and confirm_augment()
+                if playing and act_code.startswith("SHOP_"):
+                    stable = shop_open and confirm_purchase(frame, act_code)
+                else:
+                    # 非買牌動作沿用原本的回合、金幣、商店覆核。
+                    recent = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
+                    stable = all(cv2.absdiff(frame[y1:y2, x1:x2], recent[y1:y2, x1:x2]).mean() < 2.0
+                                 for x1, y1, x2, y2 in (
+                                     (int(.398*scr_w), 0, int(.46*scr_w), int(.034*scr_h)),
+                                     (int(.49*scr_w), int(.81*scr_h), int(.52*scr_w), int(.85*scr_h)),
+                                     (int(.25*scr_w), int(.965*scr_h), int(.76*scr_w), scr_h),
+                                     (int(.15*scr_w), int(.86*scr_h), int(.206*scr_w), int(.92*scr_h))))
+                    if not stable and playing and shop_open and act_code in ("F_LEVEL", "D_REROLL"):
+                        stable = match_stage(recent, ocr_engine) == stage and shop_visible(recent, ocr_engine)
+                    if playing and act_code=="AUGMENT":
+                        stable = not shop_open and confirm_augment()
                 if stable and time.monotonic() < (min(stop_at, last_hud+25) if playing else deadline) and tft_window_foreground(mon) == "tft":
                     if key_pressed_once(VK_F9, key_state):
                         break
@@ -3174,6 +3253,7 @@ def main():
                         continue
                     sent = execute_action(act_code, dets, mon_left, mon_top, scr_w, scr_h,
                                           guard=augment_safe if playing and act_code == "AUGMENT" else
+                                          buy_guard if playing and act_code.startswith("SHOP_") else
                                           lambda: client_bounds(hwnd)==region and not interrupted.is_set() and not stopped.is_set())
                     if not sent:
                         print(f"[輸入] {stage} {act_code} 未完成，等待重新辨識")
