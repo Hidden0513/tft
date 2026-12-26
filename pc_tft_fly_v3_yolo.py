@@ -2584,10 +2584,28 @@ def main():
                                     if plan != _pick_board_plan(fresh) or not safe():
                                         continue
                                     code,(x,y),(tx,ty),key = plan
+                                    grab_y = bench_grab_y(y - 47) if code == "BENCH" else y
+                                    if code == "SWAP":
+                                        def swap_frame():
+                                            if not safe():
+                                                return None
+                                            check = current()
+                                            if match_stage(check, ocr_engine) != stage or not shop_visible(check, ocr_engine):
+                                                return None
+                                            return current() if safe() else None
+
+                                        swap_start = time.monotonic()
+                                        pair, reason = board_plan.confirm_swap_pair(plan, fresh, inspect_slot, swap_frame)
+                                        print(f"[交換覆核] {stage} 送出前{'通過' if pair else '取消'} "
+                                              f"耗時={time.monotonic()-swap_start:.2f}s 配對={key} 結果={reason}")
+                                        if not pair:
+                                            continue
+                                        # 只使用兩格詳情剛確認的棋身，保留原計畫供事後核對。
+                                        (tx, fy), (x, by) = pair
+                                        grab_y, ty = bench_grab_y(by), fy + 62
                                     label = {"BENCH":"上棋", "POSITION":"調整站位", "EQUIP":"分配裝備", "SWAP":"替換核心上陣"}[code]
                                     indicate({"BENCH":"BENCH", "POSITION":"POSITION", "SWAP":"POSITION"}.get(code, "WAIT"), label)
                                     used.append(code)
-                                    grab_y = bench_grab_y(y - 47) if code == "BENCH" else y
                                     dragged = drag_unit(*screen(x,grab_y),*screen(tx,ty),guard=safe)
                                     if code == "EQUIP":
                                         if not dragged:
@@ -2640,14 +2658,10 @@ def main():
                                     elif code == "SWAP":
                                         def retry_swap(bench_bar, field_bar):
                                             # 只校正同一對棋子的抓取點，不重新選棋或累加決策次數。
-                                            if not safe():
+                                            check = swap_frame()
+                                            if check is None:
                                                 return
-                                            check = current()
-                                            if match_stage(check, ocr_engine) != stage or not shop_visible(check, ocr_engine):
-                                                return
-                                            if not safe():
-                                                return
-                                            field_now, bench_now = roster(current())
+                                            field_now, bench_now = roster(check)
                                             src = board_plan.same_tile(bench_bar, bench_now)
                                             dst = board_plan.same_tile(field_bar, field_now)
                                             if not src or not dst or board_plan.collapsed(bench_now):
@@ -2656,14 +2670,14 @@ def main():
                                             sx, sy = src
                                             fx, fy = dst
                                             print(f"[交換覆核] {stage} 兩格棋名未變，原配對校正一次 {src} → {dst}")
-                                            if drag_unit(*screen(sx, sy + (62 if sy < 675 else 48)),
-                                                         *screen(fx, fy + 62), guard=safe):
-                                                return drag_frames(bench_drop=True)
+                                            if drag_unit(*screen(sx, bench_grab_y(sy)),
+                                                         *screen(fx, fy + 62), guard=safe, bench_retry=True):
+                                                return drag_frames(bench_drop=True, deploying=True)
 
                                         ok = board_plan.verify_swap_frames(
-                                            plan, drag_frames(bench_drop=True), inspect_slot,
-                                            lambda: current() if safe() else None,
-                                            retry_drag=retry_swap,
+                                            plan, drag_frames(bench_drop=True, deploying=True), inspect_slot,
+                                            swap_frame,
+                                            retry_drag=retry_swap, before=fresh,
                                         )
                                         if ok is None:
                                             # 保留摘要工具的驗證失敗計數，但不把未確認的交換列入黑名單。

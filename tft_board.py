@@ -1154,19 +1154,77 @@ class BoardPlan:
             if moved(pos):
                 self.pending_pair = (need, dest, result)
 
-    def verify_swap_frames(self, plan, frames, inspect_slot, current, *, retry_drag=None):
+    def confirm_swap_pair(self, plan, before, inspect_slot, current):
+        """只確認指定配對。兩次規劃可能使用同一筆舊棋名，必須另讀兩格詳情。"""
+        board_pos, bench_x, bench_name, board_name = plan[3]
+        slot = bench_slot(bench_x)
+
+        def locate(frame):
+            board, bench = roster(frame)
+            field = self.same_tile(board_pos, board)
+            reserve = [p for p in bench if bench_slot(p[0]) == slot]
+            if field and len(reserve) == 1 and not self.collapsed(bench):
+                return field, reserve[0]
+
+        pair = locate(before)
+        if not pair or not bench_name or not board_name or bench_name == board_name:
+            return None, "原配對不明"
+        (fx, fy), (bx, by) = pair
+        reserve = inspect_slot(bx, by + 48, verify_only=True)
+        field = inspect_slot(fx, fy + 48, field=True, verify_only=True)
+        final = current()
+        latest = locate(final) if final is not None else None
+        if not latest or not all(self.same_tile(a, [b]) for a, b in zip(pair, latest)):
+            return None, "回合、視窗或兩格位置已變"
+        if (reserve, field) != (bench_name, board_name):
+            # 只校正看見的身分，絕不把新棋名代入這筆交換指令。
+            pos, (x, _) = latest
+            if reserve != bench_name:
+                for old in [k for k in self.known if bench_slot(k) == slot]:
+                    self.known.pop(old)
+                if reserve:
+                    self.known[x] = reserve
+                else:
+                    self.inspected.pop(slot, None)
+            if field != board_name:
+                for old in [p for p in self.roles if self.same_tile(board_pos, [p])]:
+                    self.roles.pop(old)
+                if field:
+                    self.roles[pos] = field
+                else:
+                    self.board_inspected.pop((round(pos[0]/40), round(pos[1]/40)), None)
+            return None, f"棋名不符或未讀到 候補={reserve} 場上={field}"
+        return latest, "通過"
+
+    def verify_swap_frames(self, plan, frames, inspect_slot, current, *, retry_drag=None, before=None):
         """核對原交換格。血條只用來定位，交換結果以詳情面板的棋名為準。"""
         board_pos, bench_x, bench_name, board_name = plan[3]
         slot = bench_slot(bench_x)
         tile = (round(board_pos[0] / 40), round(board_pos[1] / 40))
+        original = roster(before)[0] if before is not None else []
+        anchor = self.same_tile(board_pos, original)
+        others = [p for p in original if p != anchor]
+        require_both = False
 
         def locate(frame):
+            nonlocal require_both
             if frame is None:
                 return None
             board, bench = roster(frame)
             # 換人後身高、持裝或星級會改變血條高度。只放寬交換格的垂直範圍。
             targets = [p for p in board if abs(p[0]-board_pos[0]) < 30 and abs(p[1]-board_pos[1]) < 45]
             matches = [p for p in bench if bench_slot(p[0]) == slot]
+            # 血條移得更遠或上下兩排重疊時，先逐一排除其他原棋，後續還須雙向認名。
+            if anchor and (len(targets) != 1 or self.same_tile(targets[0], others)):
+                if len(board) != len(original):
+                    return None
+                kept = {self.same_tile(p, board) for p in others}
+                if None in kept or len(kept) != len(others):
+                    return None
+                targets = [p for p in board if p not in kept and abs(p[0]-anchor[0]) < 30
+                           and abs(p[1]-anchor[1]) < 60]
+                if targets:
+                    require_both = True
             if len(targets) == len(matches) == 1 and not self.collapsed(bench):
                 return targets[0], matches[0]
 
@@ -1198,22 +1256,25 @@ class BoardPlan:
             frames = iter(frames)
             pair = stable_pair(frames)
             if not pair:
+                print(f"[交換覆核] 第{attempt+1}次 原格={slot} 目標={board_pos} 兩格未連續定位或觀察中斷")
                 return None
             (fx, fy), (bx, by) = pair
             bench_read = inspect_slot(bx, by + 48, verify_only=True)
             field_read = None
             # 大幅偏移時以場上棋名覆核。補拖前兩格都必須仍是原來的棋子。
             shifted = not self.same_tile(board_pos, [(fx, fy)])
-            if not bench_read or shifted or (retry_drag and bench_read == bench_name):
+            if not bench_read or shifted or require_both or (retry_drag and bench_read == bench_name):
                 field_read = inspect_slot(fx, fy + 48, field=True, verify_only=True)
             if not (bench_read or field_read) or (shifted and not field_read):
+                print(f"[交換覆核] 第{attempt+1}次 身分不足 候補={bench_read} 場上={field_read} 偏移={shifted}")
                 return None
             latest_frame = current()
             latest = locate(latest_frame)
             if latest_frame is not None and not latest:
                 # 詳情面板剛關閉時可能遮住血條，只沿用尚未取樣的幀補讀。
                 latest = stable_pair(frames)
-            if not same_pair(pair, latest):
+            if not same_pair(pair, latest) or (require_both and not (bench_read and field_read)):
+                print(f"[交換覆核] 第{attempt+1}次 詳情關閉後位置未確認 {pair} → {latest}")
                 return None
 
             def matches(bench, field):
@@ -1224,6 +1285,7 @@ class BoardPlan:
                 self.roles[pos], self.known[x] = bench_name, board_name
                 return True
             if not matches(bench_name, board_name):
+                print(f"[交換覆核] 第{attempt+1}次 配對不符 候補={bench_read} 場上={field_read}")
                 return None
             if attempt == 0 and retry_drag and bench_read == bench_name and field_read == board_name:
                 frames = retry_drag(latest[1], pos)
