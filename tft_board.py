@@ -296,7 +296,9 @@ class BoardPlan:
         self.swap_failed = set()
         self.special_cache = []
         self.special_failed = set()
-        self.special_unknown_stage = None
+        self.special_scanned = []
+        self.special_scan_limit = 1
+        self.emblem_unconfirmed = []
         self.equip_failed_targets = set()
         self.board_unknown_misses = {}
         self.bench_unknown_misses = {}
@@ -409,7 +411,9 @@ class BoardPlan:
             self.special_failed.clear()
             self.equip_failed_targets.clear()
             self.failed.clear()
-            self.special_unknown_stage = None
+            self.special_scanned.clear()
+            self.special_scan_limit = 1
+            self.emblem_unconfirmed.clear()
         self.known = {u:name for x,name in self.known.items() for u,_ in bench if abs(x-u)<22}
         self._sync_equipment_slots(board)
         self.roles = {new:name for pos,name in self.roles.items() if (new:=self.same_tile(pos,board))}
@@ -597,30 +601,77 @@ class BoardPlan:
             result.append((y, (32, y), sig))
         return result
 
+    @staticmethod
+    def same_special_icon(a, b):
+        # 徽章可能共用外框，中心圖樣不同不能只憑全格平均色差沿用名稱。
+        diff = np.abs(a - b)
+        return diff.mean() < 5 and diff.max() < 30
+
+    def special_icon_at(self, frame, y, sig):
+        return any(row == y and self.same_special_icon(icon, sig)
+                   for row, _, icon in self.special_item_slots(frame))
+
+    def special_candidates(self, frame, scan_available):
+        """同批道具逐件檢查。每次只懸停一格，欄位收攏後用新畫面重新定位。"""
+        slots = self.special_item_slots(frame)
+        if len(slots) >= 3:
+            # 保留同批額度，包含可能混在三件徽章中的拆卸器。
+            self.special_scan_limit = max(self.special_scan_limit, min(4, len(slots)))
+        for y, point, sig in slots:
+            if any(self.same_special_icon(sig, old) for old in self.emblem_unconfirmed):
+                continue
+            info = self.lookup_special_cache(sig)
+            if info is None:
+                if len(self.special_scanned) >= self.special_scan_limit:
+                    continue
+                if not scan_available and not self.special_scanned:
+                    continue
+                if any(self.same_special_icon(sig, old) for old in self.special_scanned):
+                    continue
+            yield y, point, sig, info
+
     def lookup_special_cache(self, sig):
         for cached_sig, info in self.special_cache:
-            if float(np.abs(cached_sig - sig).mean()) < 14.0:
+            if self.same_special_icon(cached_sig, sig):
                 return info
         return None
 
     def remember_special(self, sig, info):
+        if info.get("kind") == "unknown":
+            return
         for i, (cached_sig, _) in enumerate(self.special_cache):
-            if float(np.abs(cached_sig - sig).mean()) < 14.0:
+            if self.same_special_icon(cached_sig, sig):
                 self.special_cache[i] = (cached_sig, info)
                 return
         self.special_cache.append((sig.copy(), info))
 
+    @staticmethod
+    def resolve_special_retry(first, retry):
+        """成批道具補讀只補原標題，不因屬性說明將殘缺的徽章當成消耗品。"""
+        if retry["kind"] == "ignore":
+            return retry
+        name = first["name"].replace("／", "/")
+        if retry.get("emblem") and name in retry["name"]:
+            return retry
+        if first["kind"] == "boost" and (
+                retry["kind"] != "boost" or retry["name"] != first["name"]
+                or not any(k in name for k in ("強化", "增幅", "藥劑", "消耗品", "提升", "加成"))):
+            return {"kind": "unknown", "name": name, "role": "carry"}
+        return first
+
     def classify_special_tooltip(self, ocr_rows):
         """由懸停提示 OCR 判斷該特殊道具應略過（拆卸／重鑄）還是穿給主力／坦克。"""
         from tft_strategy import clean
-        texts = [normalize(t) for t, _, p in ocr_rows if p >= 0.45 and normalize(t)]
-        if not texts:
+        lines = [(normalize(t), p) for t, _, p in ocr_rows if p >= .45 and normalize(t)]
+        if not lines:
             return {"kind": "unknown", "name": "", "role": "carry"}
+        texts = [t for t, _ in lines]
         joined = " ".join(texts)
         joined_clean = clean(joined)
         # 嚴格排除功能型消耗品，避免誤消耗拆卸器／重鑄器／複製器
         ignore_kws = ("拆卸", "重鑄", "複製", "移除", "分解", "假人", "魔像", "黃金收集", "裝備重", "訓練假人")
-        if any(kw in joined for kw in ignore_kws):
+        compact = "".join(texts)
+        if any(kw in compact for kw in ignore_kws):
             return {"kind": "ignore", "name": texts[0], "role": "none"}
 
         # 1. 優先比對攻略庫已知成裝／聖光裝／神器／紋章
@@ -654,6 +705,27 @@ class BoardPlan:
                 return "ad"
             return "carry"
 
+        # 徽章未必收錄在成裝表。只認提示標題，不以說明裡的屬性或「紋章」兩字當消耗品。
+        title = texts[0].replace("／", "/")
+        suffixes = ("徽章", "紋章")
+        split = len(texts) > 1 and texts[1] in suffixes and not title.endswith(suffixes)
+        if split:
+            title += texts[1]
+        # 後綴漏讀時，說明必須明示持有者獲得與標題同名的羈絆。單憑屬性不補字。
+        grant = re.compile(r"(?:持有者|攜帶者|裝備者|穿戴者)(?:將|會)?獲得[「【]?"
+                           + re.escape(title) + r"[」】]?羈絆")
+        corroborated = any(p >= .75 and grant.search(t) for t, p in lines[1:])
+        if any(s in compact for s in suffixes) or "羈絆" in joined:
+            stem = title[:-2] if title.endswith(suffixes) else title
+            if (min(p for _, p in lines[:2 if split else 1]) >= .75
+                    and (title.endswith(suffixes) or corroborated)
+                    and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9/＆&·-]{2,18}", stem)
+                    and not any(k in title for k in ("獲得", "隨機", "持有者", "攜帶者", "裝備者", "轉換", "選擇"))
+                    and not any(k in compact for k in ("鐵砧", "軍械庫", "徽章之書", "紋章之書"))
+                    and not any(t.endswith(suffixes) and t != title for t in texts[2 if split else 1:])):
+                return {"kind": "equip", "name": title, "role": infer_role(joined, title), "emblem": True}
+            return {"kind": "unknown", "name": texts[0], "role": "carry"}
+
         if matched_item is not None:
             zh = matched_item.get("zh") or texts[0]
             return {"kind": "equip", "name": zh, "role": infer_role(joined, zh)}
@@ -669,7 +741,7 @@ class BoardPlan:
             return {"kind": "boost", "name": texts[0] or "防禦強化", "role": "front"}
         if any(k in joined for k in ("鐵砧", "軍械庫", "裝備砧")):
             return {"kind": "anvil", "name": texts[0] or "鐵砧", "role": "none"}
-        if any(k in joined for k in ("傷害增幅", "增傷", "全能吸血", "吸血", "聖光", "神器", "紋章")):
+        if any(k in joined for k in ("傷害增幅", "增傷", "全能吸血", "吸血", "聖光", "神器")):
             return {"kind": "boost", "name": texts[0] or "特殊道具", "role": infer_role(joined)}
         return {"kind": "unknown", "name": texts[0], "role": "carry"}
 
@@ -749,6 +821,34 @@ class BoardPlan:
                 return
             previous = pos
         self.record_completed_item(previous, name)
+        return previous
+
+    def verify_emblem_frames(self, target, name, y, before, frames):
+        """原徽章離欄、其餘圖示仍在且同一目標連續可見，才登記一次穿戴。"""
+        slots = self.special_item_slots(before)
+        source = next((sig for row, _, sig in slots if row == y), None)
+        if source is None or self.equipment_full(target):
+            return None
+        remaining = [sig for row, _, sig in slots if row != y]
+        tile = before[y-15:y+15, 17:47]
+        previous = None
+        for frame in frames:
+            if frame is None:
+                return None
+            current = self.special_item_slots(frame)
+            if (len(current) != len(remaining)
+                    or cv2.matchTemplate(frame[y-15:y+15, 17:47], tile, cv2.TM_CCOEFF_NORMED)[0, 0] >= .90
+                    or any(row == y and self.same_special_icon(sig, source) for row, _, sig in current)
+                    or not all(self.same_special_icon(sig, old) for (_, _, sig), old in zip(current, remaining))):
+                previous = None
+                continue
+            if previous is not None:
+                pos = self.verify_special_slots(target, name, y, tile, previous, frame)
+                if pos is not None:
+                    self.itemized.add(pos)
+                    return True
+            previous = frame
+        return None
 
     def _is_equip_blacklisted(self, pos):
         return self.equipment_full(pos) or any(

@@ -2918,31 +2918,40 @@ def main():
                                     continue
                                 if used.count("SPECIAL_EQUIP") < 4 and board and preparation(frame) and not board_plan.collapsed(bench) and safe():
                                     special_acted = False
-                                    for sy, (sx, sy_c), ssig in board_plan.special_item_slots(frame):
+                                    for sy, (sx, sy_c), ssig, sinfo in board_plan.special_candidates(
+                                            frame, scans_done() < scan_cap):
                                         if not safe():
                                             break
-                                        sinfo = board_plan.lookup_special_cache(ssig)
                                         if sinfo is None:
-                                            if (
-                                                scans_done() >= scan_cap
-                                                or used.count("SPECIAL_SCAN") >= 1
-                                                or board_plan.special_unknown_stage == stage
-                                            ):
-                                                continue
+                                            board_plan.special_scanned.append(ssig.copy())
                                             used.append("SPECIAL_SCAN")
-                                            user32.SetCursorPos(*screen(sx, sy_c))
+                                            hover_pos = screen(sx, sy_c)
+                                            user32.SetCursorPos(*hover_pos)
                                             time.sleep(.38)
-                                            if not safe():
+                                            cursor = wintypes.POINT()
+                                            if (not safe() or not user32.GetCursorPos(ctypes.byref(cursor))
+                                                    or (cursor.x, cursor.y) != hover_pos):
+                                                special_acted = True
                                                 break
                                             tip_frame = current()
+                                            if not safe():
+                                                break
                                             user32.SetCursorPos(*screen(955, 235))
                                             time.sleep(.14)
-                                            tip_crop = tip_frame[max(0, sy - 220):min(1057, sy + 180), 52:640]
-                                            ocr_rows = read_ocr(ocr_engine, tip_crop) if tip_crop.size else []
+                                            tip_roi = np.s_[max(0, sy - 220):min(1057, sy + 180), 52:640]
+                                            tip_crop = tip_frame[tip_roi]
+                                            opened = cv2.absdiff(frame[tip_roi], tip_crop).mean() > 5.5
+                                            ocr_rows = read_ocr(ocr_engine, tip_crop) if opened and safe() else []
                                             sinfo = board_plan.classify_special_tooltip(ocr_rows)
-                                            if sinfo.get("kind") == "unknown":
-                                                board_plan.special_unknown_stage = stage
-                                            board_plan.remember_special(ssig, sinfo)
+                                            if (opened and safe() and board_plan.special_scan_limit > 1
+                                                    and sinfo["kind"] in ("unknown", "boost")):
+                                                # 小字徽章可能只讀到屬性。限同次提示補讀，不再移動滑鼠。
+                                                large = cv2.resize(tip_crop, None, fx=1.5, fy=1.5,
+                                                                   interpolation=cv2.INTER_CUBIC)
+                                                retry = board_plan.classify_special_tooltip(read_ocr(ocr_engine, large))
+                                                sinfo = board_plan.resolve_special_retry(sinfo, retry)
+                                            if safe() and board_plan.special_icon_at(current(), sy, ssig):
+                                                board_plan.remember_special(ssig, sinfo)
                                             print(f"[特殊道具] {stage} 格y={sy} 類型={sinfo['kind']} 名稱={sinfo['name']} 定位={sinfo['role']}")
                                             special_acted = True
                                             break
@@ -2962,10 +2971,46 @@ def main():
                                         if target_u is None:
                                             continue
                                         tx, ty = target_u
-                                        before_tile = current()[sy - 15:sy + 15, 17:47]
+                                        if sinfo.get("emblem"):
+                                            # 先核對回合，再以最新一幀核對原圖示和原決策目標，避免補位後拖錯。
+                                            check = current()
+                                            if (match_stage(check, ocr_engine) != stage or not safe()
+                                                    or not shop_visible(check, ocr_engine) or not safe()):
+                                                board_plan.emblem_unconfirmed.append(ssig.copy())
+                                                print(f"[徽章覆核] {stage} 格y={sy} 回合、商店或控制狀態未確認")
+                                                special_acted = True
+                                                break
+                                            before_sp = current()
+                                            bars, reserves = roster(before_sp)
+                                            hud_changed = any(cv2.absdiff(check[roi], before_sp[roi]).mean() > 2
+                                                              for roi in (np.s_[:45, 748:892], np.s_[850:, 278:480]))
+                                            if (not reserves or board_plan.collapsed(reserves)
+                                                    or hud_changed
+                                                    or board_plan.same_tile(target_u, bars) != target_u
+                                                    or board_plan.equipment_full(target_u)
+                                                    or not board_plan.special_icon_at(before_sp, sy, ssig)
+                                                    or not safe()):
+                                                board_plan.emblem_unconfirmed.append(ssig.copy())
+                                                print(f"[徽章覆核] {stage} 格y={sy} 原格、目標或畫面未確認，取消穿戴")
+                                                special_acted = True
+                                                break
+                                        else:
+                                            before_sp = current()
+                                        before_tile = before_sp[sy - 15:sy + 15, 17:47]
                                         indicate("WAIT", f"穿戴{sinfo['name']}")
                                         used.append("SPECIAL_EQUIP")
                                         if not drag_unit(*screen(sx, sy_c), *screen(tx, ty + 48), guard=safe):
+                                            if sinfo.get("emblem"):
+                                                board_plan.emblem_unconfirmed.append(ssig.copy())
+                                            special_acted = True
+                                            break
+                                        if sinfo.get("emblem"):
+                                            ok_sp = board_plan.verify_emblem_frames(
+                                                target_u, sinfo["name"], sy, before_sp, drag_frames(equipping=True))
+                                            if not ok_sp:
+                                                board_plan.emblem_unconfirmed.append(ssig.copy())
+                                            print(f"[徽章覆核] {stage} 格y={sy} {sinfo['name']} 目標={target_u} "
+                                                  f"穿戴確認={ok_sp} 本回合掃描={used.count('SPECIAL_SCAN')}")
                                             special_acted = True
                                             break
                                         time.sleep(.62)
