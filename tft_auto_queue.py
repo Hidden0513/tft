@@ -359,7 +359,7 @@ def recover_post_match(frame, engine, *, queue_mode="normal"):
     return page, [], {label: xy}, None
 
 
-def observe_lobby(frame, engine, *, queue_mode="normal"):
+def observe_lobby(frame, engine, *, queue_mode="normal", after_result=False):
     """獨立版首頁、模式卡片與配對大廳只供畫面辨識。"""
     h,w = frame.shape[:2]
     is_ranked = (queue_mode == "ranked")
@@ -401,6 +401,14 @@ def observe_lobby(frame, engine, *, queue_mode="normal"):
     for skip_lbl in ("跳過等待統計", "略過等待統計", "跳過等待結果"):
         if skip_lbl in buttons:
             return "TFT 戰績", menu, {"繼續": buttons[skip_lbl]}, rank
+    # 升階遮罩沒有戰績頁標題，唯一的「繼續」在下方中央，而非右下角。
+    if (is_ranked and after_result and not result and rank is None
+            and not menu and set(buttons) == {"繼續"}):
+        x, y = buttons["繼續"]
+        conflicts = (*bad_modes, "配對", "拒絕", "取消", "購買", "付款", "連線失敗")
+        if (.45*w <= x <= .55*w and .90*h <= y <= .99*h
+                and not any(word in t for t in texts for word in conflicts)):
+            return "TFT 積分升階", [], buttons, None
     if len(menu) >= 2 and "遊玩" not in buttons:
         h, w = frame.shape[:2]
         left, top = int(w * 0.8), int(h * 0.8)
@@ -479,7 +487,7 @@ class NormalSession:
         if page == "未辨識" and not buttons:
             # 容許單幀漏讀，不能拿卡住前的舊按鈕確認新的畫面。
             self.missed_frames += 1
-            if self.missed_frames > 1:
+            if self.missed_frames > 1 or (self.last and self.last[0] == "TFT 積分升階"):
                 self.last = None
             return
         self.missed_frames = 0
@@ -514,17 +522,22 @@ class NormalSession:
             label = "再來一場" if "再來一場" in buttons else "再玩一場"
         if page=="TFT 完賽" and self.state in ("init","match","end"):
             label = "現在離開"
+        if (page == "TFT 積分升階" and is_ranked and self.after_result
+                and self.state in ("match", "end") and set(buttons) == {"繼續"}):
+            label = "繼續"
         if page=="TFT 戰績" and (self.state in ("init","match","end") or self.after_result):
             label = "繼續" if "繼續" in buttons else ("再來一場" if "再來一場" in buttons else "再玩一場")
         if not label or label not in buttons or not bounds:
             self.last = None
             return
         x,y = buttons[label]
-        previous,self.last = self.last,(label,x,y,bounds)
+        # 升階和戰績都可能有「繼續」，兩頁不能互相確認。
+        key = page if label == "繼續" else label
+        previous,self.last = self.last,(key,x,y,bounds)
         if not previous or now<self.until:
             return
         old,u,v,b = previous
-        if label==old and bounds==b and abs(x-u)<12 and abs(y-v)<12:
+        if key==old and bounds==b and abs(x-u)<12 and abs(y-v)<12:
             return label,x,y
 
     def sent(self,label,now):

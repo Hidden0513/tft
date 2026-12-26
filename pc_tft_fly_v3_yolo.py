@@ -193,7 +193,9 @@ def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False
         stage = match_stage(frame, engine)
         if stage and (not after_result or stage.startswith("1-")):
             return stage, frame, region, None
-    page, menu, buttons, rank = observe_lobby(frame, engine, queue_mode=queue_mode)
+    page, menu, buttons, rank = observe_lobby(
+        frame, engine, queue_mode=queue_mode, after_result=after_result,
+    )
     if after_result and "接受" not in buttons and page in ("未辨識", "結算", "TFT 大廳"):
         recovered = recover_post_match(frame, engine, queue_mode=queue_mode)
         if recovered:
