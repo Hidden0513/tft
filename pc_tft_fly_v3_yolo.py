@@ -245,7 +245,7 @@ def bench_grab_y(bar_y):
     return bar_y + (62 if bar_y < 675 else 48)
 
 
-def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True, *, bench_retry=False):
+def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True, *, bench_retry=False, steps=12):
     if not guard():
         return False
     user32.SetCursorPos(int(x1), int(y1))
@@ -259,10 +259,10 @@ def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True, *, bench_r
     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     try:
         time.sleep(.20 if bench_retry else .11)
-        for step in range(1, 13):
+        for step in range(1, steps + 1):
             if not guard():
                 return False
-            user32.SetCursorPos(round(x1+(x2-x1)*step/12), round(y1+(y2-y1)*step/12))
+            user32.SetCursorPos(round(x1+(x2-x1)*step/steps), round(y1+(y2-y1)*step/steps))
             time.sleep(.035 if bench_retry else .024)
         time.sleep(.10)
         if bench_retry and (not guard() or not user32.GetCursorPos(ctypes.byref(cursor))
@@ -2585,6 +2585,17 @@ def main():
                                         continue
                                     code,(x,y),(tx,ty),key = plan
                                     grab_y = bench_grab_y(y - 47) if code == "BENCH" else y
+                                    if code == "POSITION":
+                                        position_source = (x, y - 48)
+                                        position_name = board_plan.roles.get(board_plan.same_tile(position_source, board_plan.roles))
+                                        if any(dest == (tx, ty) and old_name == position_name
+                                               and board_plan.same_tile(position_source, [bar])
+                                               for bar, dest, old_name in position_retries):
+                                            # 保留本輪規劃次數，但已補拖的同一指令不再送第三次。
+                                            used.append(code)
+                                            print(f"[站位覆核] {stage} 同回合已校正，略過重送 {position_source} → {(tx, ty)}")
+                                            continue
+                                        grab_y = position_source[1] + 62
                                     if code == "SWAP":
                                         def swap_frame():
                                             if not safe():
@@ -2606,7 +2617,8 @@ def main():
                                     label = {"BENCH":"上棋", "POSITION":"調整站位", "EQUIP":"分配裝備", "SWAP":"替換核心上陣"}[code]
                                     indicate({"BENCH":"BENCH", "POSITION":"POSITION", "SWAP":"POSITION"}.get(code, "WAIT"), label)
                                     used.append(code)
-                                    dragged = drag_unit(*screen(x,grab_y),*screen(tx,ty),guard=safe)
+                                    dragged = drag_unit(*screen(x,grab_y),*screen(tx,ty),guard=safe,
+                                                        bench_retry=code == "POSITION")
                                     if code == "EQUIP":
                                         if not dragged:
                                             print(f"[裝備] {stage} 目標 {plan[2]} 拖曳中斷，未驗證")
@@ -2698,18 +2710,19 @@ def main():
                                             if not safe():
                                                 return None
                                             # 詳情右鍵已在血條下方 62px 命中，沿用同一棋身和原定落點。
-                                            position_retries.append((bar, (tx, ty)))
+                                            position_retries.append((bar, (tx, ty), position_name))
                                             print(f"[站位覆核] {stage} 原棋未移動，校正抓取一次 {bar} → {(tx, ty)}")
-                                            if drag_unit(*screen(bar[0], bar[1]+62), *screen(tx, ty), guard=safe):
-                                                return drag_frames(bench_drop=True)
+                                            # 長距離補拖縮短每步位移，仍只放在原定落點。
+                                            steps = max(12, math.ceil(math.dist((bar[0], bar[1]+62), (tx, ty)) / 30))
+                                            if drag_unit(*screen(bar[0], bar[1]+62), *screen(tx, ty),
+                                                         guard=safe, bench_retry=True, steps=steps):
+                                                return drag_frames(bench_drop=True, deploying=True)
                                             return None
 
-                                        retried = any(dest == (tx, ty) and board_plan.same_tile((x, y-48), [bar])
-                                                      for bar, dest in position_retries)
                                         ok = board_plan.verify_position_frames(
-                                            plan, fresh, drag_frames(bench_drop=True),
+                                            plan, fresh, drag_frames(bench_drop=True, deploying=True),
                                             inspect_slot=inspect_slot, current=position_frame,
-                                            retry_drag=None if retried else retry_position,
+                                            retry_drag=retry_position,
                                         )
                                         if ok is not True:
                                             reason = "棋子仍在原格" if ok is False else "原格與指定落點無法確認"

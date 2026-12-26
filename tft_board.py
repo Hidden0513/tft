@@ -1070,6 +1070,7 @@ class BoardPlan:
         original, bench = roster(before)
         source = self.same_tile((sx, sy - 48), original)
         if source is None or not bench or self.collapsed(bench):
+            print(f"[站位覆核] 原格或候補未確認 起點={(sx, sy)} 候補={len(bench)}")
             return None
         others = [p for p in original if p != source]
 
@@ -1080,53 +1081,72 @@ class BoardPlan:
             if frame is None:
                 return "unknown", None
             board, reserve = roster(frame)
-            if not reserve or self.collapsed(reserve) or len(board) != len(original):
+            if not reserve or self.collapsed(reserve) or len(board) not in (len(original), len(original)-1):
                 return "unknown", None
             # 其餘血條須逐一對回原格。只允許旁邊棋子的血條垂直偏移，落點範圍不放寬。
             matched = set()
             shifted = False
+            missing = 0
             for x, y in others:
                 hits = [p for p in board if abs(p[0]-x) < 30 and abs(p[1]-y) < 45]
+                if not hits:
+                    missing += 1
+                    continue
                 if len(hits) != 1 or hits[0] in matched:
                     return "unknown", None
                 matched.add(hits[0])
                 shifted |= abs(hits[0][1]-y) >= 32
-            pos = next(p for p in board if p not in matched)
+            candidates = [p for p in board if p not in matched]
+            if len(candidates) != 1:
+                return "unknown", None
+            pos = candidates[0]
             if self.same_tile(source, [pos]):
-                if shifted or any(near_target(p) for p in board):
+                if missing or shifted or any(near_target(p) for p in board):
                     return "unknown", None
                 return "unchanged", pos
             if not near_target(pos) or self.same_tile(source, board):
                 return "unknown", None
+            # 旁邊一條血條暫失只用來追蹤落點，認名且其餘棋子全部恢復後才可提交。
+            if missing:
+                return "partial", pos
             return ("check_name" if shifted else "placed"), pos
 
         for attempt in range(2):
             previous = None
             stable = False
+            saw_target = False
             for frame in frames:
                 if frame is None:
+                    print(f"[站位覆核] 第{attempt+1}次 觀察中斷")
                     return None
                 state, pos = locate(frame)
-                stable = bool(pos and previous and state == previous[0]
+                saw_target |= state in ("placed", "check_name", "partial")
+                stable = bool(pos and previous and (state == "unchanged") == (previous[0] == "unchanged")
                               and self.same_tile(previous[1], [pos]))
-                if stable and state == "placed":
+                if stable and state == previous[0] == "placed":
                     self._move_position_cache(original, source, pos)
                     return True
                 previous = (state, pos) if pos else None
 
             if not stable:
+                print(f"[站位覆核] 第{attempt+1}次 位置不連續 原格={source} 落點={(tx, ty)} 曾見落點={saw_target}")
                 return None
             unchanged = state == "unchanged"
+            if unchanged and saw_target:
+                print("[站位覆核] 曾見落點後又見原格，不補拖")
+                return None
             if unchanged and (attempt or not retry_drag):
                 return False
             if not inspect_slot or not current:
                 return None
             name = self.roles.get(self.same_tile(source, self.roles))
             if not name or inspect_slot(pos[0], pos[1]+48, field=True, verify_only=True) != name:
+                print(f"[站位覆核] {state} 棋名未確認 位置={pos}")
                 return None
             # 右欄關閉後重認原棋與空格，避免在辨識期間已移動或換回合。
             latest, bar = locate(current())
             if not bar or not self.same_tile(pos, [bar]):
+                print(f"[站位覆核] 關閉詳情後位置未確認 {state} → {latest}")
                 return None
             if not unchanged and latest in ("placed", "check_name"):
                 self._move_position_cache(original, source, bar)
