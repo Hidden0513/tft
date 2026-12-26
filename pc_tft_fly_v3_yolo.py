@@ -1201,12 +1201,12 @@ def verify_augment_glyphs(title, known, band, height):
     if not parts or height < 10:
         return title
     stem, suffix = parts[1], parts[2] or ""
-    candidates = []
+    candidates, alternatives = [], []
     for key in known:
         if not key.endswith(suffix.lower()):
             continue
         candidate = key.removesuffix(suffix.lower())
-        if not re.fullmatch(r"[\u4e00-\u9fff0-9,，、]+", candidate):
+        if not re.fullmatch(r"[\u4e00-\u9fff0-9,，、「」]+", candidate):
             continue
         missing = missing_augment_char(stem, candidate)
         if missing is not None:
@@ -1219,6 +1219,22 @@ def verify_augment_glyphs(title, known, band, height):
             and 1 <= sum(a != b for a, b in zip(stem, candidate)) <= 2
         ):
             candidates.append((candidate, ()))
+        elif (len(stem) == 2 and candidate.startswith(stem[0])
+              and re.fullmatch(r"[\u4e00-\u9fff]{3}", candidate) and stem.isalpha()):
+            # 只讀到兩字時，首字必須一致，三字都要在原圖高度吻合。
+            alternatives.append((candidate, (0, 1, 2)))
+        elif len(stem) >= 3 and stem.isalpha():
+            # 短名錯一字，或漏一字又錯一字。只能由原圖確認，不按字串距離猜牌。
+            plain = re.sub("[「」]", "", candidate)
+            if not plain.isalpha() or len(plain) - len(stem) not in (0, 1):
+                continue
+            variants = [plain] if len(plain) == len(stem) else [
+                plain[:i] + plain[i+1:] for i in range(len(plain))]
+            if any(sum(a != b for a, b in zip(stem, v)) <= 1 for v in variants):
+                alternatives.append((candidate, tuple(i for i, c in enumerate(candidate) if c.isalpha())))
+    strict = not candidates
+    if strict:
+        candidates = alternatives
     if len(candidates) != 1:
         return title
     try:
@@ -1227,7 +1243,7 @@ def verify_augment_glyphs(title, known, band, height):
     except (ImportError, OSError):
         return title
 
-    def similarity(text, gaps=()):
+    def similarity(text, gaps=(), *, native=False):
         mask = font.getmask(text, mode="L")
         template = np.asarray(mask, dtype=np.uint8).reshape(mask.size[::-1])
         offsets = [font.getlength(text[:i]) for i in gaps]
@@ -1238,14 +1254,21 @@ def verify_augment_glyphs(title, known, band, height):
                     and cv2.matchTemplate(region, patch, cv2.TM_CCOEFF_NORMED)[0, 0] >= .65)
 
         best = 0.
-        for px in range(round(height * .83), round(height * 1.22)):
-            scale = px / font.size
-            glyphs = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        for px in range(round(height * (.65 if native else .83)), round(height * 1.25) + 1):
+            if native:
+                # 小字的筆畫會隨字級對齊像素，不能只縮小 48px 的字模。
+                actual = font.font_variant(size=px)
+                mask = actual.getmask(text, mode="L")
+                glyphs = np.asarray(mask, dtype=np.uint8).reshape(mask.size[::-1])
+                starts = [round(actual.getlength(text[:i])) for i in gaps]
+            else:
+                scale = px / font.size
+                glyphs = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                starts = [round(off * scale) for off in offsets]
             if glyphs.shape[0] <= band.shape[0] and glyphs.shape[1] <= band.shape[1]:
                 _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(band, glyphs, cv2.TM_CCOEFF_NORMED))
                 # 短字串本身可能完全吻合，單看整行分數會把空白也當成漏字。
                 if offsets:
-                    starts = (round(off * scale) for off in offsets)
                     if score < .75 or not all(matches_char(glyphs[:, i:i + px], x + i, y) for i in starts):
                         continue
                 best = max(best, score)
@@ -1253,9 +1276,19 @@ def verify_augment_glyphs(title, known, band, height):
 
     candidate, gaps = candidates[0]
     score = similarity(candidate, gaps)
-    if score >= .75 and (gaps or score >= similarity(stem) + .06):
-        return candidate + suffix
-    return title
+    threshold = .75
+    if strict:
+        threshold = .95 if len(stem) == 2 else .90
+    if score < threshold or not gaps or strict:
+        score = max(score, similarity(candidate, gaps, native=True))
+    if score < threshold:
+        return title
+    # 漏字時原字串可能只是正確標題的子圖，靠缺字處的筆畫確認。
+    compare_original = not gaps or (strict and len(gaps) == len(stem))
+    if compare_original and score < max(
+            similarity(stem), similarity(stem, native=True)) + .06:
+        return title
+    return candidate + suffix
 
 
 def scan_augment_cards(frame, cards, engine):
@@ -1281,13 +1314,14 @@ def scan_augment_cards(frame, cards, engine):
     return list(zip(crops, rows))
 
 
-def read_augment_card(engine, crop, known, *, rows=None, with_band=False):
+def read_augment_card(engine, crop, known, *, rows=None, with_band=False, original=None):
     """只用卡片上方的標題比對名稱，保留說明供原本的決策流程讀取。"""
     from tft_strategy import clean
 
     if not crop.size:
         return ("", "", None) if with_band else ("", "")
     if rows is None:
+        original = crop
         if crop.shape[1] < 450:
             crop = cv2.resize(crop, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
         rows = read_ocr(engine, crop)
@@ -1298,8 +1332,15 @@ def read_augment_card(engine, crop, known, *, rows=None, with_band=False):
     start, end, height = 0, limit, 0
     words = [s for s, _, _ in lines]
     title_index = None
-    for i, (s, y, h) in enumerate(header):
+
+    def is_title(s):
         if not re.search(r"[\u4e00-\u9fffA-Za-z]", s) or re.fullmatch(r"[Il1|+]+", s):
+            return False
+        # 卡片圖示偶爾被讀成 Q、O 或 GD，不讓它搶走下方真正標題的位置。
+        return not re.fullmatch(r"[A-Za-z]{1,2}", s) or clean(s) in known
+
+    for i, (s, y, h) in enumerate(header):
+        if not is_title(s):
             continue
         title = s
         title_index = i
@@ -1331,26 +1372,33 @@ def read_augment_card(engine, crop, known, *, rows=None, with_band=False):
 
     # 標點常被漏讀，僅還原文字、數字和等級完全相同的唯一名稱。
     def unpunctuated(s):
-        return re.sub(r"[,，、]", "", clean(s))
+        return re.sub(r"[,，、。]", "", clean(s))
 
     plain = unpunctuated(title)
-    matches = [key for key in known if unpunctuated(key) == plain]
+    matches = [key for key in known if plain and unpunctuated(key) == plain]
     if len(matches) == 1:
         title = re.sub(r"i{1,3}$", lambda m: m[0].upper(), matches[0])
         return result()
 
     band = cv2.cvtColor(crop[start:end], cv2.COLOR_BGR2GRAY)
-    title = verify_augment_glyphs(title, known, band, height)
+    # 偵測框在放大後的卡片上，核對小字時回到原始像素，避免插值抹去筆畫。
+    if original is not None and 0 < original.shape[0] < crop.shape[0] and height:
+        scale = original.shape[0] / crop.shape[0]
+        raw = original[int(start * scale):math.ceil(end * scale)]
+        title = verify_augment_glyphs(title, known, cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY), height * scale)
+    if clean(title) not in known:
+        title = verify_augment_glyphs(title, known, band, height)
     if clean(title) in known:
         return result()
 
     band = cv2.resize(band, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
     band = cv2.cvtColor(cv2.normalize(band, None, 0, 255, cv2.NORM_MINMAX), cv2.COLOR_GRAY2BGR)
-    retry = augment_lines(read_ocr(engine, band))
+    retry = [line for line in augment_lines(read_ocr(engine, band)) if is_title(line[0])]
     if retry:
         candidate = retry[0][0]
         if not title and len(candidate) >= 2 and re.search(r"[\u4e00-\u9fff]", candidate):
             title = candidate
+            words.insert(0, title)
             _, y, h = retry[0]
             height = h / 1.6
             start, end = max(0, int((y-1.1*h)/1.6)), min(limit, int((y+1.1*h)/1.6))
@@ -2993,8 +3041,10 @@ def main():
                     known = set(board_plan.guide.augments)
                     known.update(name for _, name in board_plan.guide.global_augments)
                     if not reused_text:
-                        readings = [read_augment_card(ocr_engine, crop, known, rows=rows, with_band=True)
-                                    for crop, rows in aug_rows]
+                        readings = [
+                            read_augment_card(ocr_engine, crop, known, rows=rows, with_band=True,
+                                              original=augment_crop(frame, x, y))
+                            for (crop, rows), (x, y, _) in zip(aug_rows, cards)]
                     aug_read = time.monotonic()
                     card_texts = [(title, full) for title, full, _ in readings]
                     labels = [title for title, _ in card_texts]
