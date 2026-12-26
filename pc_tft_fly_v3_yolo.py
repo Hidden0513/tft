@@ -163,14 +163,14 @@ def read_balance(frame,engine):
     return int(text) if text.isdecimal() and int(text)<=999 else None
 
 
-def shop_visible(frame, engine):
+def shop_visible(frame, engine, *, native=False):
     h, w = frame.shape[:2]
     area = frame[int(.805*h):, int(.145*w):int(.25*w)]
     if not area.size:
         return False
     sc = _ocr_scale(w)
-    labels = {normalize(t) for t, _, p in read_ocr(engine, cv2.resize(area, None, fx=sc, fy=sc,
-                                                        interpolation=cv2.INTER_CUBIC)) if p >= .75}
+    tile = area if native else cv2.resize(area, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+    labels = {normalize(t) for t, _, p in read_ocr(engine, tile) if p >= .75}
     return {"購買經驗值", "重抽"} <= labels
 
 
@@ -885,6 +885,76 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
         verified = current
         reason = "覆核期間畫面變動(" + "、".join(changed) + ")"
     return reason
+
+
+def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_delay):
+    """只觀察一次點擊的結果。回傳成功與否、確認幀、餘額及逐幀原因。中斷時結果為 None。"""
+    if not stage or gold is None or not 0 <= slot < 5:
+        return None, None, None, "缺少原始回合、金幣或格位"
+    h, w = before.shape[:2]
+    left = .250 + .105 * slot
+    title = np.s_[int(.958*h):int(.999*h), int(left*w):int((left+.082)*w)]
+
+    def portrait(frame, i):
+        return frame[int(.865*h):int(.945*h), int((.26+.105*i)*w):int((.34+.105*i)*w)]
+
+    def replaced(frame, i):
+        old, now = portrait(before, i), portrait(frame, i)
+        # 懸停可改變卡圖亮度，圖案仍相同時不可只憑 OCR 空字串認定已清格。
+        return (cv2.absdiff(old, now).mean() >= 10
+                and cv2.matchTemplate(now, old, cv2.TM_CCOEFF_NORMED)[0, 0] < .90)
+
+    trace = []
+    previous = balance = None
+    native_buttons = False
+    for delay in (first_delay, .10, .14, .18):
+        if not guard():
+            return None, None, None, "視窗、控制狀態或期限已變"
+        time.sleep(delay)
+        frame = capture()
+        if frame is None or frame.shape != before.shape or not guard():
+            return None, None, None, "視窗、控制狀態或期限已變"
+        observed = match_stage(frame, engine)
+        if observed and observed != stage:
+            return None, None, None, "回合已變"
+        balance = None
+        visible = bool(observed) and shop_visible(frame, engine, native=native_buttons)
+        if not visible:
+            trace.append("回合未讀到" if not observed else "商店未確認")
+            # 放大圖可能漏字。只在送出後的下一幀切換尺寸，仍須兩個按鈕完整匹配。
+            if observed:
+                native_buttons = not native_buttons
+            previous = None
+            continue
+        if sum(replaced(frame, i) for i in range(5) if i != slot) >= 2:
+            return None, None, None, "其他多格卡圖變動"
+        balance = read_balance(frame, engine)
+        if balance is None:
+            trace.append("金幣未讀到")
+        elif balance >= gold:
+            trace.append(f"未扣金({balance})")
+        elif not replaced(frame, slot):
+            trace.append(f"原卡圖仍在({balance})")
+        else:
+            sc = _ocr_scale(w)
+            tile = cv2.resize(frame[title], None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+            if normalize(extract_ocr_text(engine, tile)):
+                trace.append(f"原格仍有字({balance})")
+            else:
+                trace.append(f"原格空({balance})")
+                card = portrait(frame, slot)
+                if (previous is not None and previous[0] == balance
+                        and cv2.absdiff(previous[1], card).mean() < 6):
+                    if not guard():
+                        return None, None, None, "視窗、控制狀態或期限已變"
+                    return True, frame, balance, "→".join(trace)
+                previous = balance, card
+                continue
+        previous = None
+    # 保留原有失敗防重送。失焦、換回合或商店未確認時不更新棋盤狀態。
+    if not guard():
+        return None, None, None, "視窗、控制狀態或期限已變"
+    return False if visible else None, None, balance, "→".join(trace)
 
 
 def level_button_visible(frame, engine, *, native=False):
@@ -3047,6 +3117,26 @@ def main():
                           f"覆核={now-start:.2f}s dt={now-last_hud:.2f}s 結果={reason}")
                     return reason == "通過"
 
+                def confirm_purchase_result(source, code, first_delay):
+                    slot = int(code[-1]) - 1
+                    start = time.monotonic()
+                    ok, after, balance, reason = verify_shop_result(
+                        source, slot, gold, stage, ocr_engine, capture_shop, buy_guard, first_delay)
+                    if ok:
+                        board_plan.bought(canonical(source), canonical(after), shop_names[slot])
+                        if last_shop_hits[slot] > 0.5 or shop_names[slot] in board_plan.targets:
+                            pop.active_fly.guide_hits += 1
+                    elif ok is False:
+                        if live_bridge is not None:
+                            live_bridge.failed_shop_slots.add(slot)
+                        if board_plan.capacity >= 9 or board_plan.blocked:
+                            board_plan.merge_failed.add(shop_names[slot])
+                        board_plan.blocked = True
+                        board_plan.free_reads = 0
+                    print(f"[驗證] {code} 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity} "
+                          f"回合={stage} 目標={shop_names[slot]!r} 耗時={time.monotonic()-start:.2f}s 結果={reason}")
+                    return ok
+
                 def confirm_level(source):
                     start = time.monotonic()
                     reason = (verify_level_target(source, stage, gold, ocr_engine, capture_shop, buy_deadline)
@@ -3397,27 +3487,18 @@ def main():
                                 if not confirm_reroll(recent_b):
                                     break
                                 continue
+                            if burst_buy_checked:
+                                if not confirm_purchase_result(cur_raw, b_code, .16):
+                                    break
+                                continue
                             time.sleep(.16)
                             if stopped.is_set() or interrupted.is_set() or client_bounds(hwnd) != region:
                                 break
                             after_b = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
                             if match_stage(after_b, ocr_engine) != stage or not shop_visible(after_b, ocr_engine):
                                 break
-                            names_after, _, bal_after = parse_shop_and_hud(after_b, ocr_engine, None, None)
+                            _, _, bal_after = parse_shop_and_hud(after_b, ocr_engine, None, None)
                             ok_b = bal_after is not None and gold is not None and bal_after < gold
-                            if b_code.startswith("SHOP_"):
-                                slot_i = int(b_code[-1]) - 1
-                                ok_b = ok_b and not names_after[slot_i]
-                                if ok_b:
-                                    board_plan.bought(canonical(cur_raw), canonical(after_b), shop_names[slot_i])
-                                    if last_shop_hits[slot_i] > 0.5 or shop_names[slot_i] in board_plan.targets:
-                                        pop.active_fly.guide_hits += 1
-                                else:
-                                    live_bridge.failed_shop_slots.add(slot_i)
-                                    if board_plan.capacity >= 9 or board_plan.blocked:
-                                        board_plan.merge_failed.add(shop_names[slot_i])
-                                    board_plan.blocked = True
-                                    board_plan.free_reads = 0
                             print(f"[驗證] {b_code} 畫面符合={ok_b} 金幣={gold}→{bal_after} 候補={board_plan.capacity}")
                             if not ok_b:
                                 break
@@ -3562,6 +3643,9 @@ def main():
                         if act_code == "D_REROLL":
                             confirm_reroll(recent)
                             continue
+                        if act_code.startswith("SHOP_"):
+                            confirm_purchase_result(frame, act_code, .35)
+                            continue
                         time.sleep(.20 if act_code == "F_LEVEL" else .35)
                         if not stopped.is_set() and not interrupted.is_set() and client_bounds(hwnd)==region:
                             after = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
@@ -3569,22 +3653,8 @@ def main():
                                 if act_code=="AUGMENT":
                                     print(f"[海克斯] 選擇後商店恢復={shop_visible(after,ocr_engine)}")
                                 elif shop_visible(after,ocr_engine):
-                                    names,_,balance = parse_shop_and_hud(after,ocr_engine,None,None)
+                                    _,_,balance = parse_shop_and_hud(after,ocr_engine,None,None)
                                     ok = balance is not None and gold is not None and balance<gold
-                                    if act_code.startswith("SHOP_"):
-                                        slot = int(act_code[-1])-1
-                                        ok = ok and not names[slot]
-                                        if ok:
-                                            board_plan.bought(canonical(frame),canonical(after),shop_names[slot])
-                                            if last_shop_hits[slot] > 0.5 or shop_names[slot] in board_plan.targets:
-                                                pop.active_fly.guide_hits += 1
-                                        else:
-                                            if live_bridge is not None:
-                                                live_bridge.failed_shop_slots.add(slot)
-                                            if board_plan.capacity >= 9 or board_plan.blocked:
-                                                board_plan.merge_failed.add(shop_names[slot])
-                                            board_plan.blocked = True
-                                            board_plan.free_reads = 0
                                     print(f"[驗證] {act_code} 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity}")
                         continue
                     time.sleep(.65)
