@@ -974,16 +974,40 @@ def augment_lines(rows):
     return result
 
 
+def missing_augment_char(short, full):
+    """只接受少一個漢字的情形，不補數字、等級或加號。"""
+    if len(short) < 3 or len(full) != len(short) + 1:
+        return None
+    for i, ch in enumerate(full):
+        if "\u4e00" <= ch <= "\u9fff" and full[:i] + full[i+1:] == short:
+            return i
+    return None
+
+
 def verify_augment_glyphs(title, known, band, height):
-    """僅在候選唯一且字形比 OCR 原文更吻合時校正。不得更動等級或加號。"""
-    parts = re.fullmatch(r"([\u4e00-\u9fff]{4,})(I{1,3}|\+{1,2})?", title)
+    """候選唯一時以畫面覆核，補字還須單獨確認缺字位置的字形。"""
+    parts = re.fullmatch(r"([\u4e00-\u9fff0-9,，、]{2,})(I{1,3}|\+{1,2})?", title)
     if not parts or height < 10:
         return title
     stem, suffix = parts[1], parts[2] or ""
-    candidates = [key[:len(stem)] for key in known
-                  if key[len(stem):] == suffix.lower() and len(key) == len(title)
-                  and re.fullmatch(r"[\u4e00-\u9fff]+", key[:len(stem)])
-                  and 1 <= sum(a != b for a, b in zip(stem, key)) <= 2]
+    candidates = []
+    for key in known:
+        if not key.endswith(suffix.lower()):
+            continue
+        candidate = key.removesuffix(suffix.lower())
+        if not re.fullmatch(r"[\u4e00-\u9fff0-9,，、]+", candidate):
+            continue
+        missing = missing_augment_char(stem, candidate)
+        if missing is not None:
+            candidates.append((candidate, (missing,)))
+        elif candidate[1:-1] == stem and re.fullmatch(r"[\u4e00-\u9fff]+", candidate):
+            # OCR 有時只讀到中間幾個字，首尾必須都能在畫面找到。
+            candidates.append((candidate, (0, len(candidate) - 1)))
+        elif (
+            len(candidate) == len(stem) >= 4 and stem.isalpha() and candidate.isalpha()
+            and 1 <= sum(a != b for a, b in zip(stem, candidate)) <= 2
+        ):
+            candidates.append((candidate, ()))
     if len(candidates) != 1:
         return title
     try:
@@ -992,20 +1016,34 @@ def verify_augment_glyphs(title, known, band, height):
     except (ImportError, OSError):
         return title
 
-    def similarity(text):
+    def similarity(text, gaps=()):
         mask = font.getmask(text, mode="L")
         template = np.asarray(mask, dtype=np.uint8).reshape(mask.size[::-1])
+        offsets = [font.getlength(text[:i]) for i in gaps]
+
+        def matches_char(patch, x, y):
+            region = band[y:y + patch.shape[0], x:x + patch.shape[1]]
+            return (patch.size and patch.std() >= 1
+                    and cv2.matchTemplate(region, patch, cv2.TM_CCOEFF_NORMED)[0, 0] >= .65)
+
         best = 0.
         for px in range(round(height * .83), round(height * 1.22)):
             scale = px / font.size
             glyphs = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
             if glyphs.shape[0] <= band.shape[0] and glyphs.shape[1] <= band.shape[1]:
-                best = max(best, float(cv2.matchTemplate(band, glyphs, cv2.TM_CCOEFF_NORMED).max()))
+                _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(band, glyphs, cv2.TM_CCOEFF_NORMED))
+                # 短字串本身可能完全吻合，單看整行分數會把空白也當成漏字。
+                if offsets:
+                    starts = (round(off * scale) for off in offsets)
+                    if score < .75 or not all(matches_char(glyphs[:, i:i + px], x + i, y) for i in starts):
+                        continue
+                best = max(best, score)
         return best
 
-    score = similarity(candidates[0])
-    if score >= .75 and score >= similarity(stem) + .06:
-        return candidates[0] + suffix
+    candidate, gaps = candidates[0]
+    score = similarity(candidate, gaps)
+    if score >= .75 and (gaps or score >= similarity(stem) + .06):
+        return candidate + suffix
     return title
 
 
@@ -1050,6 +1088,17 @@ def read_augment_card(engine, crop, known):
     # 未命中時只檢查標題區，不讀取候選的攻略分數。
     if clean(title) in known or end <= start:
         return result()
+
+    # 標點常被漏讀，僅還原文字、數字和等級完全相同的唯一名稱。
+    def unpunctuated(s):
+        return re.sub(r"[,，、]", "", clean(s))
+
+    plain = unpunctuated(title)
+    matches = [key for key in known if unpunctuated(key) == plain]
+    if len(matches) == 1:
+        title = re.sub(r"i{1,3}$", lambda m: m[0].upper(), matches[0])
+        return result()
+
     band = cv2.cvtColor(crop[start:end], cv2.COLOR_BGR2GRAY)
     title = verify_augment_glyphs(title, known, band, height)
     if clean(title) in known:
@@ -1062,10 +1111,14 @@ def read_augment_card(engine, crop, known):
         candidate = retry[0][0]
         if not title and len(candidate) >= 2 and re.search(r"[\u4e00-\u9fff]", candidate):
             title = candidate
-        elif title and clean(candidate) in known and len(candidate) == len(title):
-            # 不以另一段文字覆蓋未收錄的卡名，也不可在補讀時變更等級。
-            if (re.search(r"[I+]*$", candidate)[0] == re.search(r"[I+]*$", title)[0]
-                    and sum(a != b for a, b in zip(candidate, title)) == 1):
+        elif title and clean(candidate) in known:
+            # 補讀必須實際讀到完整名稱，只允許補一個漢字或校正一個形近字。
+            if re.search(r"[I+]*$", candidate)[0] != re.search(r"[I+]*$", title)[0]:
+                return result()
+            if missing_augment_char(title, candidate) is not None or (
+                len(candidate) == len(title) and re.findall(r"\d+", candidate) == re.findall(r"\d+", title)
+                and sum(a != b for a, b in zip(candidate, title)) == 1
+            ):
                 title = candidate
     return result()
 
