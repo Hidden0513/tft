@@ -787,6 +787,8 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=T
 
 def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expires):
     """只驗指揮官指定的格子。短暫遮擋可補看一次，不重送、不改買其他格。"""
+    if not stage:
+        return "缺少原始回合"
     if not name or gold is None or not 0 <= slot < 5:
         return "缺少原始牌名或金幣"
     h, w = before.shape[:2]
@@ -803,6 +805,30 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
         return (x.std() > 5 and y.std() > 5 and abs(x.mean()-y.mean()) < 42
                 and cv2.matchTemplate(x, y, cv2.TM_CCOEFF_NORMED)[0, 0] >= .94)
 
+    def hud_stable(a, b, roi):
+        # 數字只變一筆也可能改變金額或回合，不能只看整塊平均差。
+        x, y = a[roi], b[roi]
+        diff = cv2.absdiff(x, y)
+        peak = diff.max()
+        if peak <= 3:
+            return True
+        mean = diff.mean()
+        if mean < 2 and (peak < 12 or (roi is buttons and np.count_nonzero(diff >= 12) <= diff.size * .001)):
+            return True
+        # 深色底板可有亮度波動，但兩幀任一側的亮字都必須保留。
+        # 逐個按鈕檢查，避免把單個按鈕消失當作背景。
+        if mean >= 10 or peak >= 48:
+            return False
+        bright = cv2.max(cv2.cvtColor(x, cv2.COLOR_BGR2GRAY),
+                         cv2.cvtColor(y, cv2.COLOR_BGR2GRAY)) >= 140
+        if roi is buttons:
+            split = int(.935*h) - int(.805*h)
+            if not bright[:split].any() or not bright[split:].any():
+                return False
+        return bright.mean() >= .01 and diff[bright].max() < 12
+
+    hud = (("回合", round_roi), ("金幣", coins), ("商店按鈕", buttons))
+    verified = before
     for attempt in range(2):
         if attempt:
             time.sleep(.08)
@@ -814,17 +840,17 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
         if not similar(before, current, portrait):
             reason = "目標格卡圖不符"
             continue
-        if not np.array_equal(before[round_roi], current[round_roi]):
+        if not hud_stable(verified, current, round_roi):
             observed = match_stage(current, engine)
             if observed and observed != stage:
                 return "回合已變"
             if not observed:
                 reason = "回合未讀到"
                 continue
-        if not np.array_equal(before[buttons], current[buttons]) and not shop_visible(current, engine):
+        if not hud_stable(verified, current, buttons) and not shop_visible(current, engine):
             reason = "商店未確認"
             continue
-        if not np.array_equal(before[coins], current[coins]):
+        if not hud_stable(verified, current, coins):
             balance = read_balance(current, engine)
             if balance is None:
                 reason = "金幣未讀到"
@@ -843,10 +869,16 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
             return "畫面已過期"
         if final is None or final.shape != before.shape:
             return "視窗或控制狀態已變"
-        if (similar(before, final, portrait) and similar(current, final, title)
-                and all(cv2.absdiff(current[r], final[r]).mean() < 2 for r in (round_roi, coins, buttons))):
+        changed = [label for label, roi in hud if not hud_stable(current, final, roi)]
+        if not similar(before, final, portrait):
+            changed.append("卡圖")
+        if not similar(current, final, title):
+            changed.append("牌名")
+        if not changed:
             return "通過"
-        reason = "覆核期間畫面變動"
+        # 補看時沿用已核對的 HUD，避免對同一變化重跑 OCR。卡圖仍以決策幀為準。
+        verified = current
+        reason = "覆核期間畫面變動(" + "、".join(changed) + ")"
     return reason
 
 
