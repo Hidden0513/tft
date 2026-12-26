@@ -742,7 +742,7 @@ def push_flylock(action_code: str, action_label: str, neural_24: list, hp, gold,
     threading.Thread(target=_send, daemon=True).start()
 
 
-def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold):
+def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=True):
     h, w = frame_bgr.shape[:2]
     shop_names = [""] * 5
 
@@ -753,12 +753,13 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold):
         return cv2.resize(area, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
 
     # 現有 1280×720 原始圖是等比例縮放自 2K；文字位於每格底端。
-    for i in range(5):
-        left = 0.250 + 0.105 * i
-        shop_names[i] = normalize(extract_ocr_text(ocr_engine, crop(left, 0.958, left + 0.082, 0.999)))
-
-    gold_text = extract_ocr_text(ocr_engine, crop(0.493, 0.812, 0.519, 0.851)).strip()
-    gold = int(gold_text) if gold_text.isdecimal() and int(gold_text) <= 999 else prev_gold
+    gold = prev_gold
+    if read_shop:
+        for i in range(5):
+            left = 0.250 + 0.105 * i
+            shop_names[i] = normalize(extract_ocr_text(ocr_engine, crop(left, 0.958, left + 0.082, 0.999)))
+        gold_text = extract_ocr_text(ocr_engine, crop(0.493, 0.812, 0.519, 0.851)).strip()
+        gold = int(gold_text) if gold_text.isdecimal() and int(gold_text) <= 999 else prev_gold
 
     # 自身血量徽章會隨排行榜位置改變，但比對手的數字更靠左、字體更大。
     hp_area = crop(0.925, 0.145, 0.954, 0.765)
@@ -1088,15 +1089,40 @@ def verify_augment_glyphs(title, known, band, height):
     return title
 
 
-def read_augment_card(engine, crop, known):
+def scan_augment_cards(frame, cards, engine):
+    """把同一幀的候選卡合成一次 OCR，切回各自的座標，探測與讀牌共用結果。"""
+    crops = [augment_crop(frame, x, y) for x, y, _ in cards]
+    if not crops or not any(c.size for c in crops):
+        return [(c, []) for c in crops]
+    crops = [cv2.resize(c, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+             if c.size and c.shape[1] < 450 else c for c in crops]
+    stride = max(c.shape[1] for c in crops) + 32
+    sheet = np.zeros((max(c.shape[0] for c in crops), stride * len(crops), 3), dtype=np.uint8)
+    rows = [[] for _ in crops]
+    for i, crop in enumerate(crops):
+        sheet[:crop.shape[0], i*stride:i*stride+crop.shape[1]] = crop
+    for text, box, prob in read_ocr(engine, sheet):
+        points = np.asarray(box, dtype=np.float32).reshape(-1, 2)
+        index = int(points[:, 0].mean() // stride)
+        if not 0 <= index < len(crops):
+            continue
+        local = points - (index * stride, 0)
+        if local[:, 0].min() >= -4 and local[:, 0].max() <= crops[index].shape[1] + 4:
+            rows[index].append((text, local, prob))
+    return list(zip(crops, rows))
+
+
+def read_augment_card(engine, crop, known, *, rows=None, with_band=False):
     """只用卡片上方的標題比對名稱，保留說明供原本的決策流程讀取。"""
     from tft_strategy import clean
 
     if not crop.size:
-        return "", ""
-    if crop.shape[1] < 450:
-        crop = cv2.resize(crop, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
-    lines = augment_lines(read_ocr(engine, crop))
+        return ("", "", None) if with_band else ("", "")
+    if rows is None:
+        if crop.shape[1] < 450:
+            crop = cv2.resize(crop, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+        rows = read_ocr(engine, crop)
+    lines = augment_lines(rows)
     limit = int(crop.shape[0] * .70)
     header = [(s, y, h) for s, y, h in lines if y < limit]
     title = ""
@@ -1124,7 +1150,11 @@ def read_augment_card(engine, crop, known):
     def result():
         if title_index is not None:
             words[title_index] = title
-        return title, " ".join(w for w in words if w) or title
+        text = title, " ".join(w for w in words if w) or title
+        if not with_band:
+            return text
+        area = (start / crop.shape[0], end / crop.shape[0]) if height else None
+        return (*text, area)
 
     # 未命中時只檢查標題區，不讀取候選的攻略分數。
     if clean(title) in known or end <= start:
@@ -1152,6 +1182,9 @@ def read_augment_card(engine, crop, known):
         candidate = retry[0][0]
         if not title and len(candidate) >= 2 and re.search(r"[\u4e00-\u9fff]", candidate):
             title = candidate
+            _, y, h = retry[0]
+            height = h / 1.6
+            start, end = max(0, int((y-1.1*h)/1.6)), min(limit, int((y+1.1*h)/1.6))
         elif title and clean(candidate) in known:
             # 補讀必須實際讀到完整名稱，只允許補一個漢字或校正一個形近字。
             if re.search(r"[I+]*$", candidate)[0] != re.search(r"[I+]*$", title)[0]:
@@ -1162,6 +1195,89 @@ def read_augment_card(engine, crop, known):
             ):
                 title = candidate
     return result()
+
+
+def same_augment_title(before, after, card, band):
+    """以原卡標題的亮字筆畫比對同一位置，容許少量動畫位移和背景亮度變化。"""
+    if band is None or before.shape != after.shape:
+        return False
+    x, y, _ = card
+    old, new = (augment_crop(img, x, y) for img in (before, after))
+    h, w = old.shape[:2]
+    top, bottom = round(band[0]*h), round(band[1]*h)
+    pad = max(2, round(w * .012))
+    if bottom - top < 8 or w < 8 * pad:
+        return False
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2*pad+1, 2*pad+1))
+
+    def strokes(crop):
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        bright = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+        return cv2.threshold(bright, 32, 255, cv2.THRESH_TOZERO)[1]
+
+    ref = strokes(old)[top:bottom, 3*pad:-3*pad]
+    if np.count_nonzero(ref) < max(24, ref.size * .01):
+        return False
+    search = strokes(new)[max(0, top-pad):bottom+pad, 2*pad:-2*pad]
+    return cv2.matchTemplate(search, ref, cv2.TM_CCORR_NORMED).max() >= .91
+
+
+def retry_augment_text(cache, frame, stage, cards):
+    """慢讀逾時後僅供下一幀重用文字。三張卡位與標題都要重新確認，不沿用決策。"""
+    if cache is None or len(cards) != 3:
+        return None
+    old_frame, old_stage, old_cards, readings = cache
+    if stage != old_stage or len(old_cards) != len(cards):
+        return None
+    for card, old, (title, _, band) in zip(cards, old_cards, readings):
+        if not title or abs(card[0]-old[0]) > .01 or abs(card[1]-old[1]) > .01:
+            return None
+        if not same_augment_title(old_frame, frame, old, band):
+            return None
+    return readings
+
+
+def verify_augment_target(before, card, band, stage, engine, capture, expires):
+    """僅重看畫面，不能以等待時間取代卡片身分。回傳原因供送出紀錄使用。"""
+    if band is None:
+        return "無標題定位"
+    h, w = before.shape[:2]
+    stage_roi = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
+    shop_roi = np.s_[int(.805*h):, int(.145*w):int(.25*w)]
+    for attempt in range(2):
+        if attempt:
+            time.sleep(.08)
+        if time.monotonic() >= expires:
+            return "畫面已過期"
+        recent = capture()
+        if recent is None:
+            return "視窗或控制狀態已變"
+        if not same_augment_title(before, recent, card, band):
+            reason = "所選卡標題不符"
+            continue
+        # 原圖已確認回合與商店，像素完全一致才沿用該區的 OCR。
+        if not np.array_equal(before[shop_roi], recent[shop_roi]) and shop_visible(recent, engine):
+            return "商店已開啟"
+        observed = stage if np.array_equal(before[stage_roi], recent[stage_roi]) else match_stage(recent, engine)
+        if observed and observed != stage:
+            return "回合已變"
+        if not observed:
+            reason = "回合未讀到"
+            continue
+        # OCR 也可能耗時，送出前再以新截圖確認相同標題仍在。
+        final = capture()
+        if time.monotonic() >= expires:
+            return "畫面已過期"
+        if final is None:
+            return "視窗或控制狀態已變"
+        if not same_augment_title(before, final, card, band):
+            reason = "驗證期間換牌"
+            continue
+        if any(cv2.absdiff(recent[roi], final[roi]).mean() > 6 for roi in (stage_roi, shop_roi)):
+            reason = "驗證期間回合或商店畫面變動"
+            continue
+        return "通過"
+    return reason
 
 
 def score_augment_card(
@@ -1447,13 +1563,13 @@ def main():
     trial = ["SHOP", "F_LEVEL"] if args.test_match else []
     deadline = time.monotonic() + 60
     previous_stage = None
+    augment_retry = None
     resumed_stage = None
     carousel_heading = None
     last_carousel = 0.
     carousel_zero_streak = 0
     carousel_fail_since = None
     carousel_contact_at = None
-    augment_seen_at = None
     playing = bool(args.play_match)
     used = []
     last_hud = time.monotonic()
@@ -1519,6 +1635,7 @@ def main():
 
         while True:
             t0 = time.time()
+            previous_augment, augment_retry = augment_retry, None
 
             # 快捷鍵偵測
             if quit_requested.is_set() or dashboard_stop_requested() or key_pressed_once(VK_F9, key_state):
@@ -1633,6 +1750,7 @@ def main():
                     bounds = client_bounds(hwnd)
                     if bounds:
                         last_capture_region = bounds
+                    observed_at = time.monotonic()
                     observation = observe_client(sct, hwnd, ocr_engine, queue_mode=queue_mode,
                                                  after_result=bool(session and session.after_result))
                     if observation is None:
@@ -1737,7 +1855,6 @@ def main():
                         carousel_zero_streak = 0
                         carousel_fail_since = None
                         carousel_contact_at = None
-                        augment_seen_at = None
                         if playing:
                             orb_tries.clear()
                             board_plan.merge_failed.clear()
@@ -2461,7 +2578,12 @@ def main():
             previous_hp = hp
             refresh_shop = bool(stage) or step_count % 2 == 0 or pending_guide_buy is not None
             if refresh_shop:
-                shop_names, hp, gold = parse_shop_and_hud(frame, ocr_engine, hp, None if stage else gold)
+                # 選卡時商店被遮住，保留血量讀取，省去五格商店和金幣的無效 OCR。
+                augment_screen = (playing and stage and not shop_open and
+                                  (stage in ("2-1", "3-2", "4-2") or dets["augment_card"]))
+                shop_names, hp, gold = parse_shop_and_hud(
+                    frame, ocr_engine, hp, None if stage else gold, read_shop=not augment_screen,
+                )
             if stage:
                 if shop_open and playing:
                     dets["augment_card"] = []
@@ -2581,34 +2703,37 @@ def main():
                         board_plan.guide.choose(live_bridge.think_engine.top_routes[0].name)
                 elif meta_guard.locked_idx is not None:
                     board_plan.guide.choose(meta_guard.comps[meta_guard.locked_idx]["name"])
-                if (
+                aug_start = time.monotonic()
+                probe_aug = (
                     not valid[ACT_IDX["AUGMENT"]]
                     and not shop_open
                     and stage in ("2-1", "3-2", "4-2")
                     and used.count("AUGMENT") < 2
-                    and not shop_visible(frame, ocr_engine)
-                ):
-                    probe_cards = [(0.278, 0.49, 0.85), (0.500, 0.49, 0.85), (0.722, 0.49, 0.85)]
-                    hits_aug = 0
-                    for pcx, pcy, _ in probe_cards:
-                        pcrop = augment_crop(frame, pcx, pcy)
-                        if pcrop.size:
-                            pwords = [normalize_augment_ocr(t) for t, _, p in read_ocr(ocr_engine, pcrop) if p > .42]
-                            if any(len(w) >= 2 for w in pwords):
-                                hits_aug += 1
-                    if hits_aug >= 2:
-                        dets["augment_card"] = probe_cards
+                )
+                if probe_aug or valid[ACT_IDX["AUGMENT"]]:
+                    cards = ([(0.278, 0.49, 0.85), (0.500, 0.49, 0.85), (0.722, 0.49, 0.85)]
+                             if probe_aug else sorted(dets["augment_card"], key=lambda b: b[0]))
+                    readings = retry_augment_text(previous_augment, frame, stage, cards)
+                    reused_text = readings is not None
+                    if not reused_text:
+                        aug_rows = scan_augment_cards(frame, cards, ocr_engine)
+                    if probe_aug and (reused_text or sum(
+                        any(p > .42 and len(normalize_augment_ocr(t)) >= 2 for t, _, p in rows)
+                        for _, rows in aug_rows
+                    ) >= 2):
+                        dets["augment_card"] = cards
                         valid[:] = 0
                         valid[ACT_IDX["AUGMENT"]] = 1
                 if valid[ACT_IDX["AUGMENT"]]:
-                    if augment_seen_at is None:
-                        augment_seen_at = time.monotonic()
-                    cards = sorted(dets["augment_card"], key=lambda b: b[0])
+                    aug_scanned = time.monotonic()
                     from tft_strategy import clean as clean_aug
                     known = set(board_plan.guide.augments)
                     known.update(name for _, name in board_plan.guide.global_augments)
-                    card_texts = [read_augment_card(ocr_engine, augment_crop(frame, cx, cy), known)
-                                  for cx, cy, _ in cards]
+                    if not reused_text:
+                        readings = [read_augment_card(ocr_engine, crop, known, rows=rows, with_band=True)
+                                    for crop, rows in aug_rows]
+                    aug_read = time.monotonic()
+                    card_texts = [(title, full) for title, full, _ in readings]
                     labels = [title for title, _ in card_texts]
                     missing_titles = [i + 1 for i, title in enumerate(labels) if not title]
                     unmatched = {i + 1: title for i, title in enumerate(labels) if title and clean_aug(title) not in known}
@@ -2626,27 +2751,53 @@ def main():
                         rerolled_slots=rerolled_set,
                         board_traits=active_traits,
                     )
-                    if (
-                        aug_mode == "REROLL"
-                        and len(cards) >= 2
-                        and aug_idx < len(cards)
-                        and not stopped.is_set()
-                        and not interrupted.is_set()
-                        and client_bounds(hwnd) == region
-                    ):
-                        rx_n, ry_n, _ = cards[aug_idx]
+                    aug_decided = time.monotonic()
+                    if aug_mode == "WAIT" or not 0 <= aug_idx < len(cards):
+                        continue
+                    selected_card = cards[aug_idx]
+                    title_band = readings[aug_idx][2]
+                    augment_deadline = min(stop_at, observed_at + 25)
+
+                    def augment_safe():
+                        return (time.monotonic() < augment_deadline and not stopped.is_set()
+                                and not interrupted.is_set() and client_bounds(hwnd) == region)
+
+                    def capture_augment():
+                        if not augment_safe():
+                            return None
+                        return cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
+
+                    def confirm_augment():
+                        nonlocal augment_retry
+                        started = time.monotonic()
+                        reason = verify_augment_target(frame, selected_card, title_band, stage,
+                                                       ocr_engine, capture_augment, augment_deadline)
+                        now = time.monotonic()
+                        if reason == "畫面已過期" and not reused_text and now < stop_at:
+                            augment_retry = (frame, stage, cards, readings)
+                        print(f"[海克斯覆核] {stage} {aug_mode} 第{aug_idx+1}格 首讀={aug_scanned-aug_start:.2f}s "
+                              f"補讀={aug_read-aug_scanned:.2f}s 決策={aug_decided-aug_read:.2f}s "
+                              f"覆核={now-started:.2f}s 畫面年齡={now-observed_at:.2f}s "
+                              f"沿用文字={reused_text} 結果={reason}")
+                        return reason == "通過"
+
+                    if aug_mode == "REROLL":
+                        if len(cards) < 2 or not confirm_augment():
+                            continue
+                        rx_n, ry_n, _ = selected_card
                         btn_x = mon_left + int(rx_n * scr_w)
                         btn_y = mon_top + int(min(0.835, max(0.775, ry_n + 0.305)) * scr_h)
-                        used.append(f"AUG_REROLL_{aug_idx}")
-                        if move_and_click(btn_x, btn_y, guard=lambda: client_bounds(hwnd) == region and not interrupted.is_set() and not stopped.is_set()):
+                        if move_and_click(btn_x, btn_y, guard=augment_safe):
+                            used.append(f"AUG_REROLL_{aug_idx}")
                             print(f"[海克斯] 單格重抽第 {aug_idx + 1} 格({stage}) 原卡={labels[aug_idx]!r} 分數={aug_scores[aug_idx]:.1f} 點擊=({btn_x - mon_left},{btn_y - mon_top})")
                             time.sleep(.55)
-                            continue
-                    if cards and 0 <= aug_idx < len(cards):
-                        dets["augment_card"] = [cards[aug_idx]]
-                        valid[:] = 0
-                        valid[ACT_IDX["AUGMENT"]] = 1
-                        print(f"[海克斯] 評分決策({stage}) 候選={labels} 分數={[round(s, 1) for s in aug_scores]} -> 秒選第 {aug_idx + 1} 格 {labels[aug_idx]!r}")
+                        else:
+                            print(f"[海克斯] {stage} 重抽未送出，重新辨識")
+                        continue
+                    dets["augment_card"] = [selected_card]
+                    valid[:] = 0
+                    valid[ACT_IDX["AUGMENT"]] = 1
+                    print(f"[海克斯] 評分決策({stage}) 候選={labels} 分數={[round(s, 1) for s in aug_scores]} -> 秒選第 {aug_idx + 1} 格 {labels[aug_idx]!r}")
                 if shop_open:
                     if live_bridge is not None and live_bridge.think_mode:
                         _core_kws, _flex_kws = live_bridge.think_engine.dynamic_target_sets()
@@ -3001,18 +3152,7 @@ def main():
                                 mapped_now = board_plan.shop(current_names)
                                 stable = bool(shop_names[slot_chk]) and mapped_now[slot_chk] == shop_names[slot_chk]
                 if playing and act_code=="AUGMENT":
-                    stable = False
-                    if not shop_open and not shop_visible(recent,ocr_engine):
-                        st_aug = match_stage(recent, ocr_engine)
-                        if st_aug in (stage, None):
-                            aug = cv2.resize(recent,(512,512),interpolation=cv2.INTER_AREA)
-                            check = yolo.predict(aug,imgsz=640,conf=.26,device=device,verbose=False)[0]
-                            cards = [b.xywh[0].tolist() for b in check.boxes if check.names[int(b.cls[0])]=="augment_card"]
-                            cx,cy,_ = max(dets["augment_card"],key=lambda b:b[2])
-                            stable = any(abs(x/512-cx)<.065 and abs(y/512-cy)<.085 for x,y,_,_ in cards)
-                            if not stable and augment_seen_at is not None and (time.monotonic() - augment_seen_at) >= 0.35:
-                                # 海克斯畫面已持續超過 1.2 秒且商店未開啟，放行點擊避免被動畫光效卡過倒數
-                                stable = True
+                    stable = not shop_open and confirm_augment()
                 if stable and time.monotonic() < (min(stop_at, last_hud+25) if playing else deadline) and tft_window_foreground(mon) == "tft":
                     if key_pressed_once(VK_F9, key_state):
                         break
@@ -3033,7 +3173,8 @@ def main():
                         trial.clear()
                         continue
                     sent = execute_action(act_code, dets, mon_left, mon_top, scr_w, scr_h,
-                                          guard=lambda: client_bounds(hwnd)==region and not interrupted.is_set() and not stopped.is_set())
+                                          guard=augment_safe if playing and act_code == "AUGMENT" else
+                                          lambda: client_bounds(hwnd)==region and not interrupted.is_set() and not stopped.is_set())
                     if not sent:
                         print(f"[輸入] {stage} {act_code} 未完成，等待重新辨識")
                         time.sleep(.6)
