@@ -851,8 +851,8 @@ class BoardPlan:
             return False
         return None
 
-    def verify_bench_frames(self, plan, before, frames):
-        """比對同一次上棋的前後畫面。只在來源騰空、落點新增血條時轉移棋名。"""
+    def verify_bench_frames(self, plan, before, frames, *, inspect_slot=None, current=None):
+        """同一次拖曳先核對血條。落點偏移或滿席補位時，另以詳情確認身分。"""
         _, (sx, _), (tx, ty), count = plan
         slot = bench_slot(sx)
         original, bench = roster(before)
@@ -860,40 +860,74 @@ class BoardPlan:
         if len(original) != count or slot not in slots or len(slots) != len(bench):
             return None
         remaining = slots - {slot}
+        keys = [k for k in self.known if bench_slot(k) == slot]
+        names = {self.known[k] for k in keys}
+        name = names.pop() if len(names) == 1 else None
+
+        def observe_drop(frame):
+            board, bench = roster(frame)
+            visible = {bench_slot(x) for x, _ in bench}
+            if len(visible) != len(bench):
+                return "unstable", None, None
+            matched = {self.same_tile(pos, board) for pos in original}
+            intact = None not in matched and len(matched) == count
+            if len(board) == count and intact and visible == slots:
+                return "unchanged", None, None
+            refill = len(slots) == 9 and visible == slots
+            if len(board) != count + 1 or (visible != remaining and not refill):
+                return "unstable", None, None
+            # 只考慮落點附近唯一的新血條。不可把既有棋子或遠處新增的血條當成目標。
+            added = [(x, y) for x, y in board if abs(x - tx) < 85 and abs(y + 48 - ty) < 55
+                     and not any(abs(x-u) < 30 and abs(y-v) < 32 for u, v in original)]
+            if len(added) != 1:
+                return "unstable", None, None
+            pos = added[0]
+            source = next((p for p in bench if bench_slot(p[0]) == slot), None)
+            strict = intact and not refill and abs(pos[0] - tx) < 70
+            return ("placed" if strict else "check_name"), pos, source
+
+        def commit(pos, replacement=None):
+            for k in keys:
+                self.known.pop(k, None)
+            if name:
+                self.roles[pos] = name
+            if replacement:
+                self.known[replacement[0]] = replacement[1]
+            self.bench_failed_slots.discard(slot)
+            self.capacity = len(remaining) + int(replacement is not None)
+            return True
 
         previous = None
         unchanged = 0
+        stable = False
         for frame in frames:
             if frame is None:
                 return None
-            board, bench = roster(frame)
-            visible = {bench_slot(x) for x, _ in bench}
-            # 先找回原本在場的每一隻，避免把原有棋子的血條當成上棋成功。
-            matched = {self.same_tile(pos, board) for pos in original}
-            if None in matched or len(matched) != count or len(visible) != len(bench):
-                previous = None
-                unchanged = 0
-                continue
-            added = [pos for pos in board if pos not in matched]
-            unchanged = unchanged + 1 if not added and visible == slots else 0
-            if len(added) != 1 or visible != remaining:
-                previous = None
-                continue
-            x, y = added[0]
-            if abs(x - tx) >= 70 or abs(y + 48 - ty) >= 55:
-                previous = None
-                continue
-            if previous is not None and self.same_tile(previous, added):
-                # 同一格的 x 座標可能漂移。若快取有衝突，留給辨識流程重新讀名。
-                names = set()
-                for k in [k for k in self.known if bench_slot(k) == slot]:
-                    names.add(self.known.pop(k))
-                if len(names) == 1 and all(names):
-                    self.roles[(x, y)] = names.pop()
-                self.bench_failed_slots.discard(slot)
-                self.capacity = len(bench)
-                return True
-            previous = (x, y)
+            status, pos, source = observe_drop(frame)
+            unchanged = unchanged + 1 if status == "unchanged" else 0
+            stable = bool(pos and previous and self.same_tile(pos, [previous[1]])
+                          and (source is None) == (previous[2] is None))
+            if stable and status == previous[0] == "placed":
+                return commit(pos)
+            previous = (status, pos, source) if pos else None
+
+        if stable and name and inspect_slot and current:
+            # 等到動畫結束才補讀；滿席時還需證實原格已換成另一隻棋。
+            print(f"[上棋覆核] 原格={slot} 目標={(tx, ty)} 新血條={pos} 原格血條={source}")
+            if inspect_slot(pos[0], pos[1]+48, field=True, verify_only=True) != name:
+                return None
+            occupant = None
+            if source:
+                occupant = inspect_slot(source[0], source[1]+48, verify_only=True)
+                if not occupant or occupant == name:
+                    return None
+            final = current()
+            if final is None:
+                return None
+            _, dest, bar = observe_drop(final)
+            if not dest or not self.same_tile(pos, [dest]) or bool(bar) != bool(source):
+                return None
+            return commit(dest, (bar[0], occupant) if bar else None)
 
         # 用完觀察時間且最後兩幀仍維持原狀，才認定該格沒有移動。
         if unchanged >= 2:

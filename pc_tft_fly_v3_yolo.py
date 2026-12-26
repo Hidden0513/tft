@@ -1759,8 +1759,11 @@ def main():
                         def current():
                             return canonical(cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR))
 
-                        def drag_frames():
-                            for delay in (.36, .14, .14, .14):
+                        def drag_frames(*, bench_drop=False):
+                            delays = (.36, .14, .14, .14)
+                            if bench_drop:
+                                delays += (.20, .22)
+                            for delay in delays:
                                 time.sleep(delay)
                                 if not safe():
                                     yield None
@@ -2119,7 +2122,10 @@ def main():
                                         print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因=拖曳中斷")
                                         continue
                                     if code == "BENCH":
-                                        ok = board_plan.verify_bench_frames(plan, fresh, drag_frames())
+                                        ok = board_plan.verify_bench_frames(
+                                            plan, fresh, drag_frames(bench_drop=True),
+                                            inspect_slot=inspect_slot, current=lambda: current() if safe() else None,
+                                        )
                                         if ok is not True:
                                             reason = "原備戰格未移動" if ok is False else "原格與落點無法確認"
                                             print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因={reason}")
