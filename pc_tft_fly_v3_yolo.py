@@ -1320,6 +1320,7 @@ def main():
             parser.error("請指定有效的對局視窗")
     if args.play_match is not None and (args.play_match <= 0 or args.image):
         parser.error("請指定有效的對局視窗")
+    ranked_stop = None
     if args.play_match or args.test_match:
         # 只允許一個單場代理擁有此視窗，控制代碼由系統於程序結束時釋放。
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1329,6 +1330,19 @@ def main():
         match_handle = mutex(None, False, f"Local\\TFTFlyMatch_{args.play_match or args.test_match}")
         if not match_handle or ctypes.get_last_error() == 183:
             parser.error("無法取得獨佔權，請確認沒有另一個單場代理正在執行")
+        if session and args.ranked and args.autonomous:
+            # 同一個 TFT 視窗共用手動重設事件。前端可在模型載入期間先要求停止。
+            kernel.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+            kernel.CreateEventW.restype = wintypes.HANDLE
+            ranked_stop = kernel.CreateEventW(None, True, False, f"Local\\TFTFlyRankedStop_{args.play_match}")
+            if not ranked_stop:
+                raise ctypes.WinError(ctypes.get_last_error())
+
+    def dashboard_stop_requested():
+        return ranked_stop and kernel.WaitForSingleObject(wintypes.HANDLE(ranked_stop), 0) == 0
+
+    if dashboard_stop_requested():
+        return
     locked = args.observe_only or args.test_match is not None or args.play_match is not None
     if not BEST_PT.exists():
         raise FileNotFoundError(f"找不到 {BEST_PT}，請先確認訓練已完成")
@@ -1454,7 +1468,7 @@ def main():
         nonlocal lost_at
         # 前景暫失時中斷本幀；F6/F9 或超過三秒時不再恢復。
         while not quit_requested.wait(.04):
-            if user32.GetAsyncKeyState(VK_F9) & 0x8000:
+            if dashboard_stop_requested() or user32.GetAsyncKeyState(VK_F9) & 0x8000:
                 stopped.set()
                 quit_requested.set()
             if user32.GetAsyncKeyState(VK_F6) & 0x8000:
@@ -1507,7 +1521,7 @@ def main():
             t0 = time.time()
 
             # 快捷鍵偵測
-            if quit_requested.is_set() or key_pressed_once(VK_F9, key_state):
+            if quit_requested.is_set() or dashboard_stop_requested() or key_pressed_once(VK_F9, key_state):
                 if learner and learner.active:
                     learner.abort()
                 if live_bridge is not None:

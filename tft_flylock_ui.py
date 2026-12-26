@@ -4,6 +4,8 @@ from ctypes import wintypes
 import json
 import math
 import random
+import subprocess
+import sys
 import threading
 import time
 from contextlib import nullcontext
@@ -14,6 +16,7 @@ from tft_runtime import resolve_device
 import cv2
 import mss
 import numpy as np
+import psutil
 from tft_auto_queue import select_monitor
 
 try:
@@ -109,12 +112,36 @@ def resolve_capture_region(agent_region, virtual_mon, fallback_mon):
     return {"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1}
 
 
+def find_tft_window():
+    """依遊戲程序確認目標，視窗標題可能有尾端空白。多個客戶端時不猜。"""
+    user32 = ctypes.windll.user32
+    windows = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            title = ctypes.create_unicode_buffer(128)
+            user32.GetWindowTextW(hwnd, title, len(title))
+            if title.value.strip().casefold() == "tft":
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                try:
+                    if psutil.Process(pid.value).name().casefold() == "tftclient-win64-shipping.exe":
+                        windows.append(hwnd)
+                except psutil.Error:
+                    pass
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return windows[0] if len(windows) == 1 else None
+
+
 def find_tft_client_region():
     """獨立預覽模式時嘗試自動對齊獨立版 TFT 視窗客戶區。"""
     try:
         user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, "TFT")
-        if not hwnd or not user32.IsWindowVisible(hwnd):
+        hwnd = find_tft_window()
+        if not hwnd or user32.IsIconic(hwnd):
             return None
         rect = wintypes.RECT()
         origin = wintypes.POINT()
@@ -125,6 +152,91 @@ def find_tft_client_region():
         return {"left": int(origin.x), "top": int(origin.y), "width": int(rect.right), "height": int(rect.bottom)}
     except Exception:
         return None
+
+
+class RankedSession:
+    """控制本機自主積分程序。儀表板重開後仍能接回由桌面捷徑啟動的連戰。"""
+    def __init__(self, device="cuda"):
+        self.lock = threading.Lock()
+        self.device = device
+        self.child = self.hwnd = self.pending_stop = None
+        self.started = 0
+        self.error = ""
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.OpenEventW.restype = self.kernel.CreateEventW.restype = wintypes.HANDLE
+        self.kernel.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+        self.kernel.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+
+    def _launch(self, hwnd):
+        script = BASE_DIR / "pc_tft_fly_v3_yolo.py"
+        cmd = [sys.executable, "-B", "-X", "utf8", "-u", str(script),
+               "--normal-session", str(hwnd), "--ranked", "--device", self.device,
+               "--brain", "ppo", "--autonomous"]
+        log = BASE_DIR / time.strftime("pc_tft_fly_v3_yolo.%Y%m%d-%H%M%S.log")
+        with log.open("ab") as output:
+            self.child = subprocess.Popen(cmd, cwd=BASE_DIR, stdin=subprocess.DEVNULL,
+                                          stdout=output, stderr=subprocess.STDOUT,
+                                          creationflags=subprocess.CREATE_NO_WINDOW)
+        self.hwnd, self.started, self.error = hwnd, time.time(), ""
+        user32 = ctypes.windll.user32
+        if user32.IsIconic(hwnd):
+            user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+
+    def update(self, action=None):
+        with self.lock:
+            if self.child is not None:
+                code = self.child.poll()
+                if code is not None:
+                    if self.pending_stop:
+                        self.kernel.CloseHandle(wintypes.HANDLE(self.pending_stop))
+                        self.pending_stop = None
+                    self.child = self.hwnd = None
+                    if code:
+                        self.error = f"連戰程序已退出（代碼 {code}），請檢查 TFT 視窗與啟動紀錄"
+            hwnd = self.hwnd or find_tft_window()
+            name = f"Local\\TFTFlyRankedStop_{hwnd}"
+            # 一般查詢只短暫開啟事件，避免代理退出後被誤認為仍在執行。
+            access = 0x00100000 | (0x0002 if action == "stop" else 0)
+            event = self.kernel.OpenEventW(access, False, name) if hwnd else None
+            if hwnd and not event and ctypes.get_last_error() != 2:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                if self.child is None and not event:
+                    if action != "start":
+                        return ("error", self.error) if self.error else ("idle", "等待啟動")
+                    if not hwnd:
+                        self.error = "請先開啟一個 TFT 遊戲視窗，再按啟動"
+                        return "error", self.error
+                    try:
+                        self._launch(hwnd)
+                    except OSError as exc:
+                        self.error = f"無法啟動連戰（系統錯誤 {exc.errno}），請確認程式及紀錄目錄權限"
+                        return "error", self.error
+                    return "starting", "正在載入自主積分模式"
+                if action == "stop":
+                    if not event:
+                        # 程序尚在匯入模組，保留停止要求直到它結束。
+                        self.pending_stop = self.kernel.CreateEventW(None, True, True, name)
+                        if not self.pending_stop:
+                            raise ctypes.WinError(ctypes.get_last_error())
+                    if not self.kernel.SetEvent(wintypes.HANDLE(event or self.pending_stop)):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                if self.pending_stop or (event and self.kernel.WaitForSingleObject(wintypes.HANDLE(event), 0) == 0):
+                    return "stopping", "正在停止操作並儲存進度"
+                with state_lock:
+                    last = LIVE_STATE["last_agent_push"]
+                    label = LIVE_STATE["action_label"]
+                if not event or last < self.started:
+                    return "starting", "等待連戰程序回報"
+                if time.time() - last > 8:
+                    return "waiting", "程序仍在，等待最新狀態"
+                if ctypes.windll.user32.GetForegroundWindow() != hwnd:
+                    return "paused", "請切回 TFT 視窗以繼續"
+                return "running", str(label)[:60]
+            finally:
+                if event:
+                    self.kernel.CloseHandle(wintypes.HANDLE(event))
 
 
 def scale_norm_boxes(norm_boxes, out_w=1280, out_h=720):
@@ -174,6 +286,8 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
     sct = None
     mon = None
     virtual_mon = None
+    preview_region = None
+    next_window_check = 0.
     err_count = 0
     try:
         while True:
@@ -191,8 +305,11 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
                         sct = mss.MSS()
                         mon = select_monitor(sct)
                         virtual_mon = sct.monitors[0]
+                    if not agent_region and t0 >= next_window_check:
+                        preview_region = find_tft_client_region()
+                        next_window_check = t0 + .5
                     target_region = resolve_capture_region(
-                        agent_region or find_tft_client_region(),
+                        agent_region or preview_region,
                         virtual_mon,
                         mon,
                     )
@@ -462,6 +579,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: rgba(45, 212, 191, 0.08);
   }
   .pill.warn { color: var(--amber); border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.1); }
+  .ranked-controls {
+    display: flex; align-items: center; gap: 10px; flex: none;
+    background: #0b1119; padding: 9px 18px; border-bottom: 1px solid var(--border);
+    font: 13px "Microsoft JhengHei", sans-serif;
+  }
+  .ranked-controls button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    border: 1px solid currentColor; border-radius: 5px; padding: 7px 14px;
+    font: inherit; font-weight: bold; cursor: pointer; white-space: nowrap;
+    color: #fda4af; background: #29141c;
+  }
+  .ranked-controls button:first-child { background: var(--cyan); color: #062524; border-color: var(--cyan); }
+  .ranked-controls button:hover:enabled { filter: brightness(1.15); }
+  .ranked-controls button:focus-visible { outline: 2px solid white; outline-offset: 2px; }
+  .ranked-controls button:disabled { opacity: .42; cursor: default; }
+  .ranked-controls svg { width: 12px; height: 12px; fill: currentColor; }
+  #ranked-state { display: flex; align-items: center; gap: 10px; min-width: 0; margin-left: 10px; }
+  #ranked-state strong { color: #b5c6d9; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  #ranked-state strong::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  #ranked-state[data-phase="running"] strong { color: var(--cyan); }
+  #ranked-state:is([data-phase="starting"],[data-phase="stopping"],[data-phase="paused"],[data-phase="waiting"]) strong { color: #fbbf24; }
+  #ranked-state:is([data-phase="error"],[data-phase="offline"]) strong { color: #fda4af; }
+  #ranked-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #a1b3ca; }
+  @media (max-width: 1060px) { .brand span { display: none; } }
+  @media (max-width: 720px) {
+    .header-right > :not(#badge-mode) { display: none; }
+    .ranked-controls { flex-wrap: wrap; padding: 8px 12px; gap: 8px; }
+    #ranked-state { width: 100%; margin: 0; }
+  }
   main {
     flex: 1;
     display: grid;
@@ -738,6 +884,63 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <span id="clock" style="color: var(--cyan);">t = 0.00 s</span>
   </div>
 </header>
+
+<section class="ranked-controls" aria-label="自主積分連戰控制">
+  <button type="button" id="ranked-start" disabled>
+    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 0L12 6 2 12Z"/></svg>啟動自主積分連戰
+  </button>
+  <button type="button" id="ranked-stop" disabled>
+    <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="1"/></svg>停止連戰
+  </button>
+  <div id="ranked-state" role="status" aria-live="polite">
+    <strong id="ranked-phase">連線中</strong><span id="ranked-detail"></span>
+  </div>
+</section>
+<script>
+(() => {
+  const start = document.getElementById('ranked-start'), stop = document.getElementById('ranked-stop');
+  const state = document.getElementById('ranked-state'), phase = document.getElementById('ranked-phase');
+  const detail = document.getElementById('ranked-detail');
+  const labels = {idle:'待命', starting:'啟動中', running:'執行中', paused:'已暫停',
+                  stopping:'停止中', error:'連戰異常', offline:'未連線', waiting:'等待回報'};
+  let sequence = 0, sending = false;
+  function show(status, message, control) {
+    state.dataset.phase = status;
+    phase.textContent = labels[status] || '狀態未知';
+    detail.textContent = detail.title = message;
+    start.disabled = !control || !['idle','error'].includes(status);
+    stop.disabled = !control || !['starting','running','paused','waiting'].includes(status);
+  }
+  async function refresh(action = '') {
+    if (sending) return;
+    const id = ++sequence;
+    if (action) {
+      sending = true;
+      show(action === 'start' ? 'starting' : 'stopping', '正在送出要求', false);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    try {
+      const response = await fetch('/api/ranked' + (action ? '/' + action : ''), {
+        method: action ? 'POST' : 'GET', cache: 'no-store', signal: controller.signal,
+        headers: {'X-Flylock-Control': '1'}
+      });
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      if (id === sequence) show(result.phase, result.detail, result.control);
+    } catch {
+      if (id === sequence) show('offline', '無法確認連戰狀態，請檢查儀表板服務', false);
+    } finally {
+      clearTimeout(timer);
+      if (action) sending = false;
+    }
+  }
+  start.onclick = () => refresh('start');
+  stop.onclick = () => refresh('stop');
+  refresh();
+  setInterval(() => refresh(), 1200);
+})();
+</script>
 
 <main>
   <section class="panel">
@@ -1457,14 +1660,40 @@ class FlylockHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return  # 關閉冗長 HTTP log，保持 CMD 乾淨
 
+    def ranked_control(self, action=None):
+        port = self.server.server_port
+        host = self.headers.get("Host", "").lower()
+        local = self.client_address[0] == "127.0.0.1" and host in (f"127.0.0.1:{port}", f"localhost:{port}")
+        if action and (not local or self.headers.get("Origin") != f"http://{host}"
+                       or self.headers.get("X-Flylock-Control") != "1"):
+            self.send_error(403)
+            return
+        try:
+            phase, detail = self.server.ranked.update(action)
+            if not local:
+                detail = "請從本機 127.0.0.1 開啟儀表板以操作連戰"
+        except OSError as exc:
+            phase, detail = "offline", f"無法執行連戰控制（系統錯誤 {getattr(exc, 'winerror', exc.errno)}）"
+        body = json.dumps(dict(phase=phase, detail=detail, control=local), ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/?"):
             body = HTML_PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/api/ranked":
+            self.ranked_control()
         elif self.path == "/api/state":
             with state_lock:
                 payload = json.dumps(LIVE_STATE, ensure_ascii=False).encode("utf-8")
@@ -1520,6 +1749,9 @@ class FlylockHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if self.path in ("/api/ranked/start", "/api/ranked/stop"):
+            self.ranked_control(self.path.rsplit("/", 1)[1])
+            return
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
@@ -1635,8 +1867,9 @@ def main():
     threading.Thread(target=capture_and_yolo_loop, args=(args.image, device, not args.no_yolo), daemon=True).start()
     threading.Thread(target=demo_brain_loop, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), FlylockHandler)
+    server.ranked = RankedSession(args.device)
     print(f"=== TFT-FLYLOCK 儀表板已啟動 ===")
-    print(f"請用 Chrome 打開：http://{HOST}:{PORT}")
+    print(f"請用 Chrome 打開：http://127.0.0.1:{PORT}")
     print("（按 Ctrl + C 可關閉）")
     try:
         server.serve_forever()
