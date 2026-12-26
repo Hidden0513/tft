@@ -1,3 +1,7 @@
+# PPO 最新版交接
+
+目前版本使用 24,576 個神經元，三層依序為 8,192、5,760、10,624。請從 [README 的權重安裝說明](README.md#ppo-24576-權重) 取得對應檔案。驗證資料與範圍見 [最新交接](HANDOFF.md)。下方保留舊版 8,192 的紀錄。
+
 # HANDOFF — RTX 3070 PyTorch PPO（8192 神經元端到端自主決策大腦 + 9 小時實戰連戰報告）
 
 更新：2026-12-25 11:20　工作區：`C:\Users\Admin\Downloads\tft\tft`　分支 `main`（基底 `6c8d317`，目前改動**尚未 commit / push**，`sre_gate.py verify` 94 項測試全數 **PASS**）

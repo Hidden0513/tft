@@ -1,17 +1,17 @@
-"""TFT 自主多步推演思考引擎（階段 B：動態 Top-3 攻略參考 + 2~3 步前瞻推演 + 對局工作記憶 + 全程 8192 神經活化）。
+"""TFT 自主多步推演思考引擎（階段 B：動態 Top-3 攻略參考 + 2~3 步前瞻推演 + 對局工作記憶 + 全程 神經活化）。
 
 核心設計：
 1. 多線動態攻略參考（Flexible Top-3 Comp Tracking）：
    - 讀取 choko_meta.json 作為版本字典（唯讀），依場上/備戰星級進度、成型距離與裝備組件動態計算相容分。
    - 3-5 前保持多線彈性不鎖死；3-5 / 4-1 若進高費 2★ 核心或關鍵裝備可自動平滑轉陣。
 2. 多步盤面推演（2~3 步 Lookahead Beam Search）：
-   - 結合 8192 神經元 PPOBrain 先驗/價值 V 與戰棋物理（對子升 2★/3★、羈絆斷點、利息門檻、標準升等節奏）做多步推演。
+   - 結合 神經元 PPOBrain 先驗/價值 V 與戰棋物理（對子升 2★/3★、羈絆斷點、利息門檻、標準升等節奏）做多步推演。
 3. 對局內工作記憶與止血機制（Working Memory & Survival Urgency）：
    - 追蹤近 3 回合掉血與當前階段血量計算 urgency (0..1)；高急迫度時自動破除 50 金利息限制，優先拉等補人口與高頻 D 牌搜二星鎖血。
 4. 統一棋子動態保留評分（Unified Unit Valuation）：
    - 統一評估所有棋子保留價值，最低分非核心/非對子 1★ 雜牌進入清倉佇列；裝備優先配給當前最強過渡打工仔。
 5. 背景反事實推演（Background Deliberation）：
-   - 戰鬥與待機期間以 2~3 Hz 模擬下一回合進牌與血量分支並前向推論 PPOBrain，維持 8192 神經元全程真實活化。
+   - 戰鬥與待機期間以 2~3 Hz 模擬下一回合進牌與血量分支並前向推論 PPOBrain，維持 神經元全程真實活化。
 """
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ from tft_evaluator import (
     unit_slots,
 )
 from tft_ppo_brain import PPOBrain
+from tft_level_prior import preference as level_preference
 from tft_ppo_env import (
     A_BUY,
     A_DEPLOY,
@@ -232,7 +233,7 @@ class WorkingMemory:
 
 
 class ThinkEngine:
-    """整合多線動態攻略參考、2~3 步前瞻推演、統一棋子評分與背景 8192 神經推演之思考核心。"""
+    """整合多線動態攻略參考、2~3 步前瞻推演、統一棋子評分與背景 神經推演之思考核心。"""
 
     def __init__(
         self,
@@ -246,6 +247,7 @@ class ThinkEngine:
     ):
         self.catalog = catalog
         self.ppo_brain = ppo_brain
+        self.activity_size = ppo_brain.total_neurons if ppo_brain is not None else 96
         self.ppo_shared = ppo_shared
         self.device = device
         self.autonomous = bool(autonomous)
@@ -254,7 +256,7 @@ class ThinkEngine:
         self.memory = WorkingMemory()
         self.top_routes: list[CompRoute] = []
         self._last_bg_ts: float = 0.0
-        self._last_bg_neural: list[float] = [0.05] * 8192
+        self._last_bg_neural: list[float] = [0.05] * self.activity_size
         self._last_state: Optional[GameState] = None
         self._last_components: tuple[int, ...] = ()
         self._last_obs_np: Optional[np.ndarray] = None
@@ -597,7 +599,7 @@ class ThinkEngine:
         return [idx for _, idx in scored]
 
     # ------------------------------------------------------------------
-    # 4. 多步前瞻盤面推演（2~3 步 Lookahead Beam Search + 8192 PPO 先驗）
+    # 4. 多步前瞻盤面推演（2~3 步 Lookahead Beam Search + PPO 先驗）
     # ------------------------------------------------------------------
     def _ppo_priors(
         self,
@@ -605,13 +607,13 @@ class ThinkEngine:
         used: Sequence[str],
         legal_mask: np.ndarray,
     ) -> tuple[np.ndarray, float, list[float]]:
-        """執行 8192 神經元前向推論，取得各原子動作 log-prob 先驗、價值 V 與 8192 維神經活性。"""
+        """執行 神經元前向推論，取得各原子動作 log-prob 先驗、價值 V 與 完整神經活性。"""
         if self.ppo_brain is None or self.ppo_shared is None:
             uniform = np.where(legal_mask, 0.0, -1e9).astype(np.float32)
             self._last_obs_np = None
             self._last_logits_1d = None
             self._last_v_pred = 0.0
-            return uniform, 0.0, [0.05] * 8192
+            return uniform, 0.0, [0.05] * self.activity_size
         st_str = state.stage or "2-1"
         s_idx, major, minor = stage_to_index(st_str)
         c_t, f_t = self.dynamic_target_sets()
@@ -642,12 +644,12 @@ class ThinkEngine:
             logits, val = self.ppo_brain(obs_t, mask_t)
             log_probs = torch.log_softmax(logits[0], dim=-1).cpu().numpy()
             v_pred = float(val[0].item())
-            ui_8192 = self.ppo_brain.activity_ui(obs_t)
+            activity_vec = self.ppo_brain.activity_ui(obs_t)
         self._last_obs_np = obs_np
         self._last_logits_1d = logits[0]
         self._last_v_pred = v_pred
-        self._last_bg_neural = ui_8192
-        return log_probs, v_pred, ui_8192
+        self._last_bg_neural = activity_vec
+        return log_probs, v_pred, activity_vec
 
     def _simulate_best_board_fill(self, board: tuple[UnitState, ...], bench: tuple[UnitState, ...], level: int):
         """在推演分支內部模擬買牌或升等後的最佳自動上陣／強換弱結果（推演第 2~3 步）。"""
@@ -843,11 +845,11 @@ class ThinkEngine:
         component_ids: Sequence[int] = (),
         blocked_orb: bool = False,
     ) -> tuple[PlanRecommendation, list[float]]:
-        """執行 2~3 步前瞻 Beam Search + 8192 神經元直覺，回傳最佳經濟動作與 8192 神經活性。"""
+        """執行 2~3 步前瞻 Beam Search + 神經元直覺，回傳最佳經濟動作與 神經活性。"""
         self.update_comp_routes(state, component_ids=component_ids)
         reserve_floor, budget_tag = self.compute_budget_reserve(state)
         urgency = self.memory.urgency
-        log_probs, v_ppo, ui_8192 = self._ppo_priors(state, used, legal_mask)
+        log_probs, v_ppo, activity_vec = self._ppo_priors(state, used, legal_mask)
 
         gold = max(0, int(state.gold or 0))
         cat = self.catalog
@@ -872,7 +874,7 @@ class ThinkEngine:
                         sell_bench_idx=worst.index,
                         reason=reason,
                     ),
-                    ui_8192,
+                    activity_vec,
                 )
 
         # 基準分支 0：WAIT（結束本拍保留利息，模擬場上最佳整隊後戰力；高急迫度時降低保守先驗權重）
@@ -1028,7 +1030,23 @@ class ThinkEngine:
             ideal_lv = target_tempo_level(state.stage)
 
             # 情況 3A：金幣足夠在保留動態底金下直接完成升等（或高 urgency 破息拉等補人口）
-            if gold >= cost_to_lv and (gold - cost_to_lv) >= reserve_floor:
+            preference = level_preference(state, cat, cost_to_lv)
+            # Guide prior affects XP proposals only. Shopping, rerolls and survival
+            # continue to compete in the same search, with the same legal mask.
+            xp_floor = reserve_floor
+            xp_bias = 0.0
+            prior_text = ""
+            if preference is not None:
+                prior_text = f" 升等偏好{preference:.0%}"
+                # Log odds keep a weak preference close to neutral. A very unlikely
+                # upgrade must overcome the search's existing pressure to spend.
+                p = min(.98, max(.02, preference))
+                xp_bias = 4.0 * math.log(p / (1.0 - p))
+                if preference > .5:
+                    xp_floor = round(reserve_floor * (2.0 - 2.0 * preference) ** 2)
+                else:
+                    xp_bias -= hoard_pen * (1.0 - 2.0 * preference)
+            if gold >= cost_to_lv and (gold - cost_to_lv) >= xp_floor:
                 g_lv = gold - cost_to_lv
                 new_xp = max(0, state.xp + cost_to_lv - xp_need)
                 nb_lv, nbn_lv = self._simulate_best_board_fill(state.board, state.bench, state.level + 1)
@@ -1039,7 +1057,7 @@ class ThinkEngine:
                     sc_lv += 2.8 + 2.0 * urgency
                 elif gold > 54:
                     sc_lv += 1.6
-                sc_lv += ppo_prior_w * max(-4.0, float(log_probs[A_LEVEL]))
+                sc_lv += xp_bias + ppo_prior_w * max(-4.0, float(log_probs[A_LEVEL]))
                 candidates.append(
                     PlanRecommendation(
                         act_code="F_LEVEL",
@@ -1047,7 +1065,7 @@ class ThinkEngine:
                         beam_score=sc_lv,
                         expected_power=objective_combat_power(nb_lv, cat),
                         expected_gold=g_lv,
-                        reason=f"多步推演升 Lv{state.level + 1}(需{cost_to_lv}金, 餘{g_lv}金, Urg={urgency:.2f})",
+                        reason=f"多步推演升 Lv{state.level + 1}(需{cost_to_lv}金, 餘{g_lv}金, Urg={urgency:.2f})" + prior_text,
                     )
                 )
             elif (
@@ -1057,9 +1075,12 @@ class ThinkEngine:
             ):
                 g_step = gold - 4
                 excess_boost = 0.22 * max(0, gold - 50)
+                # A partial purchase never grants the imminent additional unit.
+                if preference is not None:
+                    xp_bias = min(0.0, xp_bias)
                 tempo_boost = 3.6 if state.level < ideal_lv else 0.0
                 sc_step = (
-                    base_score + 2.8 + excess_boost + tempo_boost + 2.4 * urgency
+                    base_score + 2.8 + excess_boost + tempo_boost + 2.4 * urgency + xp_bias
                     + ppo_prior_w * max(-4.0, float(log_probs[A_LEVEL]))
                 )
                 candidates.append(
@@ -1069,7 +1090,7 @@ class ThinkEngine:
                         beam_score=sc_step,
                         expected_power=objective_combat_power(sim_b0, cat),
                         expected_gold=g_step,
-                        reason=f"超額經濟/節奏推進 Lv{state.level}->Lv{state.level + 1}(餘{g_step}金)",
+                        reason=f"超額經濟/節奏推進 Lv{state.level}->Lv{state.level + 1}(餘{g_step}金)" + prior_text,
                     )
                 )
 
@@ -1100,10 +1121,10 @@ class ThinkEngine:
 
         best_plan = max(candidates, key=lambda c: c.beam_score)
         self.memory.last_reason = best_plan.reason
-        return best_plan, ui_8192
+        return best_plan, activity_vec
 
     # ------------------------------------------------------------------
-    # 5. 戰鬥與待機全程 8192 神經元背景推演 (2~3 Hz Counterfactual Deliberation)
+    # 5. 戰鬥與待機全程 神經元背景推演 (2~3 Hz Counterfactual Deliberation)
     # ------------------------------------------------------------------
     def background_deliberate(
         self,
@@ -1114,7 +1135,7 @@ class ThinkEngine:
         stage: str = "",
         force: bool = False,
     ) -> tuple[list[float], dict]:
-        """於戰鬥／等待期間模擬下一回合 3 種假設分支並真實推論 PPOBrain，維持 8192 神經元 2~3 Hz 動態思考。"""
+        """於戰鬥／等待期間模擬下一回合 3 種假設分支並真實推論 PPOBrain，維持 神經元 2~3 Hz 動態思考。"""
         now = time.monotonic()
         base_st = state or self._last_state
         eff_stage = stage or (base_st.stage if base_st else (self.memory.last_stage or "2-1"))
@@ -1183,8 +1204,8 @@ class ThinkEngine:
         dummy_mask[A_REROLL] = cf_state.gold >= 2
         if pick_a:
             dummy_mask[A_BUY] = True
-        _, _, ui_8192 = self._ppo_priors(cf_state, (), dummy_mask)
-        return ui_8192, self.build_ui_summary(deliberating=True, override_note=branch_note)
+        _, _, activity_vec = self._ppo_priors(cf_state, (), dummy_mask)
+        return activity_vec, self.build_ui_summary(deliberating=True, override_note=branch_note)
 
     def build_ui_summary(self, *, deliberating: bool = False, override_note: str = "") -> dict:
         """匯出結構化思考摘要供終端日誌與 FLYLOCK 3D 儀表板即時顯示。"""

@@ -1,7 +1,7 @@
 """TFT S19 端到端 PPO 環境與統一狀態觀測編碼器（原子動作版）。
 
 規則（收入、野怪、選秀、商店機率、對手曲線、PvP 結算、名次）完全比照
-tft_sim_trainer.simulate_match，但每一步由 8192 神經元 PPO 大腦直接選擇原子動作，
+tft_sim_trainer.simulate_match，但每一步由 PPO 大腦直接選擇原子動作，
 推論時不經過 UnifiedEvaluator / StrategyWeights。紅線檔案只被 import，不被修改。
 
 同時提供 Shared.encode_obs() 與 Shared.build_mask()，讓離線模擬環境與實戰橋接器
@@ -54,7 +54,7 @@ from tft_sim_trainer import (
 )
 
 ROOT = Path(__file__).resolve().parent
-CURVE_CACHE = ROOT / "ppo_bot_curve.json"
+CURVE_CACHE = ROOT / "reports" / "ppo_bot_curve_s19.json"
 MAX_BOARD = MAX_LEVEL
 MAX_ACTIONS_PER_ROUND = 30
 MAX_ROLLS_PER_ROUND = 10
@@ -118,6 +118,8 @@ class Shared:
 
     def __init__(self, curve_games: int = 12, source_path: Path | str | None = None):
         self.catalog = Catalog.from_source_file(source_path) if source_path else Catalog.from_source_file()
+        from tft_level_prior import configure_xp
+        configure_xp(self.catalog)
         self.evaluator = UnifiedEvaluator(self.catalog)
         self.comps = load_meta_comps(self.catalog)
         self.champ_names = sorted(self.catalog.champs)
@@ -148,7 +150,7 @@ class Shared:
         )
 
     def _load_curve(self, n_games: int) -> list[float]:
-        key = f"{len(self.champ_names)}:{len(self.comps)}:{len(STAGES)}"
+        key = f"{len(self.champ_names)}:{len(self.comps)}:{len(STAGES)}:xp19"
         if CURVE_CACHE.exists():
             try:
                 d = json.loads(CURVE_CACHE.read_text(encoding="utf-8"))
@@ -157,6 +159,7 @@ class Shared:
             except Exception:
                 pass
         curve = calibrate_bot_curve(self.catalog, self.evaluator, self.comps, n_games=n_games)
+        CURVE_CACHE.parent.mkdir(parents=True, exist_ok=True)
         CURVE_CACHE.write_text(json.dumps({"key": key, "curve": curve}), encoding="utf-8")
         return curve
 

@@ -43,16 +43,16 @@ class TestPPOEnv(unittest.TestCase):
                 return
         self.fail("episode did not terminate")
 
-    def test_brain_has_8192_neurons_and_ui_readout(self):
-        self.assertEqual(TOTAL_NEURONS, 8192)
+    def test_brain_has_24576_neurons_and_ui_readout(self):
+        self.assertEqual(TOTAL_NEURONS, 24576)
         m = PPOBrain(self.shared.obs_dim, N_ACTIONS)
         m.eval()
         env = TFTEnv(self.shared, 1)
         o = torch.as_tensor(env.obs()[None])
         act_raw = m.activity(o)
-        self.assertEqual(act_raw.shape[-1], 8192)
+        self.assertEqual(act_raw.shape[-1], 24576)
         ui_vec = m.activity_ui(o)
-        self.assertEqual(len(ui_vec), 8192)
+        self.assertEqual(len(ui_vec), 24576)
         self.assertTrue(all(0.03 <= v <= 1.0 for v in ui_vec))
         logits, _ = m(o, torch.as_tensor(env.mask()[None]))
         self.assertTrue(env.mask()[int(logits.argmax())])
@@ -143,7 +143,7 @@ class TestPPOEnv(unittest.TestCase):
         )
         self.assertEqual(bridge_ppo.active_brain, "ppo")
         pulse_vec = bridge_ppo.pulse(gold=30, hp=88, stage="3-2")
-        self.assertEqual(len(pulse_vec), 8192)
+        self.assertEqual(len(pulse_vec), 24576)
 
         plan = bridge_ppo.choose_board_plan(
             mock_bp,
@@ -174,7 +174,7 @@ class TestPPOEnv(unittest.TestCase):
             stage="3-2",
             hp=88,
         )
-        self.assertEqual(len(dec.neural_24), 8192)
+        self.assertEqual(len(dec.neural_24), 24576)
         self.assertIn(
             dec.act_code,
             {"WAIT", "SHOP_1", "SHOP_2", "SHOP_3", "SELL", "F_LEVEL", "D_REROLL"},

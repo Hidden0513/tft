@@ -28,6 +28,48 @@ BASE_DIR = Path(__file__).resolve().parent
 BEST_PT = BASE_DIR / "runs" / "tft_yolo" / "weights" / "best.pt"
 HOST, PORT = "0.0.0.0", 8765
 
+
+def measured_activity(model, device, layers, checkpoint=None):
+    """原始層輸出中非零的比例，包含負值，計算時不使用顯示亮度。"""
+    regions = []
+    if hasattr(layers[0], "detach"):
+        import torch
+        counts = torch.stack([x.detach().count_nonzero() for x in layers]).tolist()
+        sizes = [x.numel() for x in layers]
+    else:
+        counts = [int(np.count_nonzero(x)) for x in layers]
+        sizes = [int(np.size(x)) for x in layers]
+    for active,total in zip(counts,sizes):
+        regions.append({"active":active, "total":total})
+    return {"model":model, "device":str(device), "checkpoint":checkpoint,
+            "regions":regions, "active":sum(counts), "total":sum(sizes),
+            "sample":str(time.monotonic_ns())}
+
+
+class ReadoutMonitor:
+    """在實際推論時旁聽顯示用的三層原始值，不重跑網路或修改權重。"""
+    def __init__(self, *, ppo=None, commander=None, checkpoint=None):
+        self.measurement = None
+        if ppo is not None:
+            # Observe the forward pass that supplies activity_ui, before its
+            # minimum-brightness clamp. Training and lookahead batches are excluded.
+            original = ppo.activity
+
+            def observe_ppo(obs):
+                raw = original(obs)
+                if raw.ndim==2 and raw.size(0)==1:
+                    layers = raw[0].split(ppo.widths)
+                    self.measurement = measured_activity("PPO",raw.device,layers,checkpoint)
+                return raw
+            ppo.activity = observe_ppo
+        elif commander is not None:
+            pool = commander._readout_96
+
+            def observe_commander(sens,kc,dec):
+                self.measurement = measured_activity("CommanderFly","cpu",(sens,kc,dec),checkpoint)
+                return pool(sens,kc,dec)
+            commander._readout_96 = observe_commander
+
 ACTIONS = [
     ("SHOP_1", "SHOP 1"), ("SHOP_2", "SHOP 2"), ("SHOP_3", "SHOP 3"),
     ("SHOP_4", "SHOP 4"), ("SHOP_5", "SHOP 5"),
@@ -39,6 +81,7 @@ ACTIONS = [
 
 CLASS_COLORS = {
     "loot_orb": (0, 215, 255),
+    "orb_candidate": (255, 216, 28),
     "my_unit": (120, 255, 120),
     "enemy_unit": (80, 90, 255),
     "carousel_unit": (255, 190, 60),
@@ -67,6 +110,8 @@ LIVE_STATE = {
     "boxes": [],
     "capture_region": None,
     "neural": [0.15] * 96,
+    "activity": None,
+    "received_seq": 0,
     "last_agent_push": 0.0,
     "manual_until": 0.0,
     "frame_seq": 0,
@@ -255,6 +300,20 @@ def scale_norm_boxes(norm_boxes, out_w=1280, out_h=720):
     return scaled
 
 
+def extra_orb_boxes(detector, frame, agent_boxes):
+    """Passive UI scan only. Never sends movements or changes the agent's safety checks."""
+    result = []
+    for x, y, similarity in detector.find(frame):
+        if similarity < .62:
+            continue
+        cx, cy = round(x * 1280), round(y * 720)
+        if any(name == "loot_orb" and x1 - 6 <= cx <= x2 + 6 and y1 - 6 <= cy <= y2 + 6
+               for x1, y1, x2, y2, name, _ in agent_boxes):
+            continue
+        result.append((cx-24, cy-24, cx+24, cy+24, "orb_candidate", similarity))
+    return result
+
+
 def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
     global latest_jpeg, latest_frame_seq
     model = None
@@ -277,6 +336,11 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
         LIVE_STATE["yolo_loaded"] = yolo_loaded
 
     cached_boxes = []
+    orb_detector = None
+    if (BASE_DIR / "orb_model.npz").exists():
+        from tft_orbs import OrbDetector
+        orb_detector = OrbDetector()
+    next_orbs, orb_boxes = 0., []
     last_infer = 0.0
 
     still_frame = cv2.imread(str(image_path)) if image_path else None
@@ -297,6 +361,9 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
                     live_active = (t0 - LIVE_STATE["last_agent_push"]) < 8.0
                     agent_region = LIVE_STATE["capture_region"] if live_active else None
                     agent_boxes = list(LIVE_STATE["boxes"]) if live_active else None
+                    scan_orbs = (live_active and LIVE_STATE["controlling"]
+                                 and LIVE_STATE.get("hp") is not None
+                                 and "選秀" not in LIVE_STATE.get("action_label", ""))
                     if not live_active and model is None:
                         LIVE_STATE["yolo_loaded"] = False
 
@@ -352,7 +419,12 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
                 elif model is None:
                     cached_boxes = []
 
-                for (x1, y1, x2, y2, name, conf) in cached_boxes:
+                if not scan_orbs or orb_detector is None:
+                    orb_boxes, next_orbs = [], 0.
+                elif t0 >= next_orbs:
+                    orb_boxes = extra_orb_boxes(orb_detector, disp, cached_boxes)
+                    next_orbs = t0 + .25
+                for (x1, y1, x2, y2, name, conf) in cached_boxes + orb_boxes:
                     color = CLASS_COLORS.get(name, (45, 212, 191))
                     cv2.rectangle(disp, (x1, y1), (x2, y2), color, 2)
                     tag = f"{name} {conf:.2f}"
@@ -365,6 +437,7 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
                     with state_lock:
                         latest_jpeg = buf.tobytes()
                         latest_frame_seq += 1
+                        LIVE_STATE["orb_candidates"] = len(orb_boxes)
                         LIVE_STATE["frame_seq"] = latest_frame_seq
                         LIVE_STATE["last_frame_ts"] = round(time.time(), 2)
                 err_count = 0
@@ -418,7 +491,7 @@ def demo_brain_loop():
 
     while True:
         now = time.time()
-        # 若 ppo_best.pt 存在或更新，DEMO 模式直接由真實 PPOBrain.activity_ui() 驅動 8192 點雲
+        # 若 ppo_best.pt 存在或更新，DEMO 模式直接由真實 PPOBrain.activity_ui() 驅動點雲
         if (now - LIVE_STATE.get("last_agent_push", 0.0)) >= 8.0 and ppo_file.exists():
             try:
                 mt = ppo_file.stat().st_mtime
@@ -431,6 +504,7 @@ def demo_brain_loop():
                     sh = Shared()
                     br = load_brain(ppo_file, device="cpu")
                     if br.obs_dim == sh.obs_dim:
+                        preview_meter = ReadoutMonitor(ppo=br,checkpoint=ppo_file.name)
                         te = ThinkEngine(sh.catalog, ppo_brain=br, ppo_shared=sh, device="cpu")
                         ppo_demo = (br, sh, TFTEnv(sh, seed=random.randint(1, 99999)), te)
                         ppo_mtime = mt
@@ -442,19 +516,23 @@ def demo_brain_loop():
             live_active = (now - LIVE_STATE["last_agent_push"]) < 8.0
             manual_active = now < LIVE_STATE["manual_until"]
 
+            if not live_active:
+                LIVE_STATE["controlling"] = False
+                if manual_active or ppo_demo is None or LIVE_STATE["mode"]!="PPO PREVIEW":
+                    LIVE_STATE["activity"] = None
             if live_active:
                 LIVE_STATE["mode"] = "LIVE AGENT"
                 dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
                 think_now = LIVE_STATE.get("think") or {}
-                has_8192 = len(LIVE_STATE.get("neural") or ()) >= 1024
-                floor_b = 0.72 if (think_now.get("deliberating") or has_8192) else 0.18
+                has_full_activity = len(LIVE_STATE.get("neural") or ()) >= 1024
+                floor_b = 0.72 if (think_now.get("deliberating") or has_full_activity) else 0.18
                 LIVE_STATE["burst_level"] = round(max(floor_b, math.exp(-dt_b * 1.35)), 3)
             elif manual_active:
                 LIVE_STATE["mode"] = "MANUAL TEST"
                 dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
                 LIVE_STATE["burst_level"] = round(max(0.0, math.exp(-dt_b * 1.45)), 3)
             else:
-                LIVE_STATE["mode"] = "PPO 8192 PREVIEW" if ppo_demo is not None else "DEMO PREVIEW"
+                LIVE_STATE["mode"] = "PPO PREVIEW" if ppo_demo is not None else "DEMO PREVIEW"
                 if ppo_demo is not None:
                     import torch
 
@@ -471,7 +549,7 @@ def demo_brain_loop():
                         with torch.no_grad():
                             logits, _ = br(o_t, m_t)
                             act_idx = int(logits[0].argmax(-1).item())
-                            vec_8192 = br.activity_ui(o_t)
+                            activity_vec = br.activity_ui(o_t)
                         act_code, act_lbl = _map_ppo_action_to_ui(act_idx)
                         env_d.step(act_idx)
                         LIVE_STATE["hp"] = env_d.hp
@@ -479,7 +557,7 @@ def demo_brain_loop():
                         LIVE_STATE["action"] = act_code
                         LIVE_STATE["action_label"] = act_lbl
                         if act_code != "WAIT":
-                            LIVE_STATE["neural"] = vec_8192
+                            LIVE_STATE["neural"] = activity_vec
                             te_d.memory.last_reason = f"推演決策執行 {act_lbl} (Lv{env_d.level}, 餘{env_d.gold}金)"
                             LIVE_STATE["think"] = te_d.build_ui_summary(deliberating=False)
                             LIVE_STATE["burst_level"] = 1.0
@@ -494,6 +572,7 @@ def demo_brain_loop():
                             LIVE_STATE["last_burst_ts"] = now
                             LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
                             burst_until = now + 0.75
+                        LIVE_STATE["activity"] = preview_meter.measurement
                         next_switch = now + (0.45 if act_code != "WAIT" else 0.40)
                     firing = now < burst_until
                     dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
@@ -535,7 +614,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>TFT-FLYLOCK // 8192-Neuron Connectome Visualizer</title>
+<title>TFT-FLYLOCK // Neural Connectome Visualizer</title>
 <style>
   :root {
     --bg: #05070a;
@@ -792,14 +871,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
     text-overflow: ellipsis;
   }
   .region-counts {
-    display: flex;
-    gap: 10px;
-    font-size: 10px;
-    background: rgba(5, 8, 13, 0.78);
-    padding: 3px 8px;
-    border: 1px solid #182330;
-    border-radius: 2px;
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 8px 12px; gap: 14px; border-top: 1px solid var(--border);
+    font-size: 12px; font-variant-numeric: tabular-nums;
   }
+  .region-counts span { display: grid; gap: 3px; }
+  .region-counts b { font-size: 13px; }
+  .region-counts small { color: #adbed1; }
+  .region-counts span::after {
+    content: ""; height: 3px; background: linear-gradient(to right, currentColor var(--fill,0%), #243244 0);
+  }
+  #model-name { color: #d7eafa; font-size: 13px; letter-spacing: .1px; }
+  #spike-rate { font-size: 13px; font-weight: bold; letter-spacing: 0; color: var(--cyan); }
+  #model-file { color: #b3c6d8; font-size: 11px; }
   .rc-sens { color: #2dd4bf; }
   .rc-kc { color: #fbbf24; }
   .rc-dec { color: #60a5fa; }
@@ -875,12 +959,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <header>
   <div class="brand">
     <h1>TFT-FLYLOCK</h1>
-    <span>8192-NEURON CONNECTOME &middot; 819 SENS &middot; 5734 KC &middot; 1639 DEC</span>
+    <span>MODEL MONITOR &middot; 模型與神經元活動</span>
   </div>
   <div class="header-right">
     <span id="badge-mode" class="pill warn">DEMO PREVIEW</span>
     <span id="badge-yolo" class="pill">YOLO: CHECKING</span>
-    <span id="badge-gen">GEN 1 &middot; FLY #1</span>
+    <span id="badge-gen">等待模型</span>
     <span id="clock" style="color: var(--cyan);">t = 0.00 s</span>
   </div>
 </header>
@@ -957,25 +1041,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="right-col">
     <section class="panel">
       <div class="panel-head">
-        <span><strong>CNS</strong> / LIVE NEURAL ACTIVITY (8192 NEURONS)</span>
-        <span id="spike-rate" style="color: var(--cyan);">0% ACTIVE &middot; 0.0 Hz</span>
+        <span id="model-name">等待推論</span>
+        <span id="spike-rate" title="本次推論中三層神經元非零輸出的比例">使用率 —</span>
       </div>
       <div class="canvas-box" id="brain-wrap">
         <div class="cns-hud-top">
           <span id="brain-state-chip" class="state-chip">STANDBY</span>
-          <div class="region-counts">
-            <span class="rc-sens" id="rc-sens">SENS 0/819</span>
-            <span class="rc-kc" id="rc-kc">KC 0/5734</span>
-            <span class="rc-dec" id="rc-dec">DEC 0/1639</span>
-          </div>
+          <span id="model-file"></span>
         </div>
         <div class="cns-hud-bottom">
           <canvas id="spike-scope" class="scope-box" width="170" height="36"></canvas>
           <div class="cns-legend">
-            <div><span style="color:#2dd4bf;">&#9679;</span> Optic Lobes (10%) &nbsp;<span style="color:#fbbf24;">&#9679;</span> Mushroom Body (70%) &nbsp;<span style="color:#60a5fa;">&#9679;</span> VNC (20%)</div>
-            <div>Dark = Dormant &middot; Bright Burst = Active Firing Wave</div>
+            <div>每次推論的非零輸出比例</div>
+            <div>3D 光點為活動示意</div>
           </div>
         </div>
+      </div>
+      <div class="region-counts">
+        <span class="rc-sens" id="rc-sens"><b>感知 —</b><small>—</small></span>
+        <span class="rc-kc" id="rc-kc"><b>隱藏 —</b><small>—</small></span>
+        <span class="rc-dec" id="rc-dec"><b>決策 —</b><small>—</small></span>
       </div>
     </section>
 
@@ -1009,13 +1094,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </main>
 
 <footer>
-  <div>STATUS: <strong id="footer-status">Synchronised TFT Vision &amp; 8192-Neuron Connectome</strong></div>
+  <div>STATUS: <strong id="footer-status">Synchronised TFT Vision &amp; Neural Connectome</strong></div>
   <div>INPUT: <span id="footer-input" class="active-input">IDLE</span></div>
 </footer>
 
-<script type="module">
-import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
-
+<script>
 const ACTIONS = [
   ["SHOP_1", "SHOP 1"], ["SHOP_2", "SHOP 2"], ["SHOP_3", "SHOP 3"], ["SHOP_4", "SHOP 4"], ["SHOP_5", "SHOP 5"],
   ["D_REROLL", "D REROLL"], ["F_LEVEL", "F LEVEL"], ["LOOT_ORB", "LOOT ORB"], ["AUGMENT", "AUGMENT"], ["CAROUSEL", "CAROUSEL"],
@@ -1044,8 +1127,223 @@ ACTIONS.forEach(([id, label]) => {
   keyBtnMap[id] = btn;
 });
 
+// 2D 放電波形示波器
+const scopeCanvas = document.getElementById("spike-scope");
+const scopeCtx = scopeCanvas.getContext("2d");
+const scopeHistory = [];
+
+function drawScope(pct01, isFiring) {
+  scopeHistory.push(pct01);
+  if (scopeHistory.length > 85) scopeHistory.shift();
+  const w = scopeCanvas.width, h = scopeCanvas.height;
+  scopeCtx.clearRect(0, 0, w, h);
+  scopeCtx.strokeStyle = "rgba(38, 54, 74, 0.5)";
+  scopeCtx.lineWidth = 1;
+  scopeCtx.beginPath();
+  scopeCtx.moveTo(0, h * 0.5);
+  scopeCtx.lineTo(w, h * 0.5);
+  scopeCtx.stroke();
+
+  scopeCtx.strokeStyle = isFiring ? "#fbbf24" : "#2dd4bf";
+  scopeCtx.lineWidth = 1.6;
+  scopeCtx.beginPath();
+  for (let i = 0; i < scopeHistory.length; i++) {
+    const x = (85 - scopeHistory.length + i) * w / 84;
+    const y = h - 3 - Math.min(1, Math.max(0, scopeHistory[i])) * (h - 6);
+    if (i === 0) scopeCtx.moveTo(x, y);
+    else scopeCtx.lineTo(x, y);
+  }
+  scopeCtx.stroke();
+}
+
+// 畫面串流自動重連
+const liveFeedImg = document.getElementById("live-feed");
+let lastReconnectAt = 0, streamErrorCount = 0, fallbackTimer = null;
+function stopFallbackPolling() { if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = null; } }
+function startFallbackPolling() {
+  if (fallbackTimer) return;
+  fallbackTimer = setInterval(() => { if (!document.hidden && liveFeedImg) liveFeedImg.src = `/api/frame?t=${Date.now()}`; }, 150);
+}
+function reconnectStream(force = false) {
+  if (!liveFeedImg) return;
+  const now = Date.now();
+  if (!force && now - lastReconnectAt < 1500) return;
+  lastReconnectAt = now;
+  stopFallbackPolling();
+  liveFeedImg.src = `/stream?t=${now}`;
+}
+if (liveFeedImg) {
+  liveFeedImg.addEventListener("error", () => {
+    streamErrorCount += 1;
+    if (streamErrorCount >= 3) {
+      startFallbackPolling();
+      setTimeout(() => { streamErrorCount = 0; reconnectStream(true); }, 6000);
+    } else setTimeout(() => reconnectStream(true), 800);
+  });
+  liveFeedImg.addEventListener("load", () => { streamErrorCount = 0; });
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) reconnectStream(true); });
+window.addEventListener("focus", () => reconnectStream(false));
+window.addEventListener("online", () => reconnectStream(true));
+setInterval(() => { if (!document.hidden) reconnectStream(true); }, 180000);
+
+let lastSample = null, scopeSource = null;
+function renderMetrics(st) {
+  const live = st.mode === "LIVE AGENT", preview = st.mode === "PPO PREVIEW";
+  const a = (live || preview) && st.activity;
+  const ready = a && a.total > 0 && a.regions?.length === 3;
+  const label = (id,text) => document.getElementById(id).textContent = text;
+  const percent = x => (100 * x.active / x.total).toFixed(2) + "%";
+  const source = ready ? [st.mode,a.model,a.total,a.device,a.checkpoint].join("|") : null;
+  if (source !== scopeSource) {
+    scopeHistory.length = 0;
+    scopeCtx.clearRect(0,0,scopeCanvas.width,scopeCanvas.height);
+    scopeSource = source;
+    lastSample = null;
+  }
+  const fallback = ready && a.requested === "ppo" && a.model === "CommanderFly";
+  label("model-name", ready ? a.model + (a.model === "PPO" ? " " + a.total : "") + " · " + a.device + (fallback ? "（備援）" : "") : "尚無模型讀值");
+  label("badge-gen", ready ? a.model + " · " + a.total : "等待推論");
+  label("model-file", ready ? (a.checkpoint || "G" + st.gen + " · Fly #" + st.fly_id) : "");
+  label("spike-rate", ready ? a.active + "/" + a.total + " · " + percent(a) : "使用率 —");
+  const chip = document.getElementById("brain-state-chip");
+  chip.textContent = ready ? (preview ? "離線預覽" : a.context || "代理推論") : "無推論資料";
+  chip.className = "state-chip" + (ready ? (preview ? " firing" : " thinking") : "");
+  ["rc-sens","rc-kc","rc-dec"].forEach((id,i) => {
+    const node = document.getElementById(id), r = ready && a.regions[i];
+    node.querySelector("b").textContent = ["感知","隱藏","決策"][i] + "  " + (r ? percent(r) : "—");
+    node.querySelector("small").textContent = r ? r.active + " / " + r.total : "—";
+    node.style.setProperty("--fill", r ? percent(r) : "0%");
+  });
+  if (ready && a.sample !== lastSample) {
+    drawScope(a.active / a.total, preview);
+    lastSample = a.sample;
+  }
+}
+// 狀態輪詢
+async function pollState() {
+  try {
+    const r = await fetch("/api/state");
+    const st = await r.json();
+    currentState = st;
+    if (typeof st.burst_seq === "number" && st.burst_seq !== lastSeenBurstSeq) {
+      lastSeenBurstSeq = st.burst_seq;
+      localWaveAge = 0.0;
+    }
+
+    document.getElementById("clock").textContent = `t = ${Number(st.t).toFixed(2)} s`;
+    const modeEl = document.getElementById("badge-mode");
+    modeEl.textContent = st.mode;
+    modeEl.className = st.mode === "LIVE AGENT" ? "pill" : "pill warn";
+
+    const yoloEl = document.getElementById("badge-yolo");
+    yoloEl.textContent = st.yolo_loaded ? "YOLO: ACTIVE" : "YOLO: WAITING best.pt";
+    yoloEl.className = st.yolo_loaded ? "pill" : "pill warn";
+
+    renderMetrics(st);
+    document.getElementById("stats-bar").textContent = `HP ${st.hp ?? "—"} · GOLD ${st.gold ?? "—"}`;
+    document.getElementById("footer-status").textContent = st.mode === "LIVE AGENT" ? (st.controlling ? "AI CONTROL ENABLED" : "OBSERVATION ONLY") : st.mode;
+    const buttons = Object.keys(st.lobby_buttons || {});
+    if (st.mode === "LIVE AGENT" && buttons.length) {
+      document.getElementById("footer-status").textContent += " · 大廳辨識 " + buttons.join("、");
+    }
+    document.getElementById("footer-input").textContent = st.action_label || "IDLE";
+
+    Object.entries(keyBtnMap).forEach(([k, btn]) => {
+      btn.classList.toggle("active", k === st.action);
+    });
+
+    const tags = document.getElementById("yolo-tags");
+    tags.innerHTML = "";
+    const tagsNow = {...(st.detections || {})};
+    if (st.orb_candidates) tagsNow["晶球候選（僅偵測）"] = st.orb_candidates;
+    Object.entries(tagsNow).forEach(([k, v]) => {
+      const span = document.createElement("span");
+      span.className = "det-tag";
+      span.textContent = `${k}: ${v}`;
+      tags.appendChild(span);
+    });
+
+    const th = st.think || {};
+    const urgVal = Math.max(0, Math.min(1, Number(th.urgency ?? 0.08)));
+    const urgPct = Math.round(urgVal * 100);
+    const resGold = Number(th.reserve_gold ?? 50);
+    const pivots = Number(th.pivots ?? 0);
+    const budgetEl = document.getElementById("think-budget");
+    budgetEl.textContent = `${resGold <= 10 && urgVal >= 0.65 ? "破息鎖血" : "保息底線"} ${resGold}G · 轉陣 ${pivots}`;
+    budgetEl.style.color = urgVal >= 0.65 ? "#f87171" : (urgVal >= 0.45 ? "#fbbf24" : "#2dd4bf");
+
+    const urgFill = document.getElementById("urg-fill");
+    urgFill.style.width = `${urgPct}%`;
+    urgFill.style.background = urgVal >= 0.68 ? "#ef4444" : (urgVal >= 0.45 ? "#f59e0b" : "#2dd4bf");
+    const urgPctEl = document.getElementById("urg-pct");
+    urgPctEl.textContent = `${urgPct}%`;
+    urgPctEl.style.color = urgFill.style.background;
+
+    const reasonEl = document.getElementById("think-reason");
+    reasonEl.textContent = th.reason || "待命推演中";
+    reasonEl.style.borderLeftColor = th.deliberating ? "#2dd4bf" : "#fbbf24";
+
+    const routesWrap = document.getElementById("think-routes");
+    routesWrap.innerHTML = "";
+    const topRoutes = Array.isArray(th.top_routes) ? th.top_routes : [];
+    if (th.autonomous) {
+      const d = document.createElement("div");
+      d.className = "route-name";
+      d.style.color = "#38bdf8";
+      d.textContent = "PURE AUTONOMOUS // 零攻略純自主即時羈絆組陣";
+      routesWrap.appendChild(d);
+    } else if (topRoutes.length === 0) {
+      const d = document.createElement("div");
+      d.className = "route-name";
+      d.style.color = "var(--muted)";
+      d.textContent = "多線動態觀察進牌與裝備中（不硬鎖單陣）...";
+      routesWrap.appendChild(d);
+    } else {
+      topRoutes.slice(0, 3).forEach((rt) => {
+        const row = document.createElement("div");
+        row.className = "route-row";
+        const nameCol = document.createElement("div");
+        nameCol.className = "route-name";
+        const tierBadge = document.createElement("span");
+        tierBadge.className = "route-tier";
+        tierBadge.textContent = rt.tier || "A";
+        nameCol.appendChild(tierBadge);
+        nameCol.appendChild(document.createTextNode(`${rt.name || ""}${rt.core_2star ? " ★" + rt.core_2star : ""}`));
+
+        const barBg = document.createElement("div");
+        barBg.className = "route-bar-bg";
+        const barFill = document.createElement("div");
+        barFill.className = "route-bar-fill";
+        const pVal = Math.max(0, Math.min(100, Number(rt.pct || 0)));
+        barFill.style.width = `${pVal}%`;
+        barBg.appendChild(barFill);
+
+        const pctCol = document.createElement("div");
+        pctCol.className = "route-pct";
+        pctCol.textContent = `${pVal.toFixed(0)}%`;
+
+        row.appendChild(nameCol);
+        row.appendChild(barBg);
+        row.appendChild(pctCol);
+        routesWrap.appendChild(row);
+      });
+    }
+  } catch (e) {
+    renderMetrics({});
+    document.getElementById("badge-mode").textContent = "已斷線";
+  } finally {
+    setTimeout(pollState, 180);
+  }
+}
+pollState();
+
+</script>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
 // ========================
-// 1. 右上：高反差 8192 神經元 + 320 條 3D 突觸光束
+// 1. 右上：依模型尺寸繪製神經元 + 320 條 3D 突觸光束
 // ========================
 const brainWrap = document.getElementById("brain-wrap");
 const bScene = new THREE.Scene();
@@ -1059,65 +1357,8 @@ brainWrap.appendChild(bRen.domElement);
 const cnsGroup = new THREE.Group();
 bScene.add(cnsGroup);
 
-const N_SENS = 819;
-const N_KC = 5734;
-const N_DEC = 1639;
-const COUNT = N_SENS + N_KC + N_DEC; // 8192
-
-const positions = new Float32Array(COUNT * 3);
-const aRegion = new Float32Array(COUNT);
-const aAct = new Float32Array(COUNT);
-const thresh = new Float32Array(COUNT);
-const jitter = new Float32Array(COUNT);
-
-for (let i = 0; i < COUNT; i++) {
-  let x, y, z, reg;
-  if (i < N_SENS) {
-    // 視葉 Optic Lobes（左右翼蝴蝶狀，位於最左側）
-    reg = 0;
-    const lobe = i % 2 === 0 ? 1 : -1;
-    const u = Math.random() * Math.PI * 2;
-    const v = Math.acos(2 * Math.random() - 1);
-    const r = Math.cbrt(Math.random());
-    x = -2.25 + r * 0.78 * Math.sin(v) * Math.cos(u);
-    y = lobe * 0.88 + r * 0.85 * Math.sin(v) * Math.sin(u);
-    z = r * 0.62 * Math.cos(v);
-  } else if (i < N_SENS + N_KC) {
-    // 蕈狀體 Mushroom Body (5734 KC，雙瓣核心)
-    reg = 1;
-    const side = i % 2 === 0 ? 1 : -1;
-    const u = Math.random() * Math.PI * 2;
-    const v = Math.acos(2 * Math.random() - 1);
-    const r = Math.pow(Math.random(), 0.42);
-    x = -0.95 + r * 0.96 * Math.sin(v) * Math.cos(u);
-    y = side * 0.22 + r * 0.92 * Math.sin(v) * Math.sin(u);
-    z = r * 0.72 * Math.cos(v);
-  } else {
-    // 腹神經索 Ventral Nerve Cord (1639 決策群，向右侧延伸收束)
-    reg = 2;
-    const t = Math.random();
-    const spread = (1.0 - t * 0.76) * 0.64 + 0.06;
-    const ang = Math.random() * Math.PI * 2;
-    const rad = Math.sqrt(Math.random()) * spread;
-    x = 0.22 + t * 2.95;
-    y = Math.cos(ang) * rad;
-    z = Math.sin(ang) * rad * 0.65;
-  }
-  positions[i * 3] = x;
-  positions[i * 3 + 1] = y;
-  positions[i * 3 + 2] = z;
-  aRegion[i] = reg;
-  aAct[i] = 0.02;
-  // 每顆神經元有自己的激發門檻，營造真實點狀放電群聚
-  thresh[i] = 0.16 + Math.random() * 0.64;
-  jitter[i] = Math.random() * 6.283;
-}
-
-const pGeo = new THREE.BufferGeometry();
-pGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-pGeo.setAttribute("aRegion", new THREE.BufferAttribute(aRegion, 1));
-pGeo.setAttribute("aAct", new THREE.BufferAttribute(aAct, 1));
-
+let COUNT = 0, regionKey = "";
+let positions, aRegion, aAct, thresh, jitter, pGeo;
 const pMat = new THREE.ShaderMaterial({
   transparent: true,
   depthWrite: false,
@@ -1131,7 +1372,7 @@ const pMat = new THREE.ShaderMaterial({
       vRegion = aRegion;
       vAct = aAct;
       vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-      float sz = mix(1.9, 9.6, pow(aAct, 1.15));
+      float sz = mix(1.3, 4.4, pow(aAct, 1.15));
       gl_PointSize = sz * (6.2 / max(1.6, -mvPosition.z));
       gl_Position = projectionMatrix * mvPosition;
     }
@@ -1154,12 +1395,13 @@ const pMat = new THREE.ShaderMaterial({
         hot = mix(vec3(0.24, 0.66, 1.0), vec3(0.95, 0.92, 1.0), smoothstep(0.55, 1.0, vAct));
       }
       vec3 col = mix(dormant, hot, pow(vAct, 0.78));
-      float alpha = mix(0.055, 0.95, pow(vAct, 1.35)) * core;
+      float alpha = mix(0.045, 0.68, pow(vAct, 1.35)) * core;
       gl_FragColor = vec4(col, alpha);
     }
   `
 });
-cnsGroup.add(new THREE.Points(pGeo, pMat));
+const points = new THREE.Points(new THREE.BufferGeometry(), pMat);
+cnsGroup.add(points);
 
 // 320 條 3D 突觸傳導纖維（平時幾乎隱藏，決策瞬間閃耀）
 const FIBER_COUNT = 320;
@@ -1167,64 +1409,105 @@ const fiberPos = new Float32Array(FIBER_COUNT * 6);
 const fiberCol = new Float32Array(FIBER_COUNT * 6);
 const fiberSrc = new Int32Array(FIBER_COUNT);
 const fiberDst = new Int32Array(FIBER_COUNT);
-for (let f = 0; f < FIBER_COUNT; f++) {
-  let s, d;
-  if (f < 160) {
-    s = Math.floor(Math.random() * N_SENS);
-    d = N_SENS + Math.floor(Math.random() * N_KC);
-  } else {
-    s = N_SENS + Math.floor(Math.random() * N_KC);
-    d = N_SENS + N_KC + Math.floor(Math.random() * N_DEC);
-  }
-  fiberSrc[f] = s;
-  fiberDst[f] = d;
-  fiberPos[f * 6] = positions[s * 3];
-  fiberPos[f * 6 + 1] = positions[s * 3 + 1];
-  fiberPos[f * 6 + 2] = positions[s * 3 + 2];
-  fiberPos[f * 6 + 3] = positions[d * 3];
-  fiberPos[f * 6 + 4] = positions[d * 3 + 1];
-  fiberPos[f * 6 + 5] = positions[d * 3 + 2];
-}
 const fGeo = new THREE.BufferGeometry();
 fGeo.setAttribute("position", new THREE.BufferAttribute(fiberPos, 3));
 fGeo.setAttribute("color", new THREE.BufferAttribute(fiberCol, 3));
 const fMat = new THREE.LineBasicMaterial({
   vertexColors: true,
   transparent: true,
-  opacity: 0.72,
+  opacity: 0.44,
   blending: THREE.AdditiveBlending,
   depthWrite: false
 });
 cnsGroup.add(new THREE.LineSegments(fGeo, fMat));
 
-// 2D 放電波形示波器
-const scopeCanvas = document.getElementById("spike-scope");
-const scopeCtx = scopeCanvas.getContext("2d");
-const scopeHistory = Array(85).fill(0.05);
+function resizeBrain(widths) {
+  if (widths.length !== 3 || !widths.every(n => Number.isInteger(n) && n > 0 && n <= 65536)) return;
+  if (regionKey === widths.join("/")) return;
+  regionKey = widths.join("/");
+  const [N_SENS, N_KC, N_DEC] = widths;
+  COUNT = N_SENS + N_KC + N_DEC;
+  positions = new Float32Array(COUNT * 3);
+  aRegion = new Float32Array(COUNT);
+  aAct = new Float32Array(COUNT);
+  thresh = new Float32Array(COUNT);
+  jitter = new Float32Array(COUNT);
 
-function drawScope(pct01, isFiring) {
-  scopeHistory.push(pct01);
-  if (scopeHistory.length > 85) scopeHistory.shift();
-  const w = scopeCanvas.width, h = scopeCanvas.height;
-  scopeCtx.clearRect(0, 0, w, h);
-  scopeCtx.strokeStyle = "rgba(38, 54, 74, 0.5)";
-  scopeCtx.lineWidth = 1;
-  scopeCtx.beginPath();
-  scopeCtx.moveTo(0, h * 0.5);
-  scopeCtx.lineTo(w, h * 0.5);
-  scopeCtx.stroke();
-
-  scopeCtx.strokeStyle = isFiring ? "#fbbf24" : "#2dd4bf";
-  scopeCtx.lineWidth = 1.6;
-  scopeCtx.beginPath();
-  for (let i = 0; i < scopeHistory.length; i++) {
-    const x = (i / (scopeHistory.length - 1)) * w;
-    const y = h - 3 - Math.min(1, Math.max(0, scopeHistory[i])) * (h - 6);
-    if (i === 0) scopeCtx.moveTo(x, y);
-    else scopeCtx.lineTo(x, y);
+  for (let i = 0; i < COUNT; i++) {
+    let x, y, z, reg;
+    if (i < N_SENS) {
+      // 視葉 Optic Lobes（左右翼蝴蝶狀，位於最左側）
+      reg = 0;
+      const lobe = i % 2 === 0 ? 1 : -1;
+      const u = Math.random() * Math.PI * 2;
+      const v = Math.acos(2 * Math.random() - 1);
+      const r = Math.cbrt(Math.random());
+      x = -2.25 + r * 0.78 * Math.sin(v) * Math.cos(u);
+      y = lobe * 0.88 + r * 0.85 * Math.sin(v) * Math.sin(u);
+      z = r * 0.62 * Math.cos(v);
+    } else if (i < N_SENS + N_KC) {
+      // 蕈狀體 Mushroom Body (雙瓣核心)
+      reg = 1;
+      const side = i % 2 === 0 ? 1 : -1;
+      const u = Math.random() * Math.PI * 2;
+      const v = Math.acos(2 * Math.random() - 1);
+      const r = Math.pow(Math.random(), 0.42);
+      x = -0.95 + r * 0.96 * Math.sin(v) * Math.cos(u);
+      y = side * 0.22 + r * 0.92 * Math.sin(v) * Math.sin(u);
+      z = r * 0.72 * Math.cos(v);
+    } else {
+      // 腹神經索 Ventral Nerve Cord (決策群，向右侧延伸收束)
+      reg = 2;
+      const t = Math.random();
+      const spread = (1.0 - t * 0.76) * 0.64 + 0.06;
+      const ang = Math.random() * Math.PI * 2;
+      const rad = Math.sqrt(Math.random()) * spread;
+      x = 0.22 + t * 2.95;
+      y = Math.cos(ang) * rad;
+      z = Math.sin(ang) * rad * 0.65;
+    }
+    positions[i * 3] = x;
+    positions[i * 3 + 1] = y;
+    positions[i * 3 + 2] = z;
+    aRegion[i] = reg;
+    aAct[i] = 0.02;
+    // 每顆神經元有自己的激發門檻，營造真實點狀放電群聚
+    thresh[i] = 0.16 + Math.random() * 0.64;
+    jitter[i] = Math.random() * 6.283;
   }
-  scopeCtx.stroke();
+
+  pGeo = new THREE.BufferGeometry();
+  pGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  pGeo.setAttribute("aRegion", new THREE.BufferAttribute(aRegion, 1));
+  pGeo.setAttribute("aAct", new THREE.BufferAttribute(aAct, 1));
+
+
+  points.geometry.dispose();
+  points.geometry = pGeo;
+  brainWrap.dataset.neurons = COUNT;
+  for (let f = 0; f < FIBER_COUNT; f++) {
+    let s, d;
+    if (f < 160) {
+      s = Math.floor(Math.random() * N_SENS);
+      d = N_SENS + Math.floor(Math.random() * N_KC);
+    } else {
+      s = N_SENS + Math.floor(Math.random() * N_KC);
+      d = N_SENS + N_KC + Math.floor(Math.random() * N_DEC);
+    }
+    fiberSrc[f] = s;
+    fiberDst[f] = d;
+    fiberPos[f * 6] = positions[s * 3];
+    fiberPos[f * 6 + 1] = positions[s * 3 + 1];
+    fiberPos[f * 6 + 2] = positions[s * 3 + 2];
+    fiberPos[f * 6 + 3] = positions[d * 3];
+    fiberPos[f * 6 + 4] = positions[d * 3 + 1];
+    fiberPos[f * 6 + 5] = positions[d * 3 + 2];
+  }
+  fGeo.attributes.position.needsUpdate = true;
+  fGeo.computeBoundingSphere();
 }
+resizeBrain([24,48,24]);
+
 
 // ========================
 // 2. 右下：3D 果蠅踩戰棋鍵盤
@@ -1362,166 +1645,18 @@ function resizeAll() {
 window.addEventListener("resize", resizeAll);
 resizeAll();
 
-// 畫面串流自動重連
-const liveFeedImg = document.getElementById("live-feed");
-let lastReconnectAt = 0, streamErrorCount = 0, fallbackTimer = null;
-function stopFallbackPolling() { if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = null; } }
-function startFallbackPolling() {
-  if (fallbackTimer) return;
-  fallbackTimer = setInterval(() => { if (!document.hidden && liveFeedImg) liveFeedImg.src = `/api/frame?t=${Date.now()}`; }, 150);
-}
-function reconnectStream(force = false) {
-  if (!liveFeedImg) return;
-  const now = Date.now();
-  if (!force && now - lastReconnectAt < 1500) return;
-  lastReconnectAt = now;
-  stopFallbackPolling();
-  liveFeedImg.src = `/stream?t=${now}`;
-}
-if (liveFeedImg) {
-  liveFeedImg.addEventListener("error", () => {
-    streamErrorCount += 1;
-    if (streamErrorCount >= 3) {
-      startFallbackPolling();
-      setTimeout(() => { streamErrorCount = 0; reconnectStream(true); }, 6000);
-    } else setTimeout(() => reconnectStream(true), 800);
-  });
-  liveFeedImg.addEventListener("load", () => { streamErrorCount = 0; });
-}
-document.addEventListener("visibilitychange", () => { if (!document.hidden) reconnectStream(true); });
-window.addEventListener("focus", () => reconnectStream(false));
-window.addEventListener("online", () => reconnectStream(true));
-setInterval(() => { if (!document.hidden) reconnectStream(true); }, 180000);
-
-// 狀態輪詢
-async function pollState() {
-  try {
-    const r = await fetch("/api/state");
-    const st = await r.json();
-    currentState = st;
-    if (typeof st.burst_seq === "number" && st.burst_seq !== lastSeenBurstSeq) {
-      lastSeenBurstSeq = st.burst_seq;
-      localWaveAge = 0.0;
-    }
-
-    document.getElementById("clock").textContent = `t = ${Number(st.t).toFixed(2)} s`;
-    const modeEl = document.getElementById("badge-mode");
-    modeEl.textContent = st.mode;
-    modeEl.className = st.mode === "LIVE AGENT" ? "pill" : "pill warn";
-
-    const yoloEl = document.getElementById("badge-yolo");
-    yoloEl.textContent = st.yolo_loaded ? "YOLO: ACTIVE" : "YOLO: WAITING best.pt";
-    yoloEl.className = st.yolo_loaded ? "pill" : "pill warn";
-
-    document.getElementById("badge-gen").textContent = `GEN ${st.gen} · FLY #${st.fly_id}`;
-    document.getElementById("stats-bar").textContent = `HP ${st.hp ?? "—"} · GOLD ${st.gold ?? "—"}`;
-    document.getElementById("footer-status").textContent = st.mode === "LIVE AGENT" ? (st.controlling ? "AI CONTROL ENABLED" : "OBSERVATION ONLY") : st.mode;
-    const buttons = Object.keys(st.lobby_buttons || {});
-    if (st.mode === "LIVE AGENT" && buttons.length) {
-      document.getElementById("footer-status").textContent += " · 大廳辨識 " + buttons.join("、");
-    }
-    document.getElementById("footer-input").textContent = st.action_label || "IDLE";
-
-    Object.entries(keyBtnMap).forEach(([k, btn]) => {
-      btn.classList.toggle("active", k === st.action);
-    });
-
-    const tags = document.getElementById("yolo-tags");
-    tags.innerHTML = "";
-    Object.entries(st.detections || {}).forEach(([k, v]) => {
-      const span = document.createElement("span");
-      span.className = "det-tag";
-      span.textContent = `${k}: ${v}`;
-      tags.appendChild(span);
-    });
-
-    const th = st.think || {};
-    const urgVal = Math.max(0, Math.min(1, Number(th.urgency ?? 0.08)));
-    const urgPct = Math.round(urgVal * 100);
-    const resGold = Number(th.reserve_gold ?? 50);
-    const pivots = Number(th.pivots ?? 0);
-    const budgetEl = document.getElementById("think-budget");
-    budgetEl.textContent = `${resGold <= 10 && urgVal >= 0.65 ? "破息鎖血" : "保息底線"} ${resGold}G · 轉陣 ${pivots}`;
-    budgetEl.style.color = urgVal >= 0.65 ? "#f87171" : (urgVal >= 0.45 ? "#fbbf24" : "#2dd4bf");
-
-    const urgFill = document.getElementById("urg-fill");
-    urgFill.style.width = `${urgPct}%`;
-    urgFill.style.background = urgVal >= 0.68 ? "#ef4444" : (urgVal >= 0.45 ? "#f59e0b" : "#2dd4bf");
-    const urgPctEl = document.getElementById("urg-pct");
-    urgPctEl.textContent = `${urgPct}%`;
-    urgPctEl.style.color = urgFill.style.background;
-
-    const reasonEl = document.getElementById("think-reason");
-    reasonEl.textContent = th.reason || "待命推演中";
-    reasonEl.style.borderLeftColor = th.deliberating ? "#2dd4bf" : "#fbbf24";
-
-    const routesWrap = document.getElementById("think-routes");
-    routesWrap.innerHTML = "";
-    const topRoutes = Array.isArray(th.top_routes) ? th.top_routes : [];
-    if (th.autonomous) {
-      const d = document.createElement("div");
-      d.className = "route-name";
-      d.style.color = "#38bdf8";
-      d.textContent = "PURE AUTONOMOUS // 零攻略純自主即時羈絆組陣";
-      routesWrap.appendChild(d);
-    } else if (topRoutes.length === 0) {
-      const d = document.createElement("div");
-      d.className = "route-name";
-      d.style.color = "var(--muted)";
-      d.textContent = "多線動態觀察進牌與裝備中（不硬鎖單陣）...";
-      routesWrap.appendChild(d);
-    } else {
-      topRoutes.slice(0, 3).forEach((rt) => {
-        const row = document.createElement("div");
-        row.className = "route-row";
-        const nameCol = document.createElement("div");
-        nameCol.className = "route-name";
-        const tierBadge = document.createElement("span");
-        tierBadge.className = "route-tier";
-        tierBadge.textContent = rt.tier || "A";
-        nameCol.appendChild(tierBadge);
-        nameCol.appendChild(document.createTextNode(`${rt.name || ""}${rt.core_2star ? " ★" + rt.core_2star : ""}`));
-
-        const barBg = document.createElement("div");
-        barBg.className = "route-bar-bg";
-        const barFill = document.createElement("div");
-        barFill.className = "route-bar-fill";
-        const pVal = Math.max(0, Math.min(100, Number(rt.pct || 0)));
-        barFill.style.width = `${pVal}%`;
-        barBg.appendChild(barFill);
-
-        const pctCol = document.createElement("div");
-        pctCol.className = "route-pct";
-        pctCol.textContent = `${pVal.toFixed(0)}%`;
-
-        row.appendChild(nameCol);
-        row.appendChild(barBg);
-        row.appendChild(pctCol);
-        routesWrap.appendChild(row);
-      });
-    }
-  } catch (e) {}
-}
-setInterval(pollState, 120);
-pollState();
-
 // 主動畫迴圈
 const clock = new THREE.Clock();
-let frameTick = 0;
-const stateChip = document.getElementById("brain-state-chip");
-const rcSensEl = document.getElementById("rc-sens");
-const rcKcEl = document.getElementById("rc-kc");
-const rcDecEl = document.getElementById("rc-dec");
-const spikeRateEl = document.getElementById("spike-rate");
-
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(0.05, clock.getDelta());
   const t = clock.getElapsedTime();
   localWaveAge += dt;
-  frameTick += 1;
+
 
   const neural = currentState.neural || Array(96).fill(0.05);
+  const regions = currentState.activity?.regions;
+  if (regions?.length === 3) resizeBrain(regions.map(r => r.total));
   const activeKey = currentState.action || "WAIT";
   const serverBurst = Number(currentState.burst_level || 0);
   const waveEnv = Math.max(0, Math.exp(-localWaveAge * 1.45));
@@ -1532,7 +1667,8 @@ function animate() {
   const waveX = -2.7 + Math.min(1.25, localWaveAge / 0.62) * 6.4;
 
   const actAttr = pGeo.attributes.aAct;
-  let cSens = 0, cKc = 0, cDec = 0;
+  const directPPO = currentState.activity?.model === "PPO" && neural.length === COUNT;
+
 
   for (let i = 0; i < COUNT; i++) {
     const reg = aRegion[i];
@@ -1547,6 +1683,11 @@ function animate() {
       ch = neural[(i + reg * 7) % neural.length] || 0.05;
     }
 
+    if (directPPO) {
+      // One point per PPO neuron, with only per-layer brightness normalization.
+      actAttr.array[i] = ch;
+      continue;
+    }
     const px = positions[i * 3];
     const waveBoost = localWaveAge < 1.05 ? Math.exp(-Math.pow((px - waveX) * 1.25, 2)) * 0.65 : 0.0;
     const microFlicker = 0.85 + 0.15 * Math.sin(t * 14.0 + jitter[i]);
@@ -1570,11 +1711,6 @@ function animate() {
     const next = prev + (targetAct - prev) * (targetAct > prev ? 0.42 : 0.14);
     actAttr.array[i] = next;
 
-    if (next > 0.30) {
-      if (reg === 0) cSens++;
-      else if (reg === 1) cKc++;
-      else cDec++;
-    }
   }
   actAttr.needsUpdate = true;
 
@@ -1597,27 +1733,7 @@ function animate() {
   }
   fGeo.attributes.color.needsUpdate = true;
 
-  if (frameTick % 4 === 0) {
-    const totalActive = cSens + cKc + cDec;
-    const pct = (totalActive / COUNT) * 100;
-    const hz = (pct * 0.85 + burst * 18.0);
-    spikeRateEl.textContent = `${pct.toFixed(1)}% ACTIVE · ${hz.toFixed(1)} Hz`;
-    rcSensEl.textContent = `SENS ${cSens}/${N_SENS}`;
-    rcKcEl.textContent = `KC ${cKc}/${N_KC}`;
-    rcDecEl.textContent = `DEC ${cDec}/${N_DEC}`;
-    const isDelib = Boolean(currentState.think && currentState.think.deliberating);
-    if (isFiring && activeKey === "WAIT" && isDelib) {
-      stateChip.textContent = "THINKING · 2.8Hz LOOKAHEAD";
-      stateChip.className = "state-chip thinking";
-    } else if (isFiring) {
-      stateChip.textContent = `FIRING · ${currentState.action_label || activeKey}`;
-      stateChip.className = "state-chip firing";
-    } else {
-      stateChip.textContent = "STANDBY · QUIET";
-      stateChip.className = "state-chip";
-    }
-    drawScope(pct / 100, isFiring);
-  }
+
 
   cnsGroup.rotation.y = Math.sin(t * 0.28) * 0.26;
   cnsGroup.rotation.x = Math.cos(t * 0.22) * 0.07;
@@ -1762,6 +1878,14 @@ class FlylockHandler(BaseHTTPRequestHandler):
         now = time.time()
         if self.path == "/api/update":
             with state_lock:
+                seq = data.get("sent_ns",0)
+                if type(seq) is int and 0 < seq < LIVE_STATE["received_seq"] and now-LIVE_STATE["last_agent_push"] < 8:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                LIVE_STATE["received_seq"] = seq if type(seq) is int else 0
+                LIVE_STATE["activity"] = data.get("activity")
+                LIVE_STATE["mode"] = "LIVE AGENT"
                 for k in ("action", "action_label", "hp", "gold", "gen", "fly_id", "controlling", "lobby_buttons"):
                     if k in data:
                         LIVE_STATE[k] = data[k]
@@ -1810,7 +1934,7 @@ class FlylockHandler(BaseHTTPRequestHandler):
                 new_act = data.get("action", prev_act)
                 neural_delta = 0.0
                 if "neural" in data and isinstance(data["neural"], list) and len(data["neural"]) > 0:
-                    incoming = [float(x) for x in data["neural"][:8192]]
+                    incoming = [float(x) for x in data["neural"][:65536]]
                     if len(prev_neural) == len(incoming):
                         step_s = max(1, len(incoming) // 96)
                         a_sub = prev_neural[::step_s]
@@ -1835,6 +1959,11 @@ class FlylockHandler(BaseHTTPRequestHandler):
                     LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
         elif self.path == "/api/test_action":
             with state_lock:
+                if now-LIVE_STATE["last_agent_push"] < 8:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                LIVE_STATE.update(activity=None,mode="MANUAL TEST")
                 act = data.get("action", "WAIT")
                 LIVE_STATE["action"] = act
                 LIVE_STATE["action_label"] = data.get("action_label", "IDLE")

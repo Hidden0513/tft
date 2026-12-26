@@ -1,4 +1,4 @@
-"""8192 神經元端到端大腦訓練與評估管線：去雜訊多核心 BC + DAgger 暖啟動 -> 自主 PPO 強化學習 vs CommanderFly。
+"""可變寬度端到端大腦訓練與評估管線：去雜訊多核心 BC + DAgger 暖啟動 -> 自主 PPO 強化學習 vs CommanderFly。
 
 支援指令：
   py -3.12 -X utf8 tft_ppo_train.py --smoke                       # 快速煙霧測試（含 BC + PPO + 評估）
@@ -29,7 +29,7 @@ import torch.nn.functional as F
 
 from tft_commander import CommanderFly, extract_macro_pn
 from tft_evaluator import MAX_BENCH, StrategyWeights, UnitState, simulate_add_unit
-from tft_ppo_brain import PPOBrain, TOTAL_NEURONS, load_brain, load_brain_checkpoint, save_brain
+from tft_ppo_brain import PPOBrain, load_brain, load_brain_checkpoint, save_brain
 from tft_ppo_env import (
     A_BUY,
     A_DEPLOY,
@@ -515,19 +515,23 @@ def train(args):
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     shared = Shared()
-    print(f"device={device} obs_dim={shared.obs_dim} actions={N_ACTIONS} neurons={TOTAL_NEURONS}")
-    model = PPOBrain(shared.obs_dim, N_ACTIONS).to(device)
     out = ROOT / args.out
-
-    resumed_ok = False
-    if args.resume and out.exists():
-        ck_m, ck_extra = load_brain_checkpoint(out, device)
-        if ck_m.obs_dim == shared.obs_dim and ck_m.n_actions == N_ACTIONS:
-            model.load_state_dict(ck_m.state_dict())
-            resumed_ok = True
-            print(f"resume from {out} (prev extra={ck_extra})")
-        else:
-            print(f"[提示] 既有 {out.name} obs_dim={ck_m.obs_dim} 與新版 {shared.obs_dim} 不同，自動重新預訓練")
+    resumed_ok = args.resume
+    lineage = {}
+    if resumed_ok:
+        model, ck_extra = load_brain_checkpoint(out, device)
+        if model.obs_dim != shared.obs_dim or model.n_actions != N_ACTIONS:
+            raise ValueError("Incompatible PPO checkpoint, refusing to overwrite it")
+        print(f"resume from {out} (prev extra={ck_extra})")
+        if "allocation" in ck_extra:
+            lineage["allocation"] = ck_extra["allocation"]
+        if ck_extra.get("stage") == "distillation":
+            lineage["distillation"] = ck_extra
+        elif "distillation" in ck_extra:
+            lineage["distillation"] = ck_extra["distillation"]
+    else:
+        model = PPOBrain(shared.obs_dim, N_ACTIONS).to(device)
+    print(f"device={device} obs_dim={shared.obs_dim} actions={N_ACTIONS} neurons={model.total_neurons}")
 
     best_key = (float("inf"), float("inf"))
     log = []
@@ -739,12 +743,18 @@ def train(args):
                 }
             )
             cand_key = (round(0.5 * er + 0.5 * er_auto, 4), -round(fit + fit_auto, 4))
+            if getattr(args, "keep_evals", False):
+                save_brain(model, out.with_name(f"{out.stem}_u{upd}.pt"),
+                           {**lineage, **log[-1], "stage": "ppo", "seed": args.seed})
             if cand_key < best_key:
                 best_key = cand_key
                 save_brain(
                     model,
                     out,
                     {
+                        **lineage,
+                        "stage": "ppo",
+                        "seed": args.seed,
                         "eval_rank": er,
                         "top4": top4,
                         "top1": win1,
@@ -772,14 +782,14 @@ def run_benchmark(model: PPOBrain, shared: Shared, games: int, device: str) -> N
     er, t4, w1, fit, mhp = eval_ppo(model, shared, games, device, hide_guide=False)
     base = eval_commander(shared, games, hide_guide=False)
     print(f"\n=== 同種子標準對照 ({games} 場, 種子 {EVAL_SEED} 起) ===")
-    print(f"PPO 8192 (greedy)   : avg_rank={er:.2f} top4={t4:.0%} top1={w1:.0%} fitness={fit:.2f} avg_hp={mhp:.1f}")
+    print(f"PPO {model.total_neurons} (greedy)   : avg_rank={er:.2f} top4={t4:.0%} top1={w1:.0%} fitness={fit:.2f} avg_hp={mhp:.1f}")
     for k, v in base.items():
         print(f"{k:<20}: avg_rank={v[0]:.2f} top4={v[1]:.0%} top1={v[2]:.0%} fitness={v[3]:.2f} avg_hp={v[4]:.1f}")
 
     er_a, t4_a, w1_a, fit_a, mhp_a = eval_ppo(model, shared, games, device, hide_guide=True)
     base_a = eval_commander(shared, games, hide_guide=True)
     print(f"\n=== 同種子【零攻略純自主組陣】對照 ({games} 場, 無 choko_meta 陣容表) ===")
-    print(f"PPO 8192 (自主學習) : avg_rank={er_a:.2f} top4={t4_a:.0%} top1={w1_a:.0%} fitness={fit_a:.2f} avg_hp={mhp_a:.1f}")
+    print(f"PPO {model.total_neurons} (自主學習) : avg_rank={er_a:.2f} top4={t4_a:.0%} top1={w1_a:.0%} fitness={fit_a:.2f} avg_hp={mhp_a:.1f}")
     for k, v in base_a.items():
         print(f"{k + ' (無攻略)':<20}: avg_rank={v[0]:.2f} top4={v[1]:.0%} top1={v[2]:.0%} fitness={v[3]:.2f} avg_hp={v[4]:.1f}")
 
@@ -821,6 +831,7 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--out", default="ppo_best.pt")
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--keep-evals", action="store_true", help="另存每個評估點的模型")
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--eval-only", action="store_true")

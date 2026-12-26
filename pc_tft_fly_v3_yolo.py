@@ -25,6 +25,7 @@ from tft_carousel import carousel_visible, ring_units, intercept, tactician, con
 from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match
 from tft_strategy import reserve as bank_reserve
 from tft_fly_learning import NormalSessionLearner, resting_pn
+from tft_flylock_ui import ReadoutMonitor, measured_activity
 
 # =========================
 # 0. DPI 感知與 Windows 原生虛擬輸入（適用 2K 全螢幕）
@@ -514,8 +515,8 @@ class DrosophilaBrain:
         kc[top_idx] = top_values
         return kc / (torch.linalg.vector_norm(kc) + 1e-6)
 
-    @staticmethod
-    def _readout(pn, kc, logits):
+    def _readout(self, pn, kc, logits):
+        self.last_activity = measured_activity("Fly V3",pn.device,(pn,kc,logits))
         pn_vis = (pn.reshape(8, 3).amax(dim=1) * 1.15).clamp(0.12, 1.0)
         kc_groups = (kc.reshape(8, -1).amax(dim=1) * 5.2).clamp(0.10, 1.0)
         mbon_norm = ((logits - logits.min()) / (logits.max() - logits.min() + 1e-6)).clamp(0.10, 1.0)
@@ -713,11 +714,13 @@ def extract_yolo_detections(res, input_size=YOLO_INPUT_SIZE, frame_for_teams=Non
 
 def push_flylock(action_code: str, action_label: str, neural_24: list, hp, gold, gen: int, fly_id: int,
                  *, controlling=False, lobby_buttons=None, capture_region=None, boxes=None, detections=None,
-                 yolo_loaded=True, think=None):
+                 yolo_loaded=True, think=None, activity=None):
     payload = {
         "action": action_code,
         "action_label": action_label,
-        "neural": [round(float(v), 3) for v in neural_24[:8192]],
+        "neural": [round(float(v), 3) for v in neural_24],
+        "activity": activity,
+        "sent_ns": time.monotonic_ns(),
         "hp": int(hp) if hp is not None else None,
         "gold": int(gold) if gold is not None else None,
         "gen": int(gen),
@@ -1544,7 +1547,7 @@ def main():
     parser.add_argument("--autonomous", action="store_true", help="PPO 大腦忽略靜態攻略表，完全依即時進牌與羈絆斷點自主組陣")
     parser.add_argument("--think-mode", dest="think_mode", action="store_true", default=True, help="啟用攻略動態 Top-3 參考＋多步推演思考大腦（預設開啟）")
     parser.add_argument("--no-think-mode", dest="think_mode", action="store_false", help="停用多步推演思考引擎，退回單步反射模式")
-    parser.add_argument("--brain", choices=("ppo", "commander", "auto"), default="ppo", help="決策大腦引擎（預設 ppo 端到端 8192 大腦，缺權重時自動退回 commander）")
+    parser.add_argument("--brain", choices=("ppo", "commander", "auto"), default="ppo", help="決策大腦引擎（預設 ppo 端到端大腦，缺權重時自動退回 commander）")
     parser.add_argument("--legacy-brain", action="store_true", help="停用統一評分＋離線果蠅指揮官，改回舊規則模式")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     args = parser.parse_args()
@@ -1623,8 +1626,14 @@ def main():
             think_mode=bool(args.think_mode),
         )
 
+    meter = None
+    if live_bridge is not None:
+        meter = ReadoutMonitor(ppo=live_bridge.ppo_brain,commander=live_bridge.commander,
+                               checkpoint=(live_bridge.ppo_path if live_bridge.ppo_brain is not None
+                                           else live_bridge.commander_path).name)
+
     def pulse(ctrl=False):
-        # 非決策與戰鬥畫面持續執行 2~3 Hz 8192 PPO 大腦反事實推演，FLYLOCK 腦部全程真實活化。
+        # 非決策與戰鬥畫面持續執行 2~3 Hz PPO 大腦反事實推演，FLYLOCK 腦部全程真實活化。
         if live_bridge is not None and (live_bridge.ppo_brain is not None or live_bridge.commander is not None):
             return live_bridge.pulse(gold=gold, hp=hp, stage=previous_stage or "")
         return pop.active_fly.activity(resting_pn(last_pn, hp, gold, controlling=ctrl))
@@ -1635,11 +1644,17 @@ def main():
             if (live_bridge is not None and getattr(live_bridge, "think_mode", False))
             else None
         )
+        activity = (getattr(pop.active_fly,"last_activity",None) if len(neural_24)==24
+                    else meter.measurement if meter else None)
+        if activity:
+            activity = dict(activity, requested="Fly V3" if args.legacy_brain else args.brain,
+                            context="背景推演" if (think_payload or {}).get("deliberating") else
+                                    "對局推論" if controlling else "觀察推論")
         push_flylock(
             action_code, action_label, neural_24, hp_val, gold_val, pop.gen, pop.current_idx + 1,
             controlling=controlling, lobby_buttons=lobby_buttons,
             capture_region=last_capture_region, boxes=last_yolo_boxes, detections=last_det_counts,
-            yolo_loaded=True, think=think_payload,
+            yolo_loaded=True, think=think_payload, activity=activity,
         )
 
     if args.image:
@@ -1660,7 +1675,8 @@ def main():
         valid[ACT_IDX["WAIT"]] = 1.0
         _, neural = pop.active_fly.forward(pn, valid, np.zeros(15), record=False)
         push_flylock("WAIT", "IDLE", neural, hp, gold, pop.gen, pop.current_idx + 1,
-                     boxes=img_boxes, detections=img_counts, yolo_loaded=True)
+                     boxes=img_boxes, detections=img_counts, yolo_loaded=True,
+                     activity=dict(pop.active_fly.last_activity,context="離線截圖"))
         time.sleep(0.5)
         return
 
@@ -1737,7 +1753,7 @@ def main():
                     return
 
     if playing:
-        from tft_board import canonical, correct_teams, BoardPlan, get_level, roster, preparation, has_space, find_anvil, anvil_choice, bench_slot
+        from tft_board import canonical, correct_teams, BoardPlan, get_level, read_level_xp, roster, preparation, has_space, find_anvil, anvil_choice, bench_slot
         from tft_orbs import OrbDetector, crossing, coins
         board_plan = BoardPlan(args.play_match)
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
@@ -3062,8 +3078,8 @@ def main():
                                 else:
                                     last_shop_hits = meta_guard.match_shop(shop_names, owned_names=_owned_b, stage=stage)
                             cur_board, cur_bench = roster(canon_now)
-                            cur_lv = get_level(canon_now, ocr_engine)
-                            live_bridge.sync_level(cur_lv, len(cur_board))
+                            cur_lv, seen_xp, seen_need = read_level_xp(canon_now, ocr_engine)
+                            live_bridge.sync_level(cur_lv, len(cur_board), seen_xp, seen_need)
                             has_open_now = has_space(canon_now)
                             in_prep_now = bool(cur_board and not board_plan.collapsed(cur_bench))
                             blocked_orb = bool(
@@ -3188,7 +3204,11 @@ def main():
                                 want_f = (rem_xp_b + 3) // 4
                                 res_f = 0 if (gold >= 76 or (live_bridge.think_mode and live_bridge.think_engine.memory.urgency >= 0.70)) else (live_bridge.think_engine.memory.reserve_gold if live_bridge.think_mode else 50)
                                 afford_f = max(1, (gold - res_f) // 4)
-                                n_f = max(1, min(want_f, afford_f, 10))
+                                # Follow the evaluated XP spend, including a single pre-level tap.
+                                planned_f = live_decision.level_clicks or afford_f
+                                n_f = min(want_f, planned_f, gold // 4, 10)
+                                if n_f <= 0:
+                                    break
                                 print(f"[指揮官][速射x{n_f}] {stage} {live_decision.summary}")
                                 emit_flylock(b_code, f"{b_label} x{n_f}", live_decision.neural_24, hp, gold, controlling=True)
                                 f_sent = 0
@@ -3210,7 +3230,7 @@ def main():
                                 after_b = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
                                 bal_after = read_balance(after_b, ocr_engine)
                                 spent_f = max(0, (gold - bal_after) // 4) if (bal_after is not None and gold is not None and bal_after < gold) else 0
-                                ok_b = spent_f > 0
+                                ok_b = (0 < spent_f <= f_sent and gold - bal_after == 4 * spent_f)
                                 if ok_b:
                                     live_bridge.on_level_click(spent_f)
                                     used.extend(["F_LEVEL"] * spent_f)
@@ -3472,7 +3492,7 @@ def main():
                 dirty = True
                 episode_steps += 1
 
-            # 8. 推送真實神經放電與動作給 FLYLOCK 儀表板（戰鬥與等待幀以 2~3 Hz 背景反事實推演驅動 8192 神經元）
+            # 8. 推送真實神經放電與動作給 FLYLOCK 儀表板（戰鬥與等待幀以 2~3 Hz 背景反事實推演驅動 全層神經元）
             if playing:
                 act_code, act_label = "WAIT", f"{stage} 思考推演" if (live_bridge is not None and live_bridge.think_mode) else f"{stage} 等待"
             if act_code == "WAIT" and live_bridge is not None and live_bridge.think_mode:

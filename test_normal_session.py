@@ -21,6 +21,29 @@ class SessionTest(unittest.TestCase):
             self.s.sent(act[0],self.t)
             return act[0]
 
+    def test_standalone_card_labels_near_left_edge(self):
+        from unittest.mock import patch
+        from tft_auto_queue import observe_mode_cards
+        frame = np.zeros((1440, 2560, 3), np.uint8)
+        frame[650:670, 907:946] = 1
+        frame[1130:1150, 907:980] = 2
+
+        def read(engine, crop):
+            labels = []
+            for marker, name in [(1, "一般"), (2, "雙人搭檔")]:
+                y, x = np.where(crop[:, :, 0] == marker)
+                if len(x) and x.min() > 0:
+                    labels.append((name, np.array([[x.mean(), y.mean()]]), .95))
+            return labels
+
+        with patch("tft_auto_queue.read_ocr", side_effect=read):
+            cards = observe_mode_cards(frame, None)
+            self.assertIn("一般", cards)
+            self.assertNotIn("積分對戰", cards)
+            self.assertLess(abs(cards["一般"][0] - 926), 2)
+            frame[1130:1150] = 0
+            self.assertEqual(observe_mode_cards(frame, None), {})
+
     def test_two_games(self):
         for n in (1,2):
             self.assertEqual(self.click("TFT 首頁","遊玩"),"遊玩")

@@ -2,6 +2,27 @@
 
 Windows 上的獨立版 TFT 畫面辨識與決策專案。YOLO 偵測物件，RapidOCR 讀取商店和對局資訊，代理依照棋盤、攻略與經濟狀態做決策。視覺模型針對繁體中文介面校準，其他解析度或介面版本仍須驗證。
 
+## PPO 24576 權重
+
+這一版的感知、隱藏和決策層各有 8,192、5,760、10,624 個神經元。程式碼、海克斯離線模型與升級偏好模型都在 Git 內。大型 [PPO 權重](https://github.com/Hidden0513/tft/releases/download/ppo-24576-bdce3d42/ppo_best.pt) 放在 [GitHub Release](https://github.com/Hidden0513/tft/releases/tag/ppo-24576-bdce3d42)，單獨執行 git pull 不會更新本機的 ppo_best.pt。
+
+在專案根目錄執行下列 PowerShell 指令即可下載並驗證檔案。若已有訓練成果，先關閉代理並另行保存舊權重。指令會保留已有的同名檔案。
+
+```powershell
+$expected = 'bdce3d427c2fd38a64f18dfb6fb2d4d9607eadca31725c730c850cf1e74df32d'
+if (Test-Path -LiteralPath './ppo_best.pt') { throw '已有 ppo_best.pt，請先另存現有權重。' }
+$tmp = Join-Path (Get-Location) ([guid]::NewGuid().ToString() + '.tmp')
+try {
+    Invoke-WebRequest -Uri 'https://github.com/Hidden0513/tft/releases/download/ppo-24576-bdce3d42/ppo_best.pt' -OutFile $tmp
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash -ne $expected) { throw 'SHA-256 不符，下載中止。' }
+    Move-Item -LiteralPath $tmp -Destination './ppo_best.pt' -ErrorAction Stop
+} finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp }
+}
+```
+
+儀表板按實際輸出的非零值計算活化率。3,470 筆離線驗證平均為 82.24%，實際數字會隨局面變化。[效果讀取](AUGMENT_OFFLINE.md)及[海克斯情境選擇](AUGMENT_POLICY_OFFLINE.md)為離線研究，未接入實戰選牌。
+
 ## 安裝與觀察
 
 已使用 Windows、Python 3.12 和 NVIDIA CUDA 環境測試。使用符合本機驅動的 PyTorch 版本，開發環境使用 torch 2.11.0 和 torchvision 0.26.0 的 cu128 版本。

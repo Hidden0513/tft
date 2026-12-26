@@ -1,13 +1,13 @@
-"""實戰橋接層：支援 8192 神經元端到端 PPO 自主大腦（--brain ppo）與 CommanderFly（--brain commander）雙引擎切換。
+"""實戰橋接層：支援 神經元端到端 PPO 自主大腦（--brain ppo）與 CommanderFly（--brain commander）雙引擎切換。
 
 設計原則：
 1. 完整沿用既有 BoardPlan 的座標、雙幀像素驗證、裝備合成與 RecycleTrial 回收流程。
 2. 當啟用 --brain ppo（且 ppo_best.pt 存在）時：
    - 所有決策（DEPLOY 上棋、SWAP 替換、SHOP_1..5 買牌、SELL 賣牌、F_LEVEL 升等、D_REROLL 刷牌、WAIT）
-     均由 8192 神經元 PPOBrain 直接對原子動作遮罩做前向推論選出，完全不經 UnifiedEvaluator / StrategyWeights。
+     均由 神經元 PPOBrain 直接對原子動作遮罩做前向推論選出，完全不經 UnifiedEvaluator / StrategyWeights。
    - 支援實戰對局中的線上自主強化學習（PPOOnlineLearner）：每回合依血量變化累積獎勵、完賽結算名次安全微調權重，
      未完賽或中途退出自動回滾快照不汙染存檔。
-   - 直接輸出 PPOBrain.activity_ui()（8192 顆真實神經元放電）驅動 FLYLOCK 3D 腦波點雲。
+   - 直接輸出 PPOBrain.activity_ui()（全部真實神經元放電）驅動 FLYLOCK 3D 腦波點雲。
 3. 當指定 --brain commander（或尚未訓練出 ppo_best.pt 時自動退回）則維持原有 CommanderFly + UnifiedEvaluator 流程。
 """
 from __future__ import annotations
@@ -39,7 +39,7 @@ from tft_evaluator import (
     UnitState,
     simulate_add_unit,
 )
-from tft_ppo_brain import PPOBrain, PPOOnlineLearner, load_brain, save_brain
+from tft_ppo_brain import PPOBrain, PPOOnlineLearner, load_brain, load_brain_checkpoint, save_brain
 from tft_ppo_env import (
     A_BUY,
     A_DEPLOY,
@@ -72,11 +72,12 @@ MAX_CLEAN_FINAL_GOLD = 80
 @dataclass(frozen=True)
 class LiveDecision:
     act_code: str
-    neural_24: list[float]  # 相容舊欄位名；PPO 模式下攜帶完整 8192 維正規化神經元活化
+    neural_24: list[float]  # 相容舊欄位名；PPO 模式下攜帶完整 正規化神經元活化
     weights: StrategyWeights
     candidate: ActionCandidate
     sell_target: Optional[tuple[int, int, str, str]] = None  # (x, y+48, name, reason)
     summary: str = ""
+    level_clicks: int = 0
 
 
 def _shop_slots_bought_since_roll(used: Sequence[str]) -> set[int]:
@@ -131,9 +132,12 @@ class LiveCommanderBridge:
         self.think_mode = bool(think_mode)
         self.requested_brain = brain
         self.catalog = catalog if catalog is not None else Catalog.from_source_file(src)
+        from tft_level_prior import configure_xp
+        configure_xp(self.catalog)
         self.evaluator = UnifiedEvaluator(self.catalog)
 
         self.ppo_path: Path = ppo_file
+        self.ppo_extra = {}
         self.ppo_brain: Optional[PPOBrain] = ppo_brain
         self.ppo_shared: Optional[Shared] = None
         self.ppo_learner: Optional[PPOOnlineLearner] = None
@@ -145,7 +149,7 @@ class LiveCommanderBridge:
             try:
                 shared = Shared(source_path=src if src.exists() else None)
                 if self.ppo_brain is None and ppo_file.exists():
-                    loaded = load_brain(ppo_file, device=self.device)
+                    loaded, self.ppo_extra = load_brain_checkpoint(ppo_file, device=self.device)
                     if loaded.obs_dim == shared.obs_dim and loaded.n_actions == N_ACTIONS:
                         self.ppo_brain = loaded
                     else:
@@ -161,7 +165,9 @@ class LiveCommanderBridge:
                     if bak_file.exists():
                         try:
                             cand_anc = load_brain(bak_file, device=self.device)
-                            if cand_anc.obs_dim == self.ppo_brain.obs_dim and cand_anc.n_actions == self.ppo_brain.n_actions:
+                            if (cand_anc.obs_dim == self.ppo_brain.obs_dim
+                                    and cand_anc.n_actions == self.ppo_brain.n_actions
+                                    and cand_anc.widths == self.ppo_brain.widths):
                                 anchor_brain = cand_anc
                         except Exception:
                             anchor_brain = None
@@ -174,9 +180,10 @@ class LiveCommanderBridge:
                         anchor_model=anchor_brain,
                         kl_coef=0.08,
                     )
+                    self.ppo_learner.online_updates = int(self.ppo_extra.get("online_updates", 0))
                     self.ppo_learner.capture_snapshot()
                     print(
-                        f"[PPO大腦] 已啟用 8192 神經元端到端自主決策大腦 "
+                        f"[PPO大腦] 已啟用 {self.ppo_brain.total_neurons} 神經元端到端自主決策大腦 "
                         f"({ppo_file.name if ppo_file.exists() else 'in-memory'}, device={self.device}, "
                         f"零攻略自主={self.autonomous})"
                     )
@@ -219,7 +226,7 @@ class LiveCommanderBridge:
         self._match_settled: bool = False
         self.last_weights: StrategyWeights = StrategyWeights()
         self.last_action_biases: dict[str, float] = {}
-        self.last_neural_24: list[float] = [0.05] * (8192 if self.active_brain == "ppo" else 96)
+        self.last_neural_24: list[float] = [0.05] * (self.ppo_brain.total_neurons if self.active_brain == "ppo" else 96)
         meta_file = root / "choko_meta.json"
         self.think_engine = ThinkEngine(
             self.catalog,
@@ -239,7 +246,7 @@ class LiveCommanderBridge:
             if self.ppo_path.exists() and not bak.exists():
                 shutil.copy2(self.ppo_path, bak)
             updates = self.ppo_learner.online_updates if self.ppo_learner is not None else 0
-            save_brain(self.ppo_brain, self.ppo_path, {"online_updates": updates, "reason": reason})
+            save_brain(self.ppo_brain, self.ppo_path, {**self.ppo_extra, "online_updates": updates, "reason": reason})
             print(f"[PPO大腦][自主學習] 已安全更新權重至 {self.ppo_path.name}（{reason}，累計實戰進化 {updates} 場）")
         except Exception as exc:
             print(f"[PPO大腦][自主學習] 存檔失敗：{exc}")
@@ -403,18 +410,23 @@ class LiveCommanderBridge:
     def on_level_click(self, clicks: int = 1) -> None:
         self.live_xp = int(getattr(self, "live_xp", 0)) + 4 * max(1, int(clicks))
 
-    def sync_level(self, observed_level: Optional[int], board_len: int) -> int:
+    def sync_level(self, observed_level: Optional[int], board_len: int,
+                   observed_xp: Optional[int] = None, observed_need: Optional[int] = None) -> int:
         prev_lv = int(getattr(self, "last_level", 1) or 1)
         if observed_level is not None and 1 <= int(observed_level) <= MAX_LEVEL:
             obs_lv = int(observed_level)
             if obs_lv > prev_lv:
-                need = self.catalog.xp_needed(prev_lv) if prev_lv < MAX_LEVEL else 0
+                need = sum(self.catalog.xp_needed(lv) for lv in range(prev_lv, obs_lv))
                 self.live_xp = max(0, int(getattr(self, "live_xp", 0)) - need)
             self.last_level = max(self.last_level, obs_lv)
+            if (obs_lv == self.last_level and observed_xp is not None
+                    and observed_need == self.catalog.xp_needed(obs_lv)
+                    and 0 <= observed_xp < observed_need):
+                self.live_xp = observed_xp
         return max(self.last_level, min(MAX_LEVEL, max(1, int(board_len))))
 
     # ------------------------------------------------------------------
-    # PPO 8192 端到端編碼與記錄工具
+    # PPO 端到端編碼與記錄工具
     # ------------------------------------------------------------------
     def _encode_ppo_state(self, state: GameState, used: Sequence[str]) -> np.ndarray:
         assert self.ppo_shared is not None
@@ -506,8 +518,8 @@ class LiveCommanderBridge:
         *,
         force: bool = False,
     ) -> tuple[list[float], dict]:
-        """戰鬥與待機期間執行 2~3 Hz 反事實背景推演，維持 8192 神經元動態活化與思考摘要同步。"""
-        vec_8192, summary = self.think_engine.background_deliberate(
+        """戰鬥與待機期間執行 2~3 Hz 反事實背景推演，維持 神經元動態活化與思考摘要同步。"""
+        activity_vec, summary = self.think_engine.background_deliberate(
             gold=gold,
             hp=hp,
             stage=stage or (self.last_stage or "2-1"),
@@ -515,8 +527,8 @@ class LiveCommanderBridge:
         )
         self.last_think_summary = summary
         if self.active_brain == "ppo" and self.ppo_brain is not None:
-            self.last_neural_24 = vec_8192
-            return vec_8192, summary
+            self.last_neural_24 = activity_vec
+            return activity_vec, summary
         if self.commander is not None:
             st = GameState(
                 level=self.last_level,
@@ -529,7 +541,7 @@ class LiveCommanderBridge:
         return list(self.last_neural_24), summary
 
     def pulse(self, gold: Optional[int] = None, hp: Optional[int] = None, stage: str = "") -> list[float]:
-        """非決策畫面時回傳 8192 大腦反事實推演或指揮官真實神經活化，供 FLYLOCK 3D 儀表板顯示。"""
+        """非決策畫面時回傳 大腦反事實推演或指揮官真實神經活化，供 FLYLOCK 3D 儀表板顯示。"""
         if self.think_mode:
             vec, _ = self.deliberate_background(gold=gold, hp=hp, stage=stage)
             return vec
@@ -721,7 +733,7 @@ class LiveCommanderBridge:
                 obs_np = self._encode_ppo_state(state, used)
                 obs_t = torch.as_tensor(obs_np[None], device=self.device)
 
-            # 1. 上棋（DEPLOY）：依統一保留價值 + 8192 先驗挑最強非重複棋上場
+            # 1. 上棋（DEPLOY）：依統一保留價值 + 先驗挑最強非重複棋上場
             if len(board) < safe_level and open_space and used.count("BENCH") < 2:
                 unique_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
                 unknown_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
@@ -864,7 +876,7 @@ class LiveCommanderBridge:
             return None
 
         # ==============================================================
-        # 模式 A：8192 神經元 PPO 端到端決策（不呼叫 UnifiedEvaluator）
+        # 模式 A：神經元 PPO 端到端決策（不呼叫 UnifiedEvaluator）
         # ==============================================================
         if self.active_brain == "ppo" and self.ppo_brain is not None and self.ppo_shared is not None:
             obs_np = self._encode_ppo_state(state, used)
@@ -1276,6 +1288,7 @@ class LiveCommanderBridge:
                     weights=weights,
                     candidate=cand,
                     summary=f"THINK:F_LEVEL({rec.reason})",
+                    level_clicks=max(1, (gold - rec.expected_gold) // 4),
                 )
             if rec.act_code == "D_REROLL" and m[A_REROLL]:
                 self.just_bought_this_stage.clear()
@@ -1298,7 +1311,7 @@ class LiveCommanderBridge:
             )
 
         # ==============================================================
-        # 模式 A：8192 神經元 PPO 端到端經濟決策（不呼叫 UnifiedEvaluator）
+        # 模式 A：神經元 PPO 端到端經濟決策（不呼叫 UnifiedEvaluator）
         # ==============================================================
         if self.active_brain == "ppo" and self.ppo_brain is not None and self.ppo_shared is not None:
             obs_np = self._encode_ppo_state(state, used)

@@ -216,7 +216,7 @@ class TestThinkEngineStageB(unittest.TestCase):
         self.assertEqual(rec.act_code, "SELL")
         self.assertIn(rec.sell_bench_idx, {5, 6, 7, 8})
 
-    def test_4_background_deliberation_outputs_8192_activity_and_summary(self):
+    def test_4_background_deliberation_outputs_24576_activity_and_summary(self):
         engine = ThinkEngine(
             self.shared.catalog,
             ppo_brain=self.brain,
@@ -236,14 +236,14 @@ class TestThinkEngineStageB(unittest.TestCase):
         vec1, summary1 = engine.background_deliberate(st, force=True)
         vec2, summary2 = engine.background_deliberate(st, force=True)
 
-        self.assertEqual(len(vec1), 8192)
+        self.assertEqual(len(vec1), 24576)
         self.assertTrue(all(0.03 <= v <= 1.0 for v in vec1))
         self.assertGreater(sum(1 for v in vec1 if v > 0.15), 200)
         self.assertTrue(summary1["deliberating"])
         self.assertEqual(len(summary1["top_routes"]), 3)
         self.assertIn("背景推演", summary1["reason"])
         self.assertNotEqual(summary1["reason"], summary2["reason"])
-        self.assertEqual(len(vec2), 8192)
+        self.assertEqual(len(vec2), 24576)
 
     def test_5_live_bridge_think_mode_and_curriculum_flags(self):
         self.assertEqual(parse_scale_range("1.10,1.30"), (1.10, 1.30))
@@ -322,7 +322,7 @@ class TestThinkEngineStageB(unittest.TestCase):
             self.assertTrue(len(chosen_comp) >= 1)
 
             pulse_vec = bridge.pulse(gold=50, hp=38, stage="4-3")
-            self.assertEqual(len(pulse_vec), 8192)
+            self.assertEqual(len(pulse_vec), 24576)
             self.assertTrue(bridge.last_think_summary["deliberating"])
 
 

@@ -171,12 +171,25 @@ def roster(frame):
     return sorted(board, key=lambda p:p[1]), sorted(bench)
 
 
-def get_level(frame, engine):
-    area = cv2.resize(frame[851:897, 280:422], None, fx=2, fy=2)
+def read_level_xp(frame, engine):
+    """Read the level and XP together from a canonical 1920x1057 shop frame."""
+    area = cv2.resize(frame[851:897, 265:465], None, fx=2, fy=2)
+    level = xp = need = None
     for text, _, p in read_ocr(engine, area):
-        match = re.search(r"等級(10|[1-9])", normalize(text))
-        if p >= .75 and match:
-            return int(match[1])
+        label = normalize(text)
+        m = re.search(r"等級(10|[1-9])", label)
+        if p >= .75 and m:
+            level = int(m[1])
+        progress = re.search(r"(?<![0-9])([0-9]{1,2})[/／]([0-9]{1,2})(?![0-9])", label)
+        if p >= .90 and progress:
+            current, maximum = map(int, progress.groups())
+            if 0 <= current < maximum:
+                xp, need = current, maximum
+    return level, xp, need
+
+
+def get_level(frame, engine):
+    return read_level_xp(frame, engine)[0]
 
 
 def has_space(frame):

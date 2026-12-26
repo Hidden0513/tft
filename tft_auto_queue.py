@@ -166,7 +166,12 @@ def observe_mode_cards(frame, engine):
             elif incomplete.get(text) == expected:
                 partial[expected] = point
 
-    read_region(0.36, 0.24, 0.64, 0.78, scale=2)
+    # 獨立版四張模式卡的文字靠左，左列首字位於畫面寬度約 35.5%。
+    # 先讀兩列窄帶，避免首頁「遊玩」透過遮罩造成反覆開關。
+    for top, bottom in ((.438, .483), (.771, .816)):
+        read_region(.345, top, .612, bottom, scale=max(1, 2560 / w))
+    if len(matches) < 2:
+        read_region(0.36, 0.24, 0.64, 0.78, scale=2)
     # 有卡片文字但辨識不全時，按原始解析度重讀標籤列，再決定是否為首頁。
     if matches or partial:
         for names, (top, bottom) in zip(rows, ((0.445, 0.49), (0.715, 0.762))):

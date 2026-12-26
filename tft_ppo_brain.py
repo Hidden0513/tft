@@ -1,13 +1,12 @@
-"""8192 神經元端到端 PPO 決策大腦（PyTorch / CUDA）與實戰線上自主學習器。
-
-架構嚴格維持 8192 顆核心神經元：
-  819 感知神經元 (Sensory) -> 5734 蕈狀體隱藏神經元 (KWinners 50% 動態稀疏活化) -> 1639 決策神經元 (Decision)
+"""可載入 8192 舊權重的 24576 神經元 PPO 決策大腦與線上學習器。
 並結合戰棋槽位共享編碼（Slot-Equivariant Entity Perception）與因子化指標動作頭（Pointer Action Heads），
 消除槽位排列過擬合、大幅提升無攻略（Zero-Guide Flex）泛化與自主強化學習效率。
 """
 from __future__ import annotations
 
 import copy
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Optional
 
 try:
@@ -20,8 +19,11 @@ from torch import nn
 from torch.distributions import Categorical
 import torch.nn.functional as F
 
-N_SENS, N_HID, N_DEC = 819, 5734, 1639
-TOTAL_NEURONS = N_SENS + N_HID + N_DEC  # 8192
+LEGACY_WIDTHS = (819, 5734, 1639)
+DISTILLED_WIDTHS = (2458, 17203, 4915)
+DEFAULT_WIDTHS = (8192, 5760, 10624)
+N_SENS, N_HID, N_DEC = DEFAULT_WIDTHS
+TOTAL_NEURONS = N_SENS + N_HID + N_DEC
 
 _CACHED_DEFAULT_LAYOUT: Optional[dict[str, int]] = None
 
@@ -63,6 +65,9 @@ class KWinners(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         k = max(1, int(x.shape[-1] * self.ratio))
+        if k == x.shape[-1]:
+            # All channels compete on their learned zero crossings alone.
+            return torch.relu(x)
         thr = torch.topk(x, k, dim=-1).values[..., -1:].detach()
         return torch.relu(x) * (x >= thr).to(x.dtype)
 
@@ -83,12 +88,22 @@ class PPOBrain(nn.Module):
         self,
         obs_dim: int,
         n_actions: int,
-        active_ratio: float = 0.5,
+        active_ratio: Optional[float] = None,
         layout: Optional[dict[str, int]] = None,
         champ_dropout: float = 0.25,
+        widths: tuple[int, int, int] = DEFAULT_WIDTHS,
     ):
         super().__init__()
+        self.widths = tuple(int(v) for v in widths)
+        if len(self.widths) != 3 or min(self.widths) <= 0:
+            raise ValueError("Expected three positive layer widths")
+        ns, nh, nd = self.widths
+        self.total_neurons = sum(self.widths)
         self.obs_dim, self.n_actions = int(obs_dim), int(n_actions)
+        if active_ratio is None:
+            active_ratio = 1.0 if self.widths == DEFAULT_WIDTHS else 0.5
+        if not 0.0 < active_ratio <= 1.0:
+            raise ValueError("active_ratio must be in (0, 1]")
         self.active_ratio = float(active_ratio)
         self.champ_dropout = float(champ_dropout)
         self.layout = layout if layout is not None else _detect_default_layout(self.obs_dim, self.n_actions)
@@ -129,47 +144,47 @@ class PPOBrain(nn.Module):
                 nn.LayerNorm(slot_dim),
                 nn.GELU(),
             )
-            # 聚合特徵（全局 + 全羈絆 + 5 商店池化/展開 + 場上池化 + 備戰池化）進入 819 顆感知神經元
+            # 聚合特徵（全局 + 全羈絆 + 5 商店池化/展開 + 場上池化 + 備戰池化）進入 感知神經元
             sens_in_dim = g_dim + 2 * n_t + 5 * slot_dim + 4 * slot_dim
-            self.sens = nn.Sequential(nn.Linear(sens_in_dim, N_SENS), nn.LayerNorm(N_SENS), nn.ReLU())
-            self.hid = nn.Sequential(nn.Linear(N_SENS, N_HID), nn.LayerNorm(N_HID), KWinners(active_ratio))
-            self.dec = nn.Sequential(nn.Linear(N_HID, N_DEC), nn.LayerNorm(N_DEC), nn.ReLU())
+            self.sens = nn.Sequential(nn.Linear(sens_in_dim, ns), nn.LayerNorm(ns), nn.ReLU())
+            self.hid = nn.Sequential(nn.Linear(ns, nh), nn.LayerNorm(nh), KWinners(active_ratio))
+            self.dec = nn.Sequential(nn.Linear(nh, nd), nn.LayerNorm(nd), nn.ReLU())
 
-            # 因子化指標決策頭（由 1639 顆決策神經元產生全局動作與各槽位對偶查詢向量）
+            # 因子化指標決策頭（由 決策神經元產生全局動作與各槽位對偶查詢向量）
             # 0:END, 1:REROLL, 2:LEVEL + 6 組動作族基準偏置 (BUY, SELL_BN, SELL_BD, DEPLOY, RETURN, SWAP)
-            self.pi_global = nn.Linear(N_DEC, 9)
-            self.q_buy = nn.Linear(N_DEC, slot_dim)
+            self.pi_global = nn.Linear(nd, 9)
+            self.q_buy = nn.Linear(nd, slot_dim)
             self.k_buy = nn.Linear(slot_dim, slot_dim)
 
-            self.q_sell_bn = nn.Linear(N_DEC, slot_dim)
+            self.q_sell_bn = nn.Linear(nd, slot_dim)
             self.k_sell_bn = nn.Linear(slot_dim, slot_dim)
 
-            self.q_sell_bd = nn.Linear(N_DEC, slot_dim)
+            self.q_sell_bd = nn.Linear(nd, slot_dim)
             self.k_sell_bd = nn.Linear(slot_dim, slot_dim)
 
-            self.q_deploy = nn.Linear(N_DEC, slot_dim)
+            self.q_deploy = nn.Linear(nd, slot_dim)
             self.k_deploy = nn.Linear(slot_dim, slot_dim)
 
-            self.q_return = nn.Linear(N_DEC, slot_dim)
+            self.q_return = nn.Linear(nd, slot_dim)
             self.k_return = nn.Linear(slot_dim, slot_dim)
 
-            self.q_swap_in = nn.Linear(N_DEC, slot_dim)
+            self.q_swap_in = nn.Linear(nd, slot_dim)
             self.k_swap_in = nn.Linear(slot_dim, slot_dim)
-            self.q_swap_out = nn.Linear(N_DEC, slot_dim)
+            self.q_swap_out = nn.Linear(nd, slot_dim)
             self.k_swap_out = nn.Linear(slot_dim, slot_dim)
             self.swap_pair = nn.Linear(slot_dim, slot_dim, bias=False)
 
             nn.init.orthogonal_(self.pi_global.weight, 0.02)
             nn.init.zeros_(self.pi_global.bias)
         else:
-            self.sens = nn.Sequential(nn.Linear(self.obs_dim, N_SENS), nn.LayerNorm(N_SENS), nn.ReLU())
-            self.hid = nn.Sequential(nn.Linear(N_SENS, N_HID), nn.LayerNorm(N_HID), KWinners(active_ratio))
-            self.dec = nn.Sequential(nn.Linear(N_HID, N_DEC), nn.LayerNorm(N_DEC), nn.ReLU())
-            self.pi = nn.Linear(N_DEC, self.n_actions)
+            self.sens = nn.Sequential(nn.Linear(self.obs_dim, ns), nn.LayerNorm(ns), nn.ReLU())
+            self.hid = nn.Sequential(nn.Linear(ns, nh), nn.LayerNorm(nh), KWinners(active_ratio))
+            self.dec = nn.Sequential(nn.Linear(nh, nd), nn.LayerNorm(nd), nn.ReLU())
+            self.pi = nn.Linear(nd, self.n_actions)
             nn.init.orthogonal_(self.pi.weight, 0.01)
             nn.init.zeros_(self.pi.bias)
 
-        self.v = nn.Linear(N_DEC, 1)
+        self.v = nn.Linear(nd, 1)
         nn.init.orthogonal_(self.v.weight, 0.1)
         nn.init.zeros_(self.v.bias)
 
@@ -250,9 +265,9 @@ class PPOBrain(nn.Module):
 
         logits = logits.reshape(*lead_shape, self.n_actions)
         value = value.reshape(lead_shape)
-        s = s.reshape(*lead_shape, N_SENS)
-        h = h.reshape(*lead_shape, N_HID)
-        d = d.reshape(*lead_shape, N_DEC)
+        s = s.reshape(*lead_shape, self.widths[0])
+        h = h.reshape(*lead_shape, self.widths[1])
+        d = d.reshape(*lead_shape, self.widths[2])
         return logits, value, (s, h, d)
 
     def forward(self, obs: torch.Tensor, mask: torch.Tensor | None = None, return_acts: bool = False):
@@ -274,18 +289,16 @@ class PPOBrain(nn.Module):
 
     @torch.no_grad()
     def activity(self, obs: torch.Tensor) -> torch.Tensor:
-        """回傳 8192 維神經元活化（供 3D UI 點雲與離線檢測使用）。"""
+        """回傳完整神經元活化（供 3D UI 點雲與離線檢測使用）。"""
         _, _, (s, h, d) = self.forward(obs, return_acts=True)
         return torch.cat([s, h, d], dim=-1)
 
     @torch.no_grad()
     def activity_ui(self, obs: torch.Tensor) -> list[float]:
-        """將 activity() 的 8192 顆真實神經元放電正規化至 [0.03..1.0]，1 對 1 驅動 FLYLOCK 3D 點雲。"""
+        """將 activity() 的全部真實神經元放電正規化至 [0.03..1.0]，1 對 1 驅動 FLYLOCK 3D 點雲。"""
         batched = obs if obs.dim() > 1 else obs.unsqueeze(0)
         raw = self.activity(batched[:1])[0].float()
-        s = raw[:N_SENS]
-        h = raw[N_SENS:N_SENS + N_HID]
-        d = raw[N_SENS + N_HID:]
+        s, h, d = raw.split(self.widths)
         parts = []
         for seg in (s, h, d):
             scale = float(torch.quantile(seg, 0.98).item()) if seg.numel() > 0 else 1.0
@@ -440,6 +453,7 @@ class PPOOnlineLearner:
 
 def save_brain(model: PPOBrain, path, extra: dict | None = None) -> None:
     payload = {
+        "widths": model.widths,
         "obs_dim": model.obs_dim,
         "n_actions": model.n_actions,
         "active_ratio": getattr(model, "active_ratio", 0.5),
@@ -447,18 +461,30 @@ def save_brain(model: PPOBrain, path, extra: dict | None = None) -> None:
         "state": model.state_dict(),
         "extra": extra or {},
     }
-    torch.save(payload, path)
+    # Readers (including the dashboard) should only see complete checkpoints.
+    dest = Path(path)
+    with NamedTemporaryFile(dir=dest.parent, suffix=".tmp", delete=False) as file:
+        tmp = Path(file.name)
+    try:
+        torch.save(payload, tmp)
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def load_brain_checkpoint(path, device="cpu") -> tuple[PPOBrain, dict]:
     ck = torch.load(path, map_location=device, weights_only=False)
+    inferred = tuple(ck["state"][f"{layer}.0.weight"].shape[0] for layer in ("sens", "hid", "dec"))
+    if tuple(ck.get("widths", inferred)) != inferred:
+        raise ValueError("PPO layer sizes disagree with checkpoint tensors")
     m = PPOBrain(
         ck["obs_dim"],
         ck["n_actions"],
         active_ratio=float(ck.get("active_ratio", 0.5)),
         layout=ck.get("layout", None),
+        widths=inferred,
     ).to(device)
-    m.load_state_dict(ck["state"], strict=False)
+    m.load_state_dict(ck["state"], strict=True)
     m.eval()
     return m, dict(ck.get("extra") or {})
 

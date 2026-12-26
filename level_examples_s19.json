@@ -1,0 +1,25 @@
+{
+  "set": 19,
+  "sources": {
+    "standard": "https://mobalytics.gg/tft/guides/standard-leveling-strategy",
+    "routes": "https://mobalytics.gg/tft/guides/leveling-guide",
+    "economy": "https://www.tftiq.com/en/economy",
+    "context": "https://bunnymuffins.lol/tft-leveling-guide/",
+    "xp": "https://teamfighttactics.leagueoflegends.com/en-gb/news/game-updates/teamfight-tactics-patch-19-1/"
+  },
+  "notes": "Synthetic teaching anchors, not logged matches. Each row gives a level goal, earliest typical round, conservative gold remaining and later catch-up round. Reserves are interpolated training choices, not exact game rules.",
+  "standard": [
+    [4, "2-1", 0, "2-5"],
+    [5, "2-5", 10, "3-2"],
+    [6, "3-2", 30, "3-5"],
+    [7, "3-5", 35, "4-1"],
+    [8, "4-2", 20, "4-5"],
+    [9, "5-2", 30, "5-5"]
+  ],
+  "fast9": [9, "5-1", 55, "5-2"],
+  "reroll": [
+    [1, 5, "4-1"],
+    [2, 6, "4-5"],
+    [3, 7, "5-1"]
+  ]
+}
