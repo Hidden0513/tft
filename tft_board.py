@@ -907,8 +907,8 @@ class BoardPlan:
             return False
         return None
 
-    def verify_bench_frames(self, plan, before, frames, *, inspect_slot=None, current=None):
-        """同一次拖曳先核對血條。落點偏移或滿席補位時，另以詳情確認身分。"""
+    def verify_bench_frames(self, plan, before, frames, *, inspect_slot=None, current=None, retry_drag=None):
+        """核對原格、落點與棋名。只有原棋確實未移動時，才允許補拖同一筆一次。"""
         _, (sx, _), (tx, ty), count = plan
         slot = bench_slot(sx)
         original, bench = roster(before)
@@ -927,10 +927,14 @@ class BoardPlan:
                 return "unstable", None, None
             matched = {self.same_tile(pos, board) for pos in original}
             intact = None not in matched and len(matched) == count
+            source = next((p for p in bench if bench_slot(p[0]) == slot), None)
             if len(board) == count and intact and visible == slots:
-                return "unchanged", None, None
+                return "unchanged", None, source
             refill = len(slots) == 9 and visible == slots
-            if len(board) != count + 1 or (visible != remaining and not refill):
+            # 舊棋血條短暫漏讀時仍可追蹤新落點，但不能靠候補減一就認定上棋成功。
+            partial = (visible == remaining and len(board) == count
+                       and None in matched and len(matched) == count)
+            if not partial and (len(board) != count + 1 or (visible != remaining and not refill)):
                 return "unstable", None, None
             # 只考慮落點附近唯一的新血條。不可把既有棋子或遠處新增的血條當成目標。
             added = [(x, y) for x, y in board if abs(x - tx) < 85 and abs(y + 48 - ty) < 55
@@ -938,7 +942,8 @@ class BoardPlan:
             if len(added) != 1:
                 return "unstable", None, None
             pos = added[0]
-            source = next((p for p in bench if bench_slot(p[0]) == slot), None)
+            if partial:
+                return "partial", pos, None
             strict = intact and not refill and abs(pos[0] - tx) < 70
             return ("placed" if strict else "check_name"), pos, source
 
@@ -957,10 +962,12 @@ class BoardPlan:
         previous = None
         unchanged = 0
         stable = False
+        saw_drop = False
         for frame in frames:
             if frame is None:
                 return None
             status, pos, source = observe_drop(frame)
+            saw_drop |= pos is not None
             unchanged = unchanged + 1 if status == "unchanged" else 0
             stable = bool(pos and previous and self.same_tile(pos, [previous[1]])
                           and (source is None) == (previous[2] is None))
@@ -981,15 +988,37 @@ class BoardPlan:
             final = current()
             if final is None:
                 return None
-            _, dest, bar = observe_drop(final)
-            if not dest or not self.same_tile(pos, [dest]) or bool(bar) != bool(source):
+            final_state, dest, bar = observe_drop(final)
+            if (final_state not in ("placed", "check_name") or not self.same_tile(pos, [dest])
+                    or bool(bar) != bool(source)):
                 return None
             return commit(dest, (bar[0], occupant) if bar else None)
 
         # 用完觀察時間且最後兩幀仍維持原狀，才認定該格沒有移動。
         if unchanged >= 2:
+            if saw_drop:
+                return None
+            if name and retry_drag and inspect_slot and current:
+                if any(abs(x-tx) < 85 and abs(y+48-ty) < 55 for x, y in original):
+                    return None
+                if inspect_slot(source[0], source[1]+48, verify_only=True) != name:
+                    print(f"[上棋覆核] 原格={slot} 原棋身分未確認，不補拖")
+                    return None
+                final = current()
+                if final is None or not has_space(final):
+                    return None
+                latest, _, bar = observe_drop(final)
+                if latest != "unchanged" or not self.same_tile(source, [bar]):
+                    return None
+                retry_frames = retry_drag(bar)
+                if retry_frames is None:
+                    return None
+                # 不傳入第二個補拖回呼，重新驗證時仍使用原計畫與原始血條。
+                return self.verify_bench_frames(plan, before, retry_frames, inspect_slot=inspect_slot,
+                                                current=current)
             self.bench_failed_slots.add(slot)
             return False
+        print(f"[上棋覆核] 原格={slot} 目標={(tx, ty)} 連續畫面不足或棋盤與候補不符")
         return None
 
     def verify_position_frames(self, plan, before, frames, *, inspect_slot=None, current=None, retry_drag=None):

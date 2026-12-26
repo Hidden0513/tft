@@ -239,22 +239,29 @@ def move_and_click(x: int, y: int, right: bool = False, guard=lambda: True):
     return True
 
 
-def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True):
+def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True, *, bench_retry=False):
     if not guard():
         return False
     user32.SetCursorPos(int(x1), int(y1))
     time.sleep(0.09)
     if not guard():
         return False
+    if bench_retry:
+        cursor = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(cursor)) or (cursor.x, cursor.y) != (x1, y1):
+            return False
     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     try:
-        time.sleep(.11)
+        time.sleep(.20 if bench_retry else .11)
         for step in range(1, 13):
             if not guard():
                 return False
             user32.SetCursorPos(round(x1+(x2-x1)*step/12), round(y1+(y2-y1)*step/12))
-            time.sleep(.024)
+            time.sleep(.035 if bench_retry else .024)
         time.sleep(.10)
+        if bench_retry and (not guard() or not user32.GetCursorPos(ctypes.byref(cursor))
+                            or (cursor.x, cursor.y) != (x2, y2)):
+            return False
     finally:
         user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
     return True
@@ -1699,6 +1706,7 @@ def main():
     carousel_contact_at = None
     playing = bool(args.play_match)
     used = []
+    bench_retries = set()
     position_retries = []
     last_hud = time.monotonic()
     stop_at = float('inf') if session else last_hud + 3600
@@ -1979,6 +1987,7 @@ def main():
                         playing = False
                     if stage != previous_stage:
                         used.clear()
+                        bench_retries.clear()
                         position_retries.clear()
                         carousel_heading = None
                         carousel_zero_streak = 0
@@ -2129,10 +2138,12 @@ def main():
                         def current():
                             return canonical(cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR))
 
-                        def drag_frames(*, bench_drop=False):
+                        def drag_frames(*, bench_drop=False, deploying=False):
                             delays = (.36, .14, .14, .14)
                             if bench_drop:
                                 delays += (.20, .22)
+                            if deploying:
+                                delays += (.22, .26)
                             for delay in delays:
                                 time.sleep(delay)
                                 if not safe():
@@ -2495,9 +2506,30 @@ def main():
                                         print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因=拖曳中斷")
                                         continue
                                     if code == "BENCH":
+                                        def bench_frame():
+                                            if not safe():
+                                                return None
+                                            check = current()
+                                            if match_stage(check, ocr_engine) != stage or not shop_visible(check, ocr_engine):
+                                                return None
+                                            return current() if safe() else None
+
+                                        def retry_bench(bar):
+                                            if not safe():
+                                                return None
+                                            bench_retries.add(bench_slot(bar[0]))
+                                            # 沿用右鍵已命中棋身的位置；只放慢抓取，不改棋子或落點。
+                                            bx, by = bar
+                                            print(f"[上棋覆核] {stage} 原棋未移動，補拖一次 {bar} → {(tx, ty)}")
+                                            if drag_unit(*screen(bx, by + (62 if by < 675 else 48)),
+                                                         *screen(tx, ty), guard=safe, bench_retry=True):
+                                                return drag_frames(bench_drop=True, deploying=True)
+                                            return None
+
                                         ok = board_plan.verify_bench_frames(
-                                            plan, fresh, drag_frames(bench_drop=True),
-                                            inspect_slot=inspect_slot, current=lambda: current() if safe() else None,
+                                            plan, fresh, drag_frames(bench_drop=True, deploying=True),
+                                            inspect_slot=inspect_slot, current=bench_frame,
+                                            retry_drag=None if bench_slot(x) in bench_retries else retry_bench,
                                         )
                                         if ok is not True:
                                             reason = "原備戰格未移動" if ok is False else "原格與落點無法確認"
