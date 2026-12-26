@@ -417,6 +417,75 @@ def move_and_click(x: int, y: int, right: bool = False, guard=lambda: True):
     return True
 
 
+def orb_point_blocked(frame, point):
+    """在標準畫面只查落點上方的血條，涵蓋野怪區與移動中的棋身。"""
+    x, y = point
+    if frame.shape[:2] != (1057, 1920) or not (0 <= x < 1920 and 0 <= y < 1057):
+        return True
+    left, top = max(0, x - 100), max(0, y - 128)
+    hsv = cv2.cvtColor(frame[top:y+24, left:x+101], cv2.COLOR_BGR2HSV)
+    bars = (cv2.inRange(hsv, (40, 90, 80), (88, 255, 255)) |
+            cv2.inRange(hsv, (0, 110, 90), (8, 255, 255)) |
+            cv2.inRange(hsv, (172, 110, 90), (179, 255, 255)))
+    # 補血量刻度的細縫，濾掉球光和零星色塊。殘血時也保留較短的可見段。
+    bars = cv2.morphologyEx(bars, cv2.MORPH_CLOSE, np.ones((1, 5), np.uint8))
+    bars = cv2.morphologyEx(bars, cv2.MORPH_OPEN, np.ones((3, 21), np.uint8))
+    for contour in cv2.findContours(bars, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        bx, by, w, h = cv2.boundingRect(contour)
+        if 21 <= w <= 84 and 3 <= h <= 10 and -12 <= y - (top + by) <= 116:
+            if abs(x - (left + bx + w / 2)) <= 46 + max(0, 60 - w) / 2:
+                return True
+    return False
+
+
+def orb_route(frame, fresh, ball, retry, crossing):
+    center = round(ball[0]*1920), round(ball[1]*1057)
+    if not retry and not any(orb_point_blocked(img, center) for img in (frame, fresh)):
+        return (center,)
+    # 僅使用原有場地內的穿越路徑。兩端都要能落地，不能退回點受阻的球心。
+    route = crossing(fresh, ball)
+    if len(route) != 2 or any(orb_point_blocked(img, p) for img in (frame, fresh) for p in route):
+        return ()
+    return route
+
+
+def loot_target_present(ball, candidates, near, orb_min_sim):
+    if orb_min_sim is None:  # 金幣
+        return any(near(ball, p) for p in candidates)
+    # 約 50px 的範圍用於去重與消失確認，不能拿鄰球替原球授權下一步。
+    nearby = [p for p in candidates if near(ball, p)]
+    if len(nearby) != 1 or not nearby[0][2] >= orb_min_sim:
+        return False
+    x, y = nearby[0][:2]
+    return math.hypot((x-ball[0])*1920, (y-ball[1])*1057) <= 18
+
+
+def follow_loot_route(route, kind, ball, stage, *, current, safe, can_collect, detect,
+                      near, screen, engine, orb_min_sim):
+    sent = False
+    for i, point in enumerate(route):
+        if i:
+            time.sleep(.85)
+        if not safe():
+            break
+        fresh = current()
+        if not can_collect(fresh):
+            break
+        if not loot_target_present(ball, detect(fresh), near, orb_min_sim):
+            if kind == "晶球":
+                print(f"[晶球覆核] {stage} 第{i+1}點原球無法定位，停止路徑")
+            break
+        if kind == "晶球":
+            if orb_point_blocked(fresh, point) or match_stage(fresh, engine) != stage:
+                print(f"[晶球覆核] {stage} 第{i+1}點受阻或回合不符，停止路徑")
+                break
+        if not safe() or not move_and_click(*screen(*point), right=True, guard=safe):
+            break
+        sent = True
+        print(f"[{kind}] 己方場地 {stage} 路徑點 {point}")
+    return sent
+
+
 def bench_grab_y(bar_y):
     """首拖和補拖都沿用候補右鍵認名的棋身高度。"""
     return bar_y + (62 if bar_y < 675 else 48)
@@ -2838,27 +2907,29 @@ def main():
                             if orb_tries.get(key,0) >= 2 or not safe():
                                 continue
                             fresh = current()
-                            if not can_collect(fresh) or not any(near(ball,p) for p in detect(fresh)) or not safe():
+                            orb_min_sim = min_sim if kind == "晶球" else None
+                            if (not can_collect(fresh) or not loot_target_present(ball, detect(fresh), near, orb_min_sim)
+                                    or not safe()):
                                 continue
                             x,y = round(ball[0]*1920), round(ball[1]*1057)
-                            route = crossing(fresh,ball) if orb_tries.get(key,0) else ((x,y),)
+                            retry = bool(orb_tries.get(key, 0))
+                            if kind == "晶球":
+                                route = orb_route(frame, fresh, ball, retry, crossing)
+                                if len(route) != 1:
+                                    reason = "重試" if retry else "球心受阻"
+                                    print(f"[晶球覆核] {stage} ({x},{y}) {reason} 穿越={route or '無安全路徑'}")
+                            else:
+                                route = crossing(fresh,ball) if retry else ((x,y),)
                             if not route:
                                 continue
                             before_gold = read_balance(original,ocr_engine) if kind=="金幣" and shop_open else None
                             indicate("LOOT_ORB", "拾取"+kind)
                             if not safe():
                                 break
-                            for i,(px,py) in enumerate(route):
-                                if i:
-                                    time.sleep(.85)
-                                if not safe():
-                                    break
-                                fresh = current()
-                                if not can_collect(fresh) or not any(near(ball,p) for p in detect(fresh)) or not safe():
-                                    break
-                                if not move_and_click(*screen(px,py), right=True,guard=safe): break
-                                moved = True
-                                print(f"[{kind}] 己方場地 {stage} 路徑點 {(px,py)}")
+                            moved = follow_loot_route(
+                                route, kind, ball, stage, current=current, safe=safe, can_collect=can_collect,
+                                detect=detect, near=near, screen=screen, engine=ocr_engine,
+                                orb_min_sim=orb_min_sim)
                             if not moved:
                                 break
                             orb_tries[key] = orb_tries.get(key,0)+1
@@ -2873,7 +2944,8 @@ def main():
                                     if not safe():
                                         break
                                     confirm = current()
-                                    if can_collect(confirm) and not any(near(ball,p) for p in detect(confirm)):
+                                    if (can_collect(confirm) and not any(near(ball,p) for p in detect(confirm))
+                                            and (kind != "晶球" or (match_stage(confirm, ocr_engine)==stage and safe()))):
                                         print(f"[{kind}] {stage} ({x},{y}) 同回合連續兩幀消失")
                                         if kind=="金幣" and safe() and shop_open:
                                             ending = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
