@@ -887,12 +887,12 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
     return reason
 
 
-def level_button_visible(frame, engine):
+def level_button_visible(frame, engine, *, native=False):
     """F 的目標是購買經驗值，重抽按鈕與五張商店牌可獨立變動。"""
     h, w = frame.shape[:2]
     area = frame[int(.805*h):int(.935*h), int(.145*w):int(.25*w)]
     sc = _ocr_scale(w)
-    tile = cv2.resize(area, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+    tile = area if native else cv2.resize(area, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
     labels = [normalize(t) for t, _, p in read_ocr(engine, tile) if p >= .75]
     return "購買經驗值" in "".join(labels)
 
@@ -905,13 +905,26 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
     round_roi = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
     coins = np.s_[int(.812*h):int(.851*h), int(.493*w):int(.519*w)]
     button = np.s_[int(.805*h):int(.935*h), int(.145*w):int(.25*w)]
+    regions = (("回合", round_roi), ("金幣", coins), ("經驗按鈕", button))
 
-    def unchanged(a, b, roi):
-        diff = cv2.absdiff(a[roi], b[roi])
-        # 單點閃光不應觸發重讀。數字區較小，避免漏掉單一筆畫的變化。
-        tolerance = .01 if roi is button else .001
-        return diff.mean() < 1 and np.count_nonzero(diff >= 24) <= diff.size * tolerance
+    def unchanged(a, b, roi, *, allow_background=False):
+        x, y = a[roi], b[roi]
+        diff = cv2.absdiff(x, y)
+        peak = diff.max()
+        mean = diff.mean()
+        # 局部筆畫不能被整區平均沖淡。決策幀到覆核幀仍須補讀所有明顯變動。
+        if peak < 12 and mean < 1:
+            return True
+        if not allow_background or peak >= 48 or mean >= 10:
+            return False
+        # 僅末幀容許深色底板波動。取兩幀聯集，同時檢查新增與消失的筆畫。
+        light = cv2.max(cv2.cvtColor(x, cv2.COLOR_BGR2GRAY),
+                        cv2.cvtColor(y, cv2.COLOR_BGR2GRAY))
+        return (np.count_nonzero(light >= 140) >= light.size * .01
+                and diff[light >= 110].max() <= 3)
 
+    verified = before
+    missed_button = None
     for attempt in range(2):
         if attempt:
             time.sleep(.08)
@@ -920,32 +933,40 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
         current = capture()
         if current is None or current.shape != before.shape:
             return "視窗或控制狀態已變"
-        if not unchanged(before, current, round_roi):
+        if not unchanged(verified, current, round_roi):
             observed = match_stage(current, engine)
             if not observed:
                 reason = "回合未讀到"
                 continue
             if observed != stage:
                 return "回合已變"
-        if not unchanged(before, current, coins):
+        if not unchanged(verified, current, coins):
             balance = read_balance(current, engine)
             if balance is None:
                 reason = "金幣未讀到"
                 continue
             if balance != gold:
                 return "金幣已變"
-        if not unchanged(before, current, button) and not level_button_visible(current, engine):
-            reason = "購買經驗值未確認"
-            continue
+        if not unchanged(verified, current, button):
+            # 相同按鈕放大後可能固定漏字。沿用唯一一次補看，改讀新幀原尺寸。
+            native = missed_button is not None and unchanged(missed_button, current, button, allow_background=True)
+            if not level_button_visible(current, engine, native=native):
+                missed_button = current
+                reason = "購買經驗值未確認"
+                continue
         # 補讀可能耗時，在最新畫面重新確認，不能用第一次 OCR 放行過期的操作。
         final = capture()
         if time.monotonic() >= expires:
             return "畫面已過期"
         if final is None or final.shape != before.shape:
             return "視窗或控制狀態已變"
-        if all(unchanged(current, final, r) for r in (round_roi, coins, button)):
+        changed = [label for label, roi in regions
+                   if not unchanged(current, final, roi, allow_background=True)]
+        if not changed:
             return "通過"
-        reason = "覆核期間畫面變動"
+        # 補看只沿用已完成覆核的畫面，不信任尚未辨識的末幀。
+        verified = current
+        reason = "覆核期間畫面變動(" + "、".join(changed) + ")"
     return reason
 
 
