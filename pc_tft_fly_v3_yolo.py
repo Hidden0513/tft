@@ -774,6 +774,47 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold):
     return shop_names, hp, gold
 
 
+def verify_reroll_frames(before, frames, engine, stage, shop_names, gold):
+    """一次 D 只覆核畫面。未扣金時，至少三格要同時有穩定的新卡圖和不同的牌名。"""
+    def portraits(frame):
+        h, w = frame.shape[:2]
+        # 避開卡框、底部文字、金額和商店按鈕。
+        return [cv2.resize(frame[int(.865*h):int(.945*h),
+                                 int((.26+.105*i)*w):int((.34+.105*i)*w)],
+                           (32, 18), interpolation=cv2.INTER_AREA) for i in range(5)]
+
+    original = portraits(before)
+    previous = balance = None
+    changed = 0
+    for frame in frames:
+        if frame is None or frame.shape != before.shape:
+            break
+        observed_stage = match_stage(frame, engine)
+        if observed_stage and observed_stage != stage:
+            break
+        if not observed_stage or not shop_visible(frame, engine):
+            previous = None
+            continue
+        cards = portraits(frame)
+        if previous is not None:
+            # 兩幀卡圖均須和按鍵前不同，且彼此相近，排除翻牌動畫與單幀遮擋。
+            stable = [i for i, (old, last, now) in enumerate(zip(original, previous, cards))
+                      if cv2.absdiff(old, last).mean() >= 10 and cv2.absdiff(old, now).mean() >= 10
+                      and cv2.absdiff(last, now).mean() < 6]
+            if stable:
+                names, _, balance = parse_shop_and_hud(frame, engine, None, None)
+                changed = sum(bool(names[i]) and names[i] != shop_names[i] for i in stable)
+                if balance is not None and gold is not None and (
+                    (balance < gold and changed >= 1) or (balance == gold and changed >= 3)
+                ):
+                    return True, balance, changed
+            else:
+                balance = read_balance(frame, engine)
+                changed = 0
+        previous = cards
+    return False, balance, changed
+
+
 def execute_action(action_code: str, dets: dict, mon_left: int, mon_top: int, scr_w: int, scr_h: int, guard=lambda:True):
     if not guard():
         return False
@@ -1447,6 +1488,20 @@ def main():
         mon = select_monitor(sct)
         mon_left, mon_top = mon["left"], mon["top"]
         scr_w, scr_h = mon["width"], mon["height"]
+
+        def confirm_reroll(before):
+            def frames():
+                for delay in (.16, .12, .16, .20):
+                    time.sleep(delay)
+                    if stopped.is_set() or interrupted.is_set() or client_bounds(hwnd) != region:
+                        return
+                    yield cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
+
+            ok, balance, changed = verify_reroll_frames(before, frames(), ocr_engine, stage, shop_names, gold)
+            if ok and live_bridge is not None:
+                live_bridge.failed_shop_slots.clear()
+            print(f"[驗證] D_REROLL 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity} 穩定換牌={changed}")
+            return ok
 
         while True:
             t0 = time.time()
@@ -2771,6 +2826,10 @@ def main():
                                 learner.commit(b_id)
                             burst_actions_done += 1
                             print(f"[單場] {stage} 執行={b_code} HP={hp} 金幣={gold} 商店={shop_names} 本回合={used}")
+                            if b_code == "D_REROLL":
+                                if not confirm_reroll(recent_b):
+                                    break
+                                continue
                             time.sleep(.16)
                             if stopped.is_set() or interrupted.is_set() or client_bounds(hwnd) != region:
                                 break
@@ -2792,10 +2851,6 @@ def main():
                                         board_plan.merge_failed.add(shop_names[slot_i])
                                     board_plan.blocked = True
                                     board_plan.free_reads = 0
-                            elif b_code == "D_REROLL":
-                                ok_b = ok_b and names_after != shop_names
-                                if ok_b:
-                                    live_bridge.failed_shop_slots.clear()
                             print(f"[驗證] {b_code} 畫面符合={ok_b} 金幣={gold}→{bal_after} 候補={board_plan.capacity}")
                             if not ok_b:
                                 break
@@ -2951,6 +3006,9 @@ def main():
                         if learner:
                             learner.commit(act_id)
                         print(f"[單場] {stage} 執行={act_code} HP={hp} 金幣={gold} 商店={shop_names} 本回合={used}")
+                        if act_code == "D_REROLL":
+                            confirm_reroll(recent)
+                            continue
                         time.sleep(.20 if act_code == "F_LEVEL" else .35)
                         if not stopped.is_set() and not interrupted.is_set() and client_bounds(hwnd)==region:
                             after = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
@@ -2974,10 +3032,6 @@ def main():
                                                 board_plan.merge_failed.add(shop_names[slot])
                                             board_plan.blocked = True
                                             board_plan.free_reads = 0
-                                    elif act_code=="D_REROLL":
-                                        ok = ok and names!=shop_names
-                                        if ok and live_bridge is not None:
-                                            live_bridge.failed_shop_slots.clear()
                                     print(f"[驗證] {act_code} 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity}")
                         continue
                     time.sleep(.65)
