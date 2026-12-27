@@ -1036,6 +1036,57 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=T
     return shop_names, hp, gold
 
 
+def shop_round_box(frame, roi, stage, engine):
+    """原尺寸補讀。回合可能拆成「1」與「-4」，只合併緊鄰且同列的完整讀值。"""
+    parts = []
+    for raw, box, score in read_ocr(engine, frame[roi]):
+        text = raw.strip().replace("－", "-")
+        if not re.fullmatch(r"[0-9-]+", text):
+            continue
+        if score < .85 or box is None:
+            return None
+        x, y, w, h = cv2.boundingRect(np.asarray(box, dtype=np.float32).reshape(-1, 2))
+        if h < 5 or w < 2 or y < 0 or y+h > frame[roi].shape[0]:
+            return None
+        parts.append((x, y, w, h, text))
+    parts.sort()
+    if not 1 <= len(parts) <= 3 or "".join(p[4] for p in parts) != stage:
+        return None
+    for (x, y, w, h, _), (u, v, a, b, _) in zip(parts, parts[1:]):
+        if (abs(y+h/2-v-b/2) > .3*max(h, b)
+                or not -.5*min(w, a) <= u-x-w <= .45*max(h, b)):
+            return None
+    left = min(p[0] for p in parts)
+    right = max(p[0]+p[2] for p in parts)
+    if left < 0 or right > frame[roi].shape[1]:
+        return None
+    return np.s_[roi[0], roi[1].start+max(0, left-4):roi[1].start+right+4]
+
+
+def shop_text_boxes(frame, roi, labels, engine):
+    """只收同一區內完整、唯一的文字。兩個商店按鈕分別定位，不跨格搜尋。"""
+    tile = frame[roi]
+    sc = _ocr_scale(frame.shape[1])
+    rows = read_ocr(engine, cv2.resize(tile, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC))
+    if len(labels) == 1 and any(p >= .55 and normalize(t) != normalize(labels[0]) for t, _, p in rows):
+        return ()
+    boxes = []
+    for label in labels:
+        hits = [box for text, box, score in rows if score >= .80 and normalize(text) == normalize(label)]
+        if len(hits) != 1 or hits[0] is None:
+            return ()
+        points = np.asarray(hits[0], dtype=np.float32).reshape(-1, 2) / sc
+        x, y, w, h = cv2.boundingRect(points)
+        if h < 6 or w < 6 or x < 0 or y < 0 or x+w > tile.shape[1] or y+h > tile.shape[0]:
+            return ()
+        x += roi[1].start
+        y += roi[0].start
+        if len(labels) == 2 and (y+h/2 < .935*len(frame)) != (label == "購買經驗值"):
+            return ()
+        boxes.append(np.s_[y-3:y+h+3, x-4:x+w+4])
+    return boxes
+
+
 def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expires):
     """只驗指揮官指定的格子。短暫遮擋可補看一次，不重送、不改買其他格。"""
     if not stage:
@@ -1068,8 +1119,13 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
             return True
         # 深色底板可有亮度波動，但兩幀任一側的亮字都必須保留。
         # 逐個按鈕檢查，避免把單個按鈕消失當作背景。
-        if mean >= 10 or peak >= 48:
+        if mean >= 10:
             return False
+        if peak >= 48:
+            if roi is coins or np.count_nonzero(diff >= 48) > diff.size * .01:
+                return False
+            if np.any((diff >= 48) & (cv2.max(x, y) >= 110)):
+                return False
         bright = cv2.max(cv2.cvtColor(x, cv2.COLOR_BGR2GRAY),
                          cv2.cvtColor(y, cv2.COLOR_BGR2GRAY)) >= 140
         if roi is buttons:
@@ -1080,6 +1136,7 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
 
     hud = (("回合", round_roi), ("金幣", coins), ("商店按鈕", buttons))
     verified = before
+    changed = []
     for attempt in range(2):
         if attempt:
             time.sleep(.08)
@@ -1091,13 +1148,17 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
         if not similar(before, current, portrait):
             reason = "目標格卡圖不符"
             continue
+        anchors = {}
         if not hud_stable(verified, current, round_roi):
             observed = match_stage(current, engine)
             if observed and observed != stage:
                 return "回合已變"
             if not observed:
-                reason = "回合未讀到"
-                continue
+                box = shop_round_box(current, round_roi, stage, engine)
+                if box is None:
+                    reason = "回合未讀到"
+                    continue
+                anchors["回合"] = [box]
         if not hud_stable(verified, current, buttons) and not shop_visible(current, engine):
             reason = "商店未確認"
             continue
@@ -1114,16 +1175,41 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
             if normalize(extract_ocr_text(engine, tile)) != normalize(name):
                 reason = "目標格牌名不符"
                 continue
+        # 只有末幀的大框反覆變動時，才用補看幀的精確文字位置排除周邊動畫。
+        # 金幣仍核對整區，卡圖永遠與決策幀比較。
+        if "金幣" not in changed and "卡圖" not in changed:
+            if "回合" in changed and "回合" not in anchors:
+                box = level_text_box(current, round_roi, stage, engine)
+                if box is None:
+                    box = shop_round_box(current, round_roi, stage, engine)
+                if box is not None:
+                    anchors["回合"] = [box]
+            if "商店按鈕" in changed:
+                anchors["商店按鈕"] = shop_text_boxes(current, buttons, ("購買經驗值", "重抽"), engine)
+            if "牌名" in changed:
+                anchors["牌名"] = shop_text_boxes(current, title, (name,), engine)
         # OCR 期間可能刷新商店，不能只憑較早那一幀按下去。
         final = capture()
         if time.monotonic() >= expires:
             return "畫面已過期"
         if final is None or final.shape != before.shape:
             return "視窗或控制狀態已變"
-        changed = [label for label, roi in hud if not hud_stable(current, final, roi)]
+        def text_stable(label, roi):
+            boxes = anchors.get(label)
+            if not boxes or cv2.absdiff(current[roi], final[roi]).mean() >= 10:
+                return False
+            if label == "牌名":
+                # 不能因原名仍在就忽略框外新增的字，避免把較長的新名稱當成原棋。
+                old, new = (cv2.cvtColor(img[roi], cv2.COLOR_BGR2GRAY) for img in (current, final))
+                if np.any((cv2.max(old, new) >= 140) & (cv2.absdiff(old, new) >= 48)):
+                    return False
+            return all(similar(current, final, box) and hud_stable(current, final, box) for box in boxes)
+
+        changed = [label for label, roi in hud
+                   if not hud_stable(current, final, roi) and not text_stable(label, roi)]
         if not similar(before, final, portrait):
             changed.append("卡圖")
-        if not similar(current, final, title):
+        if not similar(current, final, title) and not text_stable("牌名", title):
             changed.append("牌名")
         if not changed:
             return "通過"
@@ -1150,57 +1236,109 @@ def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_
         return (cv2.absdiff(old, now).mean() >= 10
                 and cv2.matchTemplate(now, old, cv2.TM_CCOEFF_NORMED)[0, 0] < .90)
 
+    def bench_slots(frame):
+        from tft_board import canonical, roster, bench_slot
+        _, bars = roster(canonical(frame))
+        slots = {bench_slot(x) for x, _ in bars}
+        return slots if len(slots) == len(bars) else None
+
+    def stopped_at(step):
+        return None, None, None, f"{step}時視窗、控制狀態或期限已變"
+
+    round_roi = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
+    buttons = np.s_[int(.805*h):, int(.145*w):int(.25*w)]
+    checked = None
+
+    def identical(roi):
+        # 只重用送出後已讀過、逐像素相同且有實際文字對比的區域。
+        return checked is not None and np.array_equal(checked[roi], frame[roi]) and frame[roi].std() > 5
+
     trace = []
     previous = balance = None
+    initial_bench = None
+    unconfirmed_clear = False
     native_buttons = False
     for delay in (first_delay, .10, .14, .18):
         if not guard():
             return None, None, None, "視窗、控制狀態或期限已變"
         time.sleep(delay)
+        if not guard():
+            return stopped_at("等待畫面")
         frame = capture()
         if frame is None or frame.shape != before.shape or not guard():
-            return None, None, None, "視窗、控制狀態或期限已變"
-        observed = match_stage(frame, engine)
+            return stopped_at("擷取畫面")
+        observed = stage if identical(round_roi) else match_stage(frame, engine)
+        if not observed and guard() and shop_round_box(frame, round_roi, stage, engine) is not None:
+            observed = stage
+        if not guard():
+            return stopped_at("讀取回合")
         if observed and observed != stage:
             return None, None, None, "回合已變"
         balance = None
-        visible = bool(observed) and shop_visible(frame, engine, native=native_buttons)
+        visible = bool(observed) and (identical(buttons) or shop_visible(frame, engine, native=native_buttons))
+        if not guard():
+            return stopped_at("讀取商店")
         if not visible:
             trace.append("回合未讀到" if not observed else "商店未確認")
             # 放大圖可能漏字。只在送出後的下一幀切換尺寸，仍須兩個按鈕完整匹配。
             if observed:
                 native_buttons = not native_buttons
+            checked = None
             previous = None
             continue
-        if sum(replaced(frame, i) for i in range(5) if i != slot) >= 2:
+        checked = frame
+        other_changes = sum(replaced(frame, i) for i in range(5) if i != slot)
+        if other_changes >= 2:
             return None, None, None, "其他多格卡圖變動"
         balance = read_balance(frame, engine)
+        if not guard():
+            return stopped_at("讀取金幣")
         if balance is None:
             trace.append("金幣未讀到")
-        elif balance >= gold:
+        elif balance == gold:
             trace.append(f"未扣金({balance})")
         elif not replaced(frame, slot):
             trace.append(f"原卡圖仍在({balance})")
         else:
             sc = _ocr_scale(w)
             tile = cv2.resize(frame[title], None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
-            if normalize(extract_ocr_text(engine, tile)):
+            text = normalize(extract_ocr_text(engine, tile))
+            if not guard():
+                return stopped_at("重認原格牌名")
+            if text:
                 trace.append(f"原格仍有字({balance})")
             else:
-                trace.append(f"原格空({balance})")
+                # 可能在入帳時買棋。只有原格消失、其餘格不變、候補持續新增同一格
+                # 才可取代淨扣金證據，不能拿鄰格的同名棋當作原格。
+                added = None
+                if balance > gold:
+                    if initial_bench is None:
+                        initial_bench = bench_slots(before)
+                    bench = bench_slots(frame)
+                    if not guard():
+                        return stopped_at("比對候補")
+                    if (not other_changes and initial_bench is not None and bench is not None
+                            and initial_bench < bench and len(bench) == len(initial_bench)+1
+                            and cv2.cvtColor(frame[title], cv2.COLOR_BGR2GRAY).max() < 140):
+                        added = next(iter(bench - initial_bench))
+                    trace.append(f"淨增金原格空({balance})候補新增={added}")
+                else:
+                    trace.append(f"原格空({balance})")
                 card = portrait(frame, slot)
                 if (previous is not None and previous[0] == balance
                         and cv2.absdiff(previous[1], card).mean() < 6):
                     if not guard():
-                        return None, None, None, "視窗、控制狀態或期限已變"
-                    return True, frame, balance, "→".join(trace)
-                previous = balance, card
+                        return stopped_at("確認結果")
+                    if balance < gold or (added is not None and previous[2] == added):
+                        return True, frame, balance, "→".join(trace)
+                    unconfirmed_clear = True
+                previous = balance, card, added
                 continue
         previous = None
     # 保留原有失敗防重送。失焦、換回合或商店未確認時不更新棋盤狀態。
     if not guard():
         return None, None, None, "視窗、控制狀態或期限已變"
-    return False if visible else None, None, balance, "→".join(trace)
+    return False if visible and not unconfirmed_clear else None, None, balance, "→".join(trace)
 
 
 def level_button_visible(frame, engine, *, native=False):

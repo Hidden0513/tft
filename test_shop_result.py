@@ -139,3 +139,153 @@ class ShopResultTests(unittest.TestCase):
 
         self.title.side_effect = stop_on_second_read
         self.assertIsNone(self.verify(2, empty, empty)[0])
+
+    def income_scene(self, x=408, other=False):
+        frame = self.clear(1, 4) if other else self.clear(1)
+        if x:
+            frame[686:691, x-30:x+30] = (0, 220, 0)
+        return frame
+
+    def test_income_during_slot_two_purchase_with_duplicate_next_door(self):
+        self.balance.return_value = 12
+        before = self.before
+        after = self.income_scene()
+        self.assertTrue(np.array_equal(after[self.regions[2]], before[self.regions[2]]))
+        self.stage.return_value = "1-4"
+        ok, confirmed, balance, reason = tft.verify_shop_result(
+            before, 1, 9, "1-4", None, iter([after, after]).__next__, self.guard, .16)
+        self.assertTrue(ok, reason)
+        self.assertIs(confirmed, after)
+        self.assertEqual(balance, 12)
+        self.assertIn("候補新增=0", reason)
+
+    def test_income_without_stable_bench_gain_is_unknown(self):
+        self.balance.return_value = 53
+        for a, b in ((None, None), (408, 536), (408, None)):
+            frames = [self.income_scene(a), self.income_scene(b)]*2
+            self.assertIsNone(self.verify(1, *frames)[0])
+
+    def test_income_and_neighbor_changed_or_original_title_still_visible(self):
+        self.balance.return_value = 53
+        other = self.income_scene(other=True)
+        self.assertIsNone(self.verify(1, *[other]*4)[0])
+        ink = self.income_scene()
+        ink[self.regions[1]][-20:-10, 15:45] = 230
+        self.assertIsNone(self.verify(1, *[ink]*4)[0])
+        self.title.return_value = "希格斯"
+        self.assertIs(self.verify(1, *[self.income_scene()]*4)[0], False)
+
+    def test_income_and_moved_bench_unit_is_not_a_gain(self):
+        self.balance.return_value = 53
+        self.before[686:691, 506:566] = (0, 220, 0)
+        moved = self.income_scene()
+        moved[686:691, 506:566] = 25
+        self.assertIsNone(self.verify(1, *[moved]*4)[0])
+
+    def test_income_does_not_substitute_neighbor_or_same_portrait(self):
+        self.balance.return_value = 53
+        wrong = self.income_scene()
+        self.assertIs(self.verify(2, *[wrong]*4)[0], False)
+        self.title.assert_not_called()
+
+    def test_timeout_inside_ocr_stops_before_next_reader(self):
+        def interrupted(*args, **kwargs):
+            self.guard.return_value = False
+            return "1-4"
+        self.stage.side_effect = interrupted
+        ok, _, _, reason = self.verify(4, self.clear(4))
+        self.assertIsNone(ok)
+        self.assertIn("讀取回合", reason)
+        self.visible.assert_not_called()
+        self.capture.assert_called_once()
+
+    def test_split_round_must_be_aligned_adjacent_and_match(self):
+        self.stage.return_value = None
+        self.balance.return_value = 53
+        a = self.income_scene()
+        first = ("3", np.array([[22, 6], [39, 30]]), .96)
+        for text, x, y, score, expected in (("-5", 36, 7, .99, True), ("-6", 36, 7, .99, None),
+                                           ("-5", 80, 7, .99, None), ("-5", 36, 19, .99, None),
+                                           ("-5", 36, 7, .65, None)):
+            tail = (text, np.array([[x, y], [x+32, y+24]]), score)
+            with patch.object(tft, "read_ocr", return_value=[tail, first]):
+                self.assertIs(self.verify(1, *[a]*4)[0], expected)
+
+    def test_net_increase_requires_two_stable_balances(self):
+        self.balance.side_effect = [52, 53, 52, 53]
+        self.assertIsNot(self.verify(1, *[self.income_scene()]*4)[0], True)
+
+
+class ShopTargetTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = self.enterContext(patch.object(tft, "time"))
+        self.clock.monotonic.return_value = 1.
+        self.read = self.enterContext(patch.object(tft, "read_ocr", side_effect=self.ocr))
+        self.addCleanup(self.enterContext(patch.object(tft, "move_and_click")).assert_not_called)
+        self.frame = np.full((1057, 1920, 3), 25, np.uint8)
+        self.round = np.s_[:45, 748:892]
+        self.buttons = np.s_[850:, 278:480]
+        self.title = np.s_[1012:1055, 681:839]
+        self.portrait = np.s_[914:998, 700:854]
+        self.coins = np.s_[858:899, 946:996]
+        self.frame[self.portrait][:, ::3] = 190
+        for roi, y in ((self.round, 10), (self.buttons, 65), (self.buttons, 165), (self.title, 10)):
+            self.frame[roi][y:y+15, 11:65:4] = 225
+        self.flash = self.frame.copy()
+        self.flash[self.round][8:18, 110:130] = 200
+        self.flash[self.buttons][10:25, 90:150] = 220
+        self.flash[self.title][:, 135:] = 89
+
+    def ocr(self, engine, tile):
+        def row(name, y):
+            return name, np.array([[18, 2*y], [134, 2*y+30]]), .95
+        if len(tile) > 200:
+            return [row("購買經驗值", 65), row("重抽", 165)]
+        return [row("1-4" if tile.shape[1] < 300 else "希格斯", 10)]
+
+    def check_frames(self, *frames):
+        return tft.verify_shop_purchase(self.frame, 1, "希格斯", 9, "1-4", None,
+                                        iter(frames).__next__, 25)
+
+    def test_no_extra_ocr_for_stable_target(self):
+        self.assertEqual(self.check_frames(self.frame, self.frame), "通過")
+        self.read.assert_not_called()
+
+    def test_retry_anchors_all_three_animated_regions(self):
+        self.assertEqual(self.check_frames(self.frame, self.flash, self.frame, self.flash), "通過")
+        self.assertEqual(self.read.call_count, 3)
+
+    def test_changed_text_and_hidden_button_never_pass(self):
+        for roi, y, label in ((self.round, 10, "回合"), (self.buttons, 65, "商店按鈕"),
+                              (self.buttons, 165, "商店按鈕"), (self.title, 10, "牌名")):
+            changed = self.flash.copy()
+            changed[roi][y:y+15, 11:45] = 25
+            self.assertIn(label, self.check_frames(self.frame, self.flash, self.frame, changed))
+
+    def test_wrong_name_or_ambiguous_anchor_rejected(self):
+        for labels in (["柔依"], ["希格斯", "希格斯"], ["希格斯", "柔依"]):
+            def rows(engine, tile):
+                if tile.shape[1] == 316:
+                    return [(name, np.array([[18, 20], [134, 50]]), .99) for name in labels]
+                return self.ocr(engine, tile)
+            self.read.side_effect = rows
+            self.assertIn("牌名", self.check_frames(self.frame, self.flash, self.frame, self.flash))
+
+    def test_extra_glyph_outside_title_box_is_not_background(self):
+        changed = self.flash.copy()
+        changed[self.title][10:25, 70:80] = 230
+        self.assertIn("牌名", self.check_frames(self.frame, self.flash, self.frame, changed))
+
+    def test_portrait_and_coin_change_cannot_use_text_fallback(self):
+        frame = self.flash.copy()
+        frame[self.coins][1:5, 1:5] = 250
+        frame[self.portrait] = 0
+        reason = self.check_frames(self.frame, self.flash, self.frame, frame)
+        self.assertIn("金幣", reason)
+        self.assertIn("卡圖", reason)
+        self.assertEqual(self.check_frames(frame, frame), "目標格卡圖不符")
+
+    def test_lost_control_after_anchor_ocr(self):
+        self.assertEqual(self.check_frames(self.frame, self.flash, self.frame, None), "視窗或控制狀態已變")
+        self.clock.monotonic.side_effect = [1, 2, 3, 26]
+        self.assertEqual(self.check_frames(self.frame, self.flash, self.frame, self.flash), "畫面已過期")
