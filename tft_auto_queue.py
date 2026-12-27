@@ -378,6 +378,46 @@ def recover_post_match(frame, engine, *, queue_mode="normal", pending=False):
     return page, [], {label: xy}, None
 
 
+def _has_queue_timer(frame, engine):
+    h, w = frame.shape[:2]
+    pattern = r"\d{1,2}[:：][0-5]\d"
+    tile = frame[int(.899*h):int(.962*h), int(.87*w):int(.967*w)]
+    if any(p >= .8 and re.fullmatch(pattern, normalize(t))
+           for t, _, p in read_ocr(engine, tile)):
+        return True
+
+    # 1440p 的主計時器中心約 (2294,1307)。舊框會切掉上緣並混入下方預計時間。
+    top = int(.883*h)
+    clock = frame[top:int(.922*h), int(.85*w):int(.942*w)]
+    if not clock.size:
+        return False
+    gray = cv2.cvtColor(clock, cv2.COLOR_BGR2GRAY)
+    bright = cv2.threshold(gray, 165, 255, cv2.THRESH_TOZERO)[1]
+    x, y, width, height = cv2.boundingRect(bright)
+    if not (.014*h <= height <= .039*h and .022*w <= width <= .073*w
+            and .895*h <= top+y+height/2 <= .915*h
+            and .38*clock.shape[1] <= x+width/2 <= .62*clock.shape[1]):
+        return False
+    # 已定位整行，略過偵測，避免數字與冒號被拆成多個框。
+    pad = max(2, height//4)
+    line = cv2.cvtColor(255-bright[:, max(0,x-pad):x+width+pad], cv2.COLOR_GRAY2BGR)
+    try:
+        result = engine(line, use_det=False, use_cls=False)
+    except TypeError:  # 無整行模式的舊版引擎
+        return False
+    if isinstance(result, tuple):
+        rows = result[0]
+        if not rows or len(rows) != 1 or len(rows[0]) != 2:
+            return False
+        text, score = rows[0]
+    else:
+        texts, scores = getattr(result, "txts", None), getattr(result, "scores", None)
+        if texts is None or scores is None or len(texts) != 1 or len(scores) != 1:
+            return False
+        text, score = texts[0], scores[0]
+    return float(score) >= .85 and bool(re.fullmatch(pattern, normalize(text)))
+
+
 def observe_lobby(frame, engine, *, queue_mode="normal", after_result=False):
     """獨立版首頁、模式卡片與配對大廳只供畫面辨識。"""
     h,w = frame.shape[:2]
@@ -448,9 +488,7 @@ def observe_lobby(frame, engine, *, queue_mode="normal", after_result=False):
         page = lobby_name if buttons else "未辨識"
         if not buttons:
             h,w = frame.shape[:2]
-            tile = frame[int(.899*h):int(.962*h),int(.87*w):int(.967*w)]
-            if any(re.fullmatch(r"\d{1,2}[:：][0-5]\d",normalize(t)) and p>=.8
-                   for t,_,p in read_ocr(engine,tile)):
+            if _has_queue_timer(frame, engine):
                 header = frame[:int(.08*h),:int(.22*w)] if is_ranked else frame[:int(.055*h),int(.03*w):int(.12*w)]
                 timer_words = [
                     normalize(t).strip()

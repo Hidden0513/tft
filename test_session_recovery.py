@@ -22,6 +22,54 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(queue, "_queue_lines", side_effect=[buttons or [self.replay], header]):
             return queue.recover_post_match(self.frame, None, queue_mode="ranked", pending=True)
 
+    def test_augment_missing_marker_only_for_empty_slots(self):
+        with patch("builtins.print") as log:
+            agent.log_augment_titles("3-2", ["甲乙", "丙丁", "保訓"], {"甲乙", "丙丁"})
+            log.assert_called_once_with("[海克斯] 3-2 已讀但未匹配={3: '保訓'}")
+            log.reset_mock()
+            agent.log_augment_titles("4-2", ["甲乙", "", "保訓"], {"甲乙"})
+            self.assertEqual([call.args[0] for call in log.call_args_list], [
+                "[海克斯] 未命中攻略表 4-2 無標題卡位=[2]",
+                "[海克斯] 4-2 已讀但未匹配={3: '保訓'}"])
+            log.reset_mock()
+            agent.log_augment_titles("2-1", [""]*3, set())
+            log.assert_called_once_with("[海克斯] 未命中攻略表 2-1 無標題卡位=[1, 2, 3]")
+
+    def test_clock_line_excludes_eta_and_requires_valid_time(self):
+        engine = Mock()
+        self.frame[1330:1350, 2250:2340] = 250
+        self.frame[1290:1320, 2190:2390] = 130
+        with patch.object(queue, "read_ocr", return_value=[("預計 5:04", None, .97)]):
+            self.assertFalse(queue._has_queue_timer(self.frame, engine))
+            engine.assert_not_called()
+            self.frame[1287:1325, 2250:2340] = 240
+            for token, score in (("113", .99), ("1:60", .99), ("1:13", .6), ("預計5:04", .99)):
+                engine.return_value = ([[token, score]], None)
+                self.assertFalse(queue._has_queue_timer(self.frame, engine))
+            engine.return_value = ([["1:13", .98]], None)
+            self.assertTrue(queue._has_queue_timer(self.frame, engine))
+            self.assertEqual(engine.call_args.kwargs, dict(use_det=False, use_cls=False))
+            engine.return_value = Mock(txts=["12：34"], scores=[.95])
+            self.assertTrue(queue._has_queue_timer(self.frame, engine))
+
+    def test_queue_timer_still_checks_mode_and_never_clicks(self):
+        self.frame[:] = 100
+        self.frame[1287:1325, 2250:2340] = 240
+        engine = Mock(return_value=([["1:13", .98]], None))
+        with patch.object(queue, "normal_results", return_value=None), \
+             patch.object(queue, "observe_mode_cards", return_value={}), \
+             patch.object(queue, "scan_screen", return_value=([], {}, False, None)), \
+             patch.object(queue, "observe_normal_lobby", return_value={}), \
+             patch.object(queue, "read_ocr") as read:
+            for header, expected in (("積分", "TFT 積分對戰配對中"), ("一般", "TFT 配對中")):
+                read.side_effect = [[], [(header, None, .99)], []]
+                page, _, buttons, _ = queue.observe_lobby(self.frame, engine, queue_mode="ranked")
+                self.assertEqual(page, expected)
+                self.assertEqual(buttons, {})
+                s = queue.NormalSession("ranked")
+                self.assertIsNone(s.arm(page, buttons, self.bounds, 1))
+                self.assertEqual(s.state == "queued", header == "積分")
+
     def test_gray_result_without_previous_settlement(self):
         s = self.session
         with patch.object(agent, "read_end_dialog", return_value=({}, None)), \

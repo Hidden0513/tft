@@ -2379,6 +2379,17 @@ def read_augment_anchor(frame, card, band, engine):
     return augment_anchor_detail(frame, card, band, engine)[0]
 
 
+def log_augment_titles(stage, labels, known):
+    """保留摘要的缺標題標記，另記有文字但無法對表的卡位。"""
+    from tft_strategy import clean
+    missing = [i for i, title in enumerate(labels, 1) if not title]
+    unmatched = {i: title for i, title in enumerate(labels, 1) if title and clean(title) not in known}
+    if missing:
+        print(f"[海克斯] 未命中攻略表 {stage} 無標題卡位={missing}")
+    if unmatched:
+        print(f"[海克斯] {stage} 已讀但未匹配={unmatched}")
+
+
 def recover_augment_titles(frame, cards, readings, engine):
     """三格均漏讀時，以原尺寸直排重讀標題。只回傳三張同列且各有唯一標題的結果。"""
     if (len(cards) != 3 or len(readings) != 3 or any(t or b for t, _, b in readings)
@@ -4386,7 +4397,6 @@ def main():
                         valid[ACT_IDX["AUGMENT"]] = 1
                 if valid[ACT_IDX["AUGMENT"]]:
                     aug_scanned = time.monotonic()
-                    from tft_strategy import clean as clean_aug
                     known = set(board_plan.guide.augments)
                     known.update(name for _, name in board_plan.guide.global_augments)
                     recovered_titles = False
@@ -4398,17 +4408,17 @@ def main():
                             continue
                         if not any(t for t, _, _ in readings):
                             readings = recover_augment_titles(frame, cards, readings, ocr_engine)
-                            if not readings or not augment_safe():
+                            if not readings:
+                                log_augment_titles(stage, [""] * len(cards), known)
                                 print(f"[海克斯] {stage} 全格缺標題，補讀未確認，重新觀察")
+                                continue
+                            if not augment_safe():
                                 continue
                             recovered_titles = True
                     aug_read = time.monotonic()
                     card_texts = [(title, full) for title, full, _ in readings]
                     labels = [title for title, _ in card_texts]
-                    missing_titles = [i + 1 for i, title in enumerate(labels) if not title]
-                    unmatched = {i + 1: title for i, title in enumerate(labels) if title and clean_aug(title) not in known}
-                    if missing_titles or unmatched:
-                        print(f"[海克斯] 未命中攻略表 {stage} 無標題卡位={missing_titles} 已讀但未匹配={unmatched}")
+                    log_augment_titles(stage, labels, known)
                     rerolled_set = {i for i in range(len(cards)) if f"AUG_REROLL_{i}" in used}
                     active_traits = []
                     for _ch in board_plan.roles.values():
