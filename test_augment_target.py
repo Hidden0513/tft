@@ -156,6 +156,16 @@ class AugmentTargetTests(unittest.TestCase):
         self.assertEqual(self.verify_name(self.before, self.before), "通過")
         self.ocr.assert_not_called()
 
+    def test_meter_title_needs_exact_same_meter_in_live_frame(self):
+        recent = self.animated()
+        for fresh, expected in (("4/4拍", "通過"), ("3/4拍", "所選卡標題已變")):
+            self.ocr.side_effect = [[("4/4拍", self.box, .99)], [(fresh, self.box, .99)]]
+            self.assertEqual(tft.verify_augment_target(
+                self.before, self.card, self.band, "3-2", None, lambda: recent, 25,
+                expected_title="4/4拍"), expected)
+        for invalid in ("拍", "空", "44拍", "4/4", "4/4拍+"):
+            self.assertEqual(tft._anchor_line([(invalid, self.box, .99)], 360, 60, 0), ("", None))
+
     def test_rerolled_title_split_tier_and_variant_characters(self):
         recent = self.animated()
         left = np.array([[120, 15], [225, 45]])
@@ -389,6 +399,48 @@ class AugmentTimeoutTests(unittest.TestCase):
         self.pool.apply_async.return_value = self.pending()
         self.assertIsNone(self.read(deadline=100.12))
         self.assertAlmostEqual(self.now, 100.12)
+        self.pool.terminate.assert_called_once()
+
+    def test_hung_verification_ocr_aborts_without_second_frame_or_click(self):
+        job = self.pending()
+        self.reader.pool = self.pool
+        self.pool.apply_async.return_value = job
+        capture = Mock(return_value=self.frame)
+        with patch.object(tft, "same_augment_title", return_value=False):
+            result = self.reader.verify(self.frame, self.cards[0], (.2, .5), "3-2", capture,
+                                        lambda: True, 125., expected_title="電音高潮I")
+        self.assertIn("中止", result)
+        self.assertAlmostEqual(self.now, 104.)
+        self.assertIs(self.pool.apply_async.call_args.args[0], tft._read_isolated_ocr)
+        self.pool.terminate.assert_called_once()
+        capture.assert_called_once()
+        job.get.assert_not_called()
+
+    def test_cold_start_never_uses_more_than_original_frame_budget(self):
+        self.pool.apply_async.return_value = self.pending()
+        with patch.object(tft, "same_augment_title", return_value=False):
+            result = self.reader.verify(self.frame, self.cards[0], (.2, .5), "3-2",
+                                        lambda: self.frame, lambda: True, 100.2,
+                                        expected_title="電音高潮I")
+        self.assertIn("中止", result)
+        self.assertAlmostEqual(self.now, 100.2)
+        self.pool.terminate.assert_called_once()
+
+    def test_verification_roundtrips_boxes_and_rejects_late_results(self):
+        box = np.array([[15, 20], [50, 40]])
+        job = self.done("unused")
+        job.get.return_value = [("4/4拍", box, .99)]
+        self.pool.apply_async.return_value = job
+        def probe(before, card, band, stage, engine, capture, expires):
+            text, points, score = tft.read_ocr(engine, self.frame)[0]
+            np.testing.assert_array_equal(points, box)
+            self.assertEqual((text, score), ("4/4拍", .99))
+            return "通過"
+        with patch.object(tft, "verify_augment_target", side_effect=probe):
+            args = self.frame, self.cards[1], (.2, .5), "3-2", Mock(), lambda: True, 100.1
+            self.assertEqual(self.reader.verify(*args), "通過")
+            job.get.side_effect = lambda: setattr(self, "now", 100.2) or job.get.return_value
+            self.assertIn("中止", self.reader.verify(*args))
         self.pool.terminate.assert_called_once()
 
     def test_loss_of_control_while_waiting_cancels_before_next_card(self):

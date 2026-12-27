@@ -251,6 +251,35 @@ class ShopTargetTests(unittest.TestCase):
         self.assertEqual(self.check_frames(self.frame, self.frame), "通過")
         self.read.assert_not_called()
 
+    def test_slot_one_panel_pulse_needs_unchanged_round_and_portrait(self):
+        self.frame[:, 480:678] = self.frame[:, 681:879]
+        def check(last):
+            seq = iter((self.frame, pulse, self.frame, last))
+            return tft.verify_shop_purchase(self.frame, 0, "妮可", 2, "1-4", None, seq.__next__, 25)
+        pulse = self.frame.copy()
+        panel = pulse[self.round]
+        panel[panel == 25] = 45
+        self.assertEqual(check(pulse), "通過")
+        changed = pulse.copy()
+        changed[self.round][11:19, 11:25] = 45
+        self.assertIn("回合", check(changed))
+        changed = pulse.copy()
+        changed[915:990, 505:640] = 25
+        self.assertIn("卡圖", check(changed))
+
+    def test_blank_enlarged_name_can_use_unique_native_box(self):
+        def rows(engine, tile):
+            if tile.shape[1] == 316:
+                return []
+            if tile.shape[1] == 158:
+                return [("希格斯", np.array([[9, 10], [67, 25]]), .96)]
+            return self.ocr(engine, tile)
+        self.read.side_effect = rows
+        self.assertEqual(self.check_frames(self.frame, self.flash, self.frame, self.flash), "通過")
+        changed = self.flash.copy()
+        changed[self.title][10:25, 74:85] = 235
+        self.assertIn("牌名", self.check_frames(self.frame, self.flash, self.frame, changed))
+
     def test_retry_anchors_all_three_animated_regions(self):
         self.assertEqual(self.check_frames(self.frame, self.flash, self.frame, self.flash), "通過")
         self.assertEqual(self.read.call_count, 3)

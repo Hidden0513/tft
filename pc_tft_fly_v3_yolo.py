@@ -1134,6 +1134,9 @@ def shop_text_boxes(frame, roi, labels, engine, *, native=False):
     tile = frame[roi]
     sc = 1 if native else _ocr_scale(frame.shape[1])
     rows = read_ocr(engine, tile if native else cv2.resize(tile, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC))
+    if len(labels) == 1 and not native and not rows:
+        # 只在放大圖零框時回到原尺寸，不能藉此忽略不同棋名或重複文字。
+        return shop_text_boxes(frame, roi, labels, engine, native=True)
     if len(labels) == 2:
         counts = [sum(p >= .75 and normalize(t) == label for t, _, p in rows) for label in labels]
         if max(counts) > 1:
@@ -1161,8 +1164,12 @@ def shop_text_boxes(frame, roi, labels, engine, *, native=False):
 
 
 def shop_button_strokes(a, b, boxes):
-    """只在兩個按鈕都已定位後，比對同位置亮字，容許暗底及字色明暗變化。"""
-    if len(boxes) != 2:
+    return len(boxes) == 2 and _shop_label_strokes(a, b, boxes)
+
+
+def _shop_label_strokes(a, b, boxes):
+    """先定位完整文字，再要求所有亮字筆畫對齊。"""
+    if not boxes:
         return False
     for box in boxes:
         old, new = (cv2.cvtColor(img[box], cv2.COLOR_BGR2GRAY) for img in (a, b))
@@ -1241,6 +1248,8 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
         anchors = {}
         if not hud_stable(verified, current, round_roi):
             observed = match_stage(current, engine)
+            if time.monotonic() >= expires:
+                return "畫面已過期"
             if observed and observed != stage:
                 return "回合已變"
             if not observed:
@@ -1282,8 +1291,11 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
             if "牌名" in changed:
                 anchors["牌名"] = shop_text_boxes(current, title, (name,), engine)
         # OCR 期間可能刷新商店，不能只憑較早那一幀按下去。
-        final = capture()
         if time.monotonic() >= expires:
+            return "畫面已過期"
+        final = capture()
+        remaining = expires - time.monotonic()
+        if remaining <= 0:
             return "畫面已過期"
         if final is None or final.shape != before.shape:
             return "視窗或控制狀態已變"
@@ -1298,6 +1310,14 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
                     return True
                 light = cv2.max(current[roi], final[roi]) >= 110
                 return delta.max() <= 32 and not np.any(light & (delta >= 12))
+            if label in ("牌名", "回合") and delta.max() <= 32:
+                # 有精確 OCR 定位才容許底板明暗脈動。框外也檢查，防止多一字或換回合。
+                a, b = current[roi], final[roi]
+                light = cv2.max(a, b) >= 110
+                if (not np.any(light & (delta >= 12))
+                        and np.array_equal(a >= 140, b >= 140)
+                        and _shop_label_strokes(current, final, boxes)):
+                    return True
             if delta.mean() >= 10:
                 return False
             if label == "牌名":
@@ -1315,6 +1335,10 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
             changed.append("牌名")
         if not changed:
             return "通過"
+        deltas = {k: round(float(cv2.absdiff(current[r], final[r]).mean()), 2)
+                  for k, r in (*hud, ("牌名", title), ("卡圖", portrait)) if k in changed}
+        print(f"[買棋末幀] {stage} SHOP_{slot+1} 第{attempt+1}次 差異均值={deltas} "
+              f"已定位={[k for k, boxes in anchors.items() if boxes]} 剩餘={remaining:.2f}s")
         # 補看時沿用已核對的 HUD，避免對同一變化重跑 OCR。卡圖仍以決策幀為準。
         verified = current
         reason = "覆核期間畫面變動(" + "、".join(changed) + ")"
@@ -2275,7 +2299,8 @@ def _anchor_line(rows, w, height, top, scale=1.):
             or abs(pts[:, 1].mean()-height/2) > .22*height
             or not .25*height <= np.ptp(pts[:, 1]) <= .85*height):
         return "", None
-    if len(re.findall(r"[\u4e00-\u9fff]", label)) < 2:
+    # 拍號加單一漢字也是完整標題。仍需逐字相符、同格定位及末幀筆畫。
+    if len(re.findall(r"[\u4e00-\u9fff]", label)) < 2 and not re.fullmatch(r"[1-9]/[1-9]拍", label):
         return "", None
     x, y, width, height = cv2.boundingRect(pts.astype(np.float32))
     return label, (x, top+y, x+width, top+y+height)
@@ -2387,6 +2412,11 @@ def _read_isolated_card(crop, rows, known, original, label):
     return read_augment_card(ocr, crop, known, rows=rows, with_band=True, original=original)
 
 
+def _read_isolated_ocr(image):
+    # 子程序只回傳可序列化的文字框，不傳出引擎或操作畫面。
+    return read_ocr(_augment_cpu_engine(), image)
+
+
 class AugmentReader:
     """同時只補讀一格。原生 OCR 或字形比對卡住時，整個子程序連同待回傳的資料一起丟棄。"""
 
@@ -2399,14 +2429,41 @@ class AugmentReader:
             self.pool = None
 
     def read(self, crop, rows, known, original, label, safe, deadline):
+        return self._run(_read_isolated_card, (crop, rows, known, original, label),
+                         label, safe, deadline, 8.)
+
+    def verify(self, before, card, band, stage, capture, safe, deadline, **kwargs):
+        # 覆核所需的標題、回合、商店 OCR 都必須可中斷。逾時不能當作空字串再重試。
+        expires = min(deadline, time.monotonic() + 8.)
+        calls = 0
+
+        def engine(tile):
+            nonlocal calls
+            calls += 1
+            label = f"{stage} 覆核OCR#{calls} 區域={tile.shape[1]}x{tile.shape[0]}"
+            start = time.monotonic()
+            # 首次建立 Windows 子程序及載入 CPU 模型需要額外時間，仍共用 8 秒總額。
+            rows = self._run(_read_isolated_ocr, (tile,), label, safe, expires,
+                             7. if self.pool is None else 4.)
+            if rows is None:
+                raise TimeoutError
+            print(f"[海克斯] {label} 框數={len(rows)} 耗時={time.monotonic()-start:.2f}s")
+            return [(box, text, score) for text, box, score in rows], None
+
+        try:
+            return verify_augment_target(before, card, band, stage, engine, capture, expires, **kwargs)
+        except TimeoutError:
+            return "覆核OCR中止，重新觀察"
+
+    def _run(self, fn, args, label, safe, deadline, limit):
         start = time.monotonic()
-        expires = min(deadline, start + 8.)
+        expires = min(deadline, start + limit)
         try:
             if start >= expires or not safe():
                 return None
             if self.pool is None:
                 self.pool = multiprocessing.get_context("spawn").Pool(1)
-            job = self.pool.apply_async(_read_isolated_card, (crop, rows, known, original, label))
+            job = self.pool.apply_async(fn, args)
             while True:
                 remaining = expires - time.monotonic()
                 if remaining <= 0 or not safe():
@@ -4317,10 +4374,10 @@ def main():
                         started = time.monotonic()
                         hint = (augment_reroll_band(frame, cards, readings, aug_idx)
                                 if aug_mode == "REROLL" and title_band is None else None)
-                        reason = verify_augment_target(frame, selected_card, title_band, stage,
-                                                       ocr_engine, capture_augment, augment_deadline,
-                                                       reroll_band=hint, expected_title=labels[aug_idx],
-                                                       require_text=recovered_titles)
+                        reason = augment_reader.verify(
+                            frame, selected_card, title_band, stage, capture_augment, augment_safe,
+                            augment_deadline, reroll_band=hint, expected_title=labels[aug_idx],
+                            require_text=recovered_titles)
                         now = time.monotonic()
                         if reason == "畫面已過期" and not reused_text and not recovered_titles and now < stop_at:
                             augment_retry = (frame, stage, cards, readings)
