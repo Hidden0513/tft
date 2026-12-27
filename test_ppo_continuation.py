@@ -6,7 +6,34 @@ import unittest
 
 import tft_runtime  # noqa: F401
 import torch
-from tft_ppo_continuation import Continuation, accepted_latest, digest, passes_screen
+from tft_ppo_continuation import Continuation, accepted_latest, digest, passes_screen, pressure_guard
+
+
+class PressureGuardTests(unittest.TestCase):
+    def panels(self, pressure=4, hard=4):
+        return {"1.28": dict(start=10, ranks=[pressure]*64),
+                "1.35": dict(start=110, ranks=[hard]*64)}
+
+    def test_one_tier_cannot_hide_the_other_and_cap_does_not_compound(self):
+        for candidate in (self.panels(5, 3), self.panels(3, 5)):
+            for cap in (2e-6, 1e-6, 5e-7):
+                report = pressure_guard(candidate, self.panels(), max_lr=cap)
+                self.assertTrue(report["regressed"])
+                self.assertEqual(report["next_max_lr"], min(cap, 1e-6))
+
+    def test_noise_or_flat_top4_does_not_cut_rate(self):
+        candidate = self.panels(4, 6)
+        candidate["1.28"]["ranks"] = [8, 1]*32
+        report = pressure_guard(candidate, self.panels(4, 5), max_lr=2e-6)
+        self.assertFalse(report["regressed"])
+        self.assertEqual(report["next_max_lr"], 2e-6)
+
+    def test_reject_short_unpaired_or_invalid_panels(self):
+        for change in (dict(start=11), dict(ranks=[4]*63), dict(ranks=[0]*64)):
+            candidate = self.panels()
+            candidate["1.28"].update(change)
+            with self.assertRaises(ValueError):
+                pressure_guard(candidate, self.panels(), max_lr=2e-6)
 
 
 class ContinuationTests(unittest.TestCase):

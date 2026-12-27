@@ -11,6 +11,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import statistics
 
 import torch
 
@@ -101,6 +102,32 @@ def accepted_latest(directory, latest, data):
             or digest(directory / nxt["adam"]) != nxt["adam_sha256"]):
         raise ValueError("Stale, incomplete or mismatched PPO batch")
     return dict(nxt, batch=data["batch"], width=data["width"])
+
+
+def pressure_guard(candidate, baseline, *, max_lr):
+    """Check fresh paired 1.28x and 1.35x panels separately from pooled scores.
+
+    Use for the 24576 branch already capped at 2e-6. A further confirmed
+    decline can lower that ceiling once, never compound or raise it.
+    """
+    if not 0 < max_lr <= 2e-6:
+        raise ValueError("Expected the low-rate continuation branch")
+    tiers = {}
+    for scale in ("1.28", "1.35"):
+        a, b = candidate[scale], baseline[scale]
+        x, y = a["ranks"], b["ranks"]
+        if (a["start"] != b["start"] or len(x) != len(y) or len(x) < 64
+                or any(r not in range(1, 9) for ranks in (x, y) for r in ranks)):
+            raise ValueError("Expected at least 64 paired ranks per pressure tier")
+        diff = [u - v for u, v in zip(x, y)]
+        gap = statistics.mean(diff)
+        lower = gap - 1.96 * statistics.stdev(diff) / len(diff) ** 0.5
+        top4_delta = sum(r <= 4 for r in x) - sum(r <= 4 for r in y)
+        tiers[scale] = dict(gap=gap, lower95=lower, top4_delta=top4_delta,
+                            regressed=gap >= 0.25 and lower > 0 and top4_delta < 0)
+    regressed = any(t["regressed"] for t in tiers.values())
+    return dict(tiers=tiers, regressed=regressed,
+                next_max_lr=min(max_lr, 1e-6) if regressed else max_lr)
 
 
 def passes_screen(candidate, baseline):
