@@ -511,7 +511,28 @@ def eval_commander(shared: Shared, games: int, *, hide_guide: bool = False):
     return out
 
 
-def train(args, *, continuation=None):
+HARD_SCALE = 1.35
+
+
+def training_ranges(args, neurons, hard_envs=0):
+    """Reserve fixed opponent slots only for autonomous 24576 training."""
+    mixed = parse_scale_range(getattr(args, "opponent_scale_range", "1.0,1.0"))
+    if type(hard_envs) is not int or not 0 <= hard_envs < args.envs:
+        raise ValueError("hard_envs must leave at least one mixed environment")
+    if hard_envs:
+        if not (neurons == 24576 and args.resume and args.no_bc and args.bc_games == 0
+                and args.dagger_games == 0 and args.autonomous_prob == 1.0
+                and getattr(args, "low_hp_drill", 0.0) == 0.0):
+            raise ValueError("Hard slots require autonomous 24576 resume without other drills")
+        if mixed != (1.0, HARD_SCALE):
+            raise ValueError("Keep the mixed opponent range at 1.0,1.35")
+    return [(HARD_SCALE, HARD_SCALE)] * hard_envs + [mixed] * (args.envs - hard_envs)
+
+
+def train(args, *, continuation=None, hard_envs=0):
+    """Pass hard_envs=8 with 32 environments for a quarter of steps at 1.35x."""
+    if hard_envs and continuation is None:
+        raise ValueError("Hard slots require an isolated continuation checkpoint")
     device = "cuda:0" if torch.cuda.is_available() and not args.cpu else "cpu"
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -533,6 +554,7 @@ def train(args, *, continuation=None):
     else:
         model = PPOBrain(shared.obs_dim, N_ACTIONS).to(device)
     print(f"device={device} obs_dim={shared.obs_dim} actions={N_ACTIONS} neurons={model.total_neurons}")
+    scales = training_ranges(args, model.total_neurons, hard_envs)
 
     best_key = (float("inf"), float("inf"))
     log = []
@@ -601,7 +623,10 @@ def train(args, *, continuation=None):
     offset = continuation.restore(out, opt, args) if continuation is not None else 0
     decay_updates = continuation.decay_updates if continuation is not None else args.updates
     N, T = args.envs, args.steps
-    opp_scale_range = parse_scale_range(getattr(args, "opponent_scale_range", "1.0,1.0"))
+    opp_scale_range = scales[-1]
+    hard_finished = 0
+    if hard_envs:
+        print(f"[Curriculum] 固定 {HARD_SCALE} 倍環境 {hard_envs}/{N}，其餘沿用混合難度", flush=True)
     low_hp_drill = max(0.0, min(1.0, float(getattr(args, "low_hp_drill", 0.0))))
     if opp_scale_range != (1.0, 1.0) or low_hp_drill > 0.0:
         print(
@@ -615,7 +640,7 @@ def train(args, *, continuation=None):
             shared,
             args.seed * 100000 + i,
             hide_guide=bool(rng_env.random() < args.autonomous_prob),
-            opponent_scale_range=opp_scale_range,
+            opponent_scale_range=scales[i],
             low_hp_drill_prob=low_hp_drill,
         )
         for i in range(N)
@@ -655,6 +680,10 @@ def train(args, *, continuation=None):
                 o, r, d, info = e.step(int(b_act[t, i]))
                 b_rew[t, i], b_done[t, i] = r, float(d)
                 if d:
+                    if i < hard_envs:
+                        if e.opponent_scale != HARD_SCALE or not e.hide_guide:
+                            raise RuntimeError("Unexpected hard environment settings")
+                        hard_finished += 1
                     hist_rank.append(info["rank"])
                     o = e.reset(ep_seed, hide_guide=bool(rng_env.random() < args.autonomous_prob))
                     ep_seed += 1
@@ -745,6 +774,15 @@ def train(args, *, continuation=None):
                     "auto_fitness": fit_auto,
                 }
             )
+            if hard_envs:
+                log[-1]["opponent_mix"] = dict(
+                    seed=args.seed, fixed_scale=HARD_SCALE, fixed_envs=hard_envs,
+                    mixed_envs=N - hard_envs, mixed_range=opp_scale_range,
+                    fixed_steps=hard_envs * T * upd, mixed_steps=(N - hard_envs) * T * upd,
+                    fixed_episodes=hard_finished, mixed_episodes=len(hist_rank) - hard_finished,
+                )
+                print(f"[Curriculum] 專項完賽 {hard_finished}，混合完賽 {len(hist_rank) - hard_finished}",
+                      flush=True)
             cand_key = (round(0.5 * er + 0.5 * er_auto, 4), -round(fit + fit_auto, 4))
             if getattr(args, "keep_evals", False):
                 save_brain(model, out.with_name(f"{out.stem}_u{upd}.pt"),
