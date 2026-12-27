@@ -991,16 +991,53 @@ class BoardPlan:
         if used.count("EQUIP") < 4:
             return self.equip(frame,board,strict=bool(self.observed_stage))
 
+    @staticmethod
+    def _equip_scene_matches(before, frame, original_board, original_bench, board, bench, target, src):
+        """只用於拖後核對。血條隱藏時檢查原格棋身，不推算候補數或可用空位。"""
+        if not original_bench or len(board) != len(original_board):
+            return False
+        for x, y in original_board:
+            if sum(abs(u-x) <= 8 and abs(v-y) <= 8 for u, v in board) != 1:
+                return False
+        if any(not any(abs(x-u) <= 8 and abs(y-v) <= 8 for u, v in original_bench)
+               for x, y in bench):
+            return False
+        # 道具欄整片被遮擋時，原格也可能看似清空。兩側欄框必須仍在。
+        sx, sy = src
+        for left in (sx-30, sx+24):
+            edge = np.s_[sy-18:sy+18, left:left+6]
+            if cv2.absdiff(before[edge], frame[edge]).mean() > 12:
+                return False
+        # 候補位置及穿裝目標都要有足夠紋理，避開血條及裝備圖示，僅容許小幅待機動畫。
+        for x, y in [*original_bench, target]:
+            old = before[y+24:y+68, x-24:x+24]
+            area = frame[y+20:y+72, x-28:x+28]
+            if cv2.cvtColor(old, cv2.COLOR_BGR2GRAY).std() < 16:
+                return False
+            scores = cv2.matchTemplate(area, old, cv2.TM_CCOEFF_NORMED)
+            _, peak, _, (dx, dy) = cv2.minMaxLoc(scores)
+            if peak < .90 or cv2.absdiff(old, area[dy:dy+44, dx:dx+48]).mean() > 18:
+                return False
+        return True
+
     def verify_equip_frames(self, plan, frames, *, confirmations=2, before=None):
         """只覆核同一次拖曳。穩定扣件才接續合裝，來源持續未動才計失敗。"""
         _, src, (tx, ty), (kind_id, need, count, result) = plan
         target = (tx, ty - 48)
+        check_bodies = False
         if before is not None:
             original = self.components(before)
+            old_board, old_bench = roster(before)
+            old_target = self.same_tile(target, old_board)
             if ((kind_id, src) not in original or sum(k == kind_id for k, _ in original) != count
-                    or self.same_tile(target, roster(before)[0]) is None):
+                    or old_target is None):
                 print("[裝備覆核] 拖前原格、數量或目標不符")
                 return None
+            # 只補驗已送出的第二件。候補消失時不得用此途徑放行下一次拖曳。
+            if need is None and self.pending_pair and confirmations >= 2 and old_bench and not self.collapsed(old_bench):
+                expected, holder, recipe = self.pending_pair
+                check_bodies = (expected == kind_id and recipe == result
+                                and self.same_tile(holder, old_board) == old_target)
             remaining = original.copy()
             remaining.remove((kind_id, src))
             expected_kinds = sorted(k for k, _ in remaining)
@@ -1022,8 +1059,13 @@ class BoardPlan:
                 return None
             board, bench = roster(frame)
             pos = self.same_tile(target, board)
-            if pos is None or not bench or self.collapsed(bench):
-                trace.append("目標不明" if pos is None else "候補不穩")
+            hidden = not bench or self.collapsed(bench)
+            bench_ok = not hidden
+            if pos is not None and hidden and check_bodies:
+                bench_ok = self.same_tile(holder, [pos]) is not None and self._equip_scene_matches(
+                    before, frame, old_board, old_bench, board, bench, old_target, src)
+            if pos is None or not bench_ok:
+                trace.append("目標不明" if pos is None else f"候補不穩({len(bench)})")
                 consumed = unchanged = 0
                 previous = None
                 continue
@@ -1042,15 +1084,21 @@ class BoardPlan:
                 dropped = dropped and sorted(k for k, _ in parts) == expected_kinds and (cleared or compacted)
                 stayed = stayed and parts == original and change <= 8.5
                 if previous is not None:
-                    last_pos, last_parts, last_tile = previous
-                    if (not self.same_tile(last_pos, [pos]) or last_parts != parts
+                    last_pos, last_parts, last_tile, last_hidden = previous
+                    if (last_hidden != hidden or not self.same_tile(last_pos, [pos]) or last_parts != parts
                             or cv2.absdiff(last_tile, tile).mean() > 8.5):
                         consumed = unchanged = 0
-                previous = pos, parts, tile
-            trace.append("扣件" if dropped else "原格未動" if stayed else f"欄位不穩({len(slots)}/{count})")
+                previous = pos, parts, tile, hidden
+                if hidden:
+                    # 僅接受確實清格的扣件，不以補位、原格未動或血條消失判定成功或失敗。
+                    dropped = dropped and cleared
+                    stayed = False
+            trace.append(("棋身補驗:" if hidden else "") +
+                         ("扣件" if dropped else "原格未動" if stayed else f"欄位不穩({len(slots)}/{count})"))
             consumed = consumed + 1 if dropped else 0
             unchanged = unchanged + 1 if stayed else 0
-            if consumed >= confirmations:
+            required = max(3, confirmations) if hidden else confirmations
+            if consumed >= required:
                 if before is not None:
                     print(f"[裝備覆核] 目標={pos} 逐幀={trace}")
                 self.itemized.add(pos)

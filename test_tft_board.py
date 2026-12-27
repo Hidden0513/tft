@@ -191,5 +191,104 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(act[3][3], expect_item)
 
 
+class EquipVerificationTest(unittest.TestCase):
+    target = (903, 335)
+    board = [target, (780, 410), (1000, 480)]
+    bench = [(528, 699), (648, 693)]
+    plan = ("EQUIP", (32, 277), (903, 383), (6, None, 1, "振奮盔甲"))
+
+    def setUp(self):
+        self.p = BoardPlan(0)
+        self.p.capacity = 2
+        self.p.pending_pair = (6, self.target, "振奮盔甲")
+        self.before = np.full((1057, 1920, 3), 24, np.uint8)
+        rng = np.random.default_rng(42)
+        for x, y in self.board + self.bench:
+            self.before[y-3:y+3, x-31:x+31] = (0, 200, 0)
+            texture = rng.integers(30, 225, (44, 48, 1), dtype=np.uint8)
+            self.before[y+24:y+68, x-24:x+24] = texture
+        icon = self.p.refs[6].reshape(6, 6, 3).astype(np.uint8)
+        self.before[262:292, 17:47] = icon.repeat(5, 0).repeat(5, 1)
+        self.assertEqual(roster(self.before), (self.board, self.bench))
+        self.assertEqual(self.p.components(self.before), [(6, (32, 277))])
+        self.visible = self.before.copy()
+        self.visible[262:292, 17:47] = 24
+        self.hidden = self.visible.copy()
+        self.hidden[680:706, 450:720] = 24
+        self.assertEqual(roster(self.hidden), (self.board, []))
+
+    def verify(self, frames):
+        return self.p.verify_equip_frames(self.plan, frames, before=self.before)
+
+    def test_second_part_with_hidden_bars_and_stable_bodies(self):
+        self.assertIs(self.verify([self.hidden]*3), True)
+        self.assertEqual(self.p.equipment_slots, {self.target: 1})
+        self.assertIsNone(self.p.pending_pair)
+        self.assertEqual(self.p.capacity, 2)
+
+    def test_hidden_bench_requires_three_consecutive_frames(self):
+        missing = self.hidden.copy()
+        missing[330:340, 860:950] = 24
+        for frames in ([self.hidden]*2, [self.hidden]*2+[missing]+[self.hidden]*2,
+                       [self.visible, self.hidden, self.hidden], [self.hidden, self.visible],
+                       [self.hidden, None, self.hidden, self.hidden]):
+            self.assertIsNone(self.verify(frames))
+        self.assertFalse(self.p.equipment_slots)
+        self.assertIs(self.verify([self.hidden, self.visible, self.visible]), True)
+
+    def test_missing_body_or_field_bar_never_confirms(self):
+        for x, y in self.bench + [self.target]:
+            changed = self.hidden.copy()
+            changed[y+24:y+68, x-24:x+24] = 24
+            self.assertIsNone(self.verify([changed]*4))
+        moved = self.hidden.copy()
+        moved[405:415, 740:820] = 24
+        self.assertIsNone(self.verify([moved]*4))
+        self.assertFalse(self.p.equipment_slots)
+
+    def test_hidden_bench_never_confirms_first_piece_or_wrong_pair(self):
+        for pair in (None, (6, (780, 410), "振奮盔甲"), (7, self.target, "振奮盔甲")):
+            self.p.pending_pair = pair
+            self.assertIsNone(self.verify([self.hidden]*4))
+        first = (*self.plan[:3], (6, 7, 1, "振奮盔甲"))
+        self.assertIsNone(self.p.verify_equip_frames(first, [self.hidden]*4, before=self.before))
+        self.assertFalse(self.p.itemized)
+
+    def test_hidden_bench_never_counts_unchanged_or_dimmed_icon(self):
+        for factor in (1., .35):
+            unchanged = self.hidden.copy()
+            unchanged[262:292, 17:47] = self.before[262:292, 17:47] * factor
+            self.assertIsNone(self.verify([unchanged]*4))
+        self.assertFalse(self.p.failed)
+        self.assertFalse(self.p.itemized)
+        self.assertIs(self.verify([self.before]*3), False)
+
+    def test_no_visual_reference_or_changed_inventory_is_inconclusive(self):
+        other = self.hidden.copy()
+        other[315:345, 17:47] = self.before[262:292, 17:47]
+        self.assertIsNone(self.verify([other]*4))
+        self.before[680:706, 450:720] = 24
+        self.assertIsNone(self.verify([self.hidden]*4))
+        self.assertFalse(self.p.itemized)
+
+    def test_covered_tray_and_blank_bench_are_not_evidence(self):
+        covered = self.hidden.copy()
+        covered[230:360, :70] = 0
+        self.assertIsNone(self.verify([covered]*4))
+        for frame in (self.before, self.hidden):
+            frame[720:790, 480:710] = 24
+        self.assertIsNone(self.verify([self.hidden]*4))
+        self.assertFalse(self.p.equipment_slots)
+
+    def test_recover_after_target_loss_with_minor_idle_movement(self):
+        missing = self.hidden.copy()
+        missing[330:340, 860:950] = 24
+        shifted = self.hidden.copy()
+        for x, y in self.bench + [self.target]:
+            shifted[y+25:y+69, x-22:x+26] = self.hidden[y+24:y+68, x-24:x+24]
+        self.assertIs(self.verify([self.hidden, missing, shifted, self.hidden, shifted]), True)
+        self.assertEqual(self.p.equipment_slots, {self.target: 1})
+
+
 if __name__ == "__main__":
     unittest.main()
