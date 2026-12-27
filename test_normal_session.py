@@ -113,6 +113,122 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(buttons["接受"],(511,505))
 
 
+class MissedOpeningTest(unittest.TestCase):
+    bounds = {"left": 0, "top": 0, "width": 2560, "height": 1440}
+
+    def setUp(self):
+        self.s = NormalSession("ranked")
+        self.s.sent("開始", 0)
+        self.s.sent("接受", 10)
+
+    def replay(self, now, xy=(2295, 1330), bounds=None):
+        return self.s.arm("TFT 戰績", {"再來一場": xy}, bounds or self.bounds, now)
+
+    def test_missed_opening_then_ranked_result_and_next_game(self):
+        for i in range(3):
+            self.assertIsNone(self.s.arm("未辨識", {}, self.bounds, 20+i))
+        self.assertIsNone(self.replay(25))
+        self.assertEqual(self.replay(26, (2294, 1329)), ("再來一場", 2294, 1329))
+        self.assertFalse(self.s.after_result)
+        self.s.sent("再來一場", 26)
+        self.assertTrue(self.s.after_result)
+        self.assertEqual(self.s.games, 0)
+        self.assertIsNone(self.replay(26.5))
+        for i, (page, label) in enumerate([("TFT 積分對戰配對大廳", "開始"), ("TFT 配對確認", "接受")]):
+            now = 30+i*10
+            self.assertIsNone(self.s.arm(page, {label: (500, 400)}, self.bounds, now))
+            self.assertEqual(self.s.arm(page, {label: (500, 400)}, self.bounds, now+1)[0], label)
+            self.s.sent(label, now+1)
+        self.assertEqual(self.s.stage("1-1"), "new")
+        self.assertEqual(self.s.games, 1)
+
+    def test_two_same_late_rounds_start_only_once(self):
+        self.assertIsNone(self.s.stage("2-1"))
+        self.assertIsNone(self.s.stage("2-2"))
+        self.assertEqual(self.s.stage("2-2"), "new")
+        self.assertEqual(self.s.stage("2-3"), "active")
+        self.assertEqual(self.s.games, 1)
+
+    def test_late_read_invalidated_by_menu_focus_loss_and_time(self):
+        from unittest.mock import patch
+        with patch("tft_auto_queue.time.monotonic", side_effect=[10, 11, 12, 20, 21]):
+            self.assertIsNone(self.s.stage("4-2"))
+            self.s.arm("未辨識", {}, self.bounds, 10.5)
+            self.assertIsNone(self.s.stage("4-2"))
+            self.s.last = None  # 主迴圈切出時的處理
+            self.assertIsNone(self.s.stage("4-2"))
+            self.assertIsNone(self.s.stage("4-2"))
+            self.assertEqual(self.s.stage("4-2"), "new")
+
+    def test_invalid_rounds_do_not_start(self):
+        for stage in ("1-9", "2-0", "3-8", "2-3?", None):
+            for _ in range(2):
+                self.assertIsNone(self.s.stage(stage))
+        self.assertEqual(self.s.games, 0)
+
+    def test_queue_without_accept_is_insufficient(self):
+        self.s = NormalSession()
+        self.s.sent("開始", 0)
+        for now in (12, 13):
+            self.assertIsNone(self.replay(now))
+        for _ in range(2):
+            self.assertIsNone(self.s.stage("3-2"))
+
+    def test_queue_reset_and_foreign_mode_invalidate_accept(self):
+        for page in ("TFT 配對逾時", "TFT 配對中", "TFT 一般對戰配對大廳", "TFT 一般戰績",
+                     "TFT 模式選擇", "TFT 積分對戰配對中"):
+            with self.subTest(page=page):
+                self.s.sent("接受", 10)
+                self.assertIsNone(self.s.arm(page, {}, self.bounds, 18))
+                for now in (20, 21):
+                    self.assertIsNone(self.replay(now))
+                for _ in range(2):
+                    self.assertIsNone(self.s.stage("4-5"))
+
+    def test_unrelated_or_ambiguous_buttons_rejected(self):
+        for buttons in ({"繼續": (1200, 1300)}, {"再玩一場": (50, 50)},
+                        {"再來一場": (2295, 1330), "接受": (800, 400)},
+                        {"再來一場": (2560, 1440)}):
+            for now in (20, 21):
+                self.assertIsNone(self.s.arm("TFT 戰績", buttons, self.bounds, now))
+
+    def test_recovery_requires_adjacent_stable_results(self):
+        self.assertIsNone(self.replay(20))
+        self.assertIsNone(self.replay(21, (2310, 1330)))
+        self.assertIsNone(self.replay(22, (2310, 1330), dict(self.bounds, left=1)))
+        self.assertIsNone(self.replay(23))
+        self.s.arm("未辨識", {}, self.bounds, 24)
+        self.assertIsNone(self.replay(25))
+        self.assertIsNone(self.replay(31))
+        self.assertEqual(self.replay(32)[0], "再來一場")
+
+    def test_page_switch_and_accept_cooldown(self):
+        buttons = {"再來一場": (2295, 1330)}
+        self.assertIsNone(self.replay(10.2))
+        self.assertIsNone(self.replay(10.6))
+        self.assertIsNone(self.s.arm("TFT 積分戰績", buttons, self.bounds, 12))
+        self.assertIsNone(self.replay(13))
+        self.assertEqual(self.replay(14)[0], "再來一場")
+
+    def test_late_round_and_result_cannot_confirm_each_other(self):
+        self.assertIsNone(self.replay(15))
+        self.assertIsNone(self.s.stage("3-2"))
+        self.assertIsNone(self.replay(16))
+        self.assertIsNone(self.s.stage("3-2"))
+        self.assertEqual(self.s.stage("3-2"), "new")
+
+    def test_end_dialog_then_replay_without_creating_match(self):
+        self.s = NormalSession()
+        self.s.sent("接受", 10)
+        for x in (500, 500, 1250):
+            self.assertIsNone(self.s.arm("TFT 完賽", {"現在離開": (x, 720)}, self.bounds, 15))
+        self.assertEqual(self.s.arm("TFT 完賽", {"現在離開": (1250, 720)}, self.bounds, 16)[0], "現在離開")
+        self.s.sent("現在離開", 16)
+        self.assertIsNone(self.replay(20))
+        self.assertEqual(self.replay(21)[0], "再來一場")
+        self.assertEqual(self.s.games, 0)
+
+
 class GameplayTest(unittest.TestCase):
     def setUp(self):
         self.frame = np.zeros((1057,1920,3),np.uint8)

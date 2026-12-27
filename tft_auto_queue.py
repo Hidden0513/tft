@@ -476,7 +476,7 @@ def end_dialog(frame, engine):
 
 
 class NormalSession:
-    """只接受出自已辨識頁面的操作。支援一般對戰中途配對與對局接管，同時封鎖非一般模式。"""
+    """只接受出自已辨識頁面的操作，連戰途中仍需符合指定的配對模式。"""
     def __init__(self, queue_mode: str = "normal"):
         self.queue_mode = "ranked" if str(queue_mode).lower() == "ranked" else "normal"
         self.state = 'init'
@@ -487,12 +487,34 @@ class NormalSession:
         self.attempts = 0
         self.after_result = False
         self.missed_frames = 0
+        self.awaiting_match = False
+        self.recovery_at = 0.
+
+    def _recovering(self):
+        # 「開始」和「再來一場」也會進入 queued，只有已送出「接受」才可補接。
+        return self.state == "queued" and self.awaiting_match and not self.after_result
+
+    @staticmethod
+    def _end_button(page, buttons, bounds):
+        if not bounds or len(buttons) != 1:
+            return None
+        label, (x, y) = next(iter(buttons.items()))
+        w, h = bounds.get("width", 0), bounds.get("height", 0)
+        if page.endswith("戰績") and label in ("再來一場", "再玩一場"):
+            if .76*w <= x < w and .85*h <= y < h:
+                return label
+        if page == "TFT 完賽" and label == "現在離開":
+            if .43*w < x < .57*w and .35*h < y < .60*h:
+                return label
 
     def arm(self, page, buttons, bounds, now):
+        # 回合與按鈕共用主迴圈切出、停止、等待名次時清除的前幀，不能跨頁互證。
+        if self.last and self.last[0] == "回合":
+            self.last = None
         if page == "未辨識" and not buttons:
             # 容許單幀漏讀，不能拿卡住前的舊按鈕確認新的畫面。
             self.missed_frames += 1
-            if self.missed_frames > 1 or (self.last and self.last[0] == "TFT 積分升階"):
+            if self._recovering() or self.missed_frames > 1 or (self.last and self.last[0] == "TFT 積分升階"):
                 self.last = None
             return
         self.missed_frames = 0
@@ -503,6 +525,10 @@ class NormalSession:
         if is_ranked and "積分對戰" in buttons:
             target_mode_btn = "積分對戰"
         target_result = "TFT 積分戰績" if is_ranked else "TFT 一般戰績"
+        if (page.endswith(("配對中", "配對大廳"))
+                or (page.endswith("戰績") and page not in ("TFT 戰績", target_result))
+                or page in ("TFT 首頁", "TFT 模式選擇", "TFT 配對逾時")):
+            self.awaiting_match = False
         if page == target_q_page:
             self.state = "queued"
             self.after_result = False
@@ -532,21 +558,32 @@ class NormalSession:
             label = "繼續"
         if page=="TFT 戰績" and (self.state in ("init","match","end") or self.after_result):
             label = "繼續" if "繼續" in buttons else ("再來一場" if "再來一場" in buttons else "再玩一場")
+        recovery = self._recovering() and page in ("TFT 戰績", target_result, "TFT 完賽")
+        if recovery:
+            label = self._end_button(page, buttons, bounds)
+            if now - self.recovery_at > 5:
+                self.last = None
+            self.recovery_at = now
         if not label or label not in buttons or not bounds:
             self.last = None
             return
         x,y = buttons[label]
         # 升階和戰績都可能有「繼續」，兩頁不能互相確認。
         key = page if label == "繼續" else label
+        if recovery:
+            key = (page, label)
         previous,self.last = self.last,(key,x,y,bounds)
         if not previous or now<self.until:
             return
         old,u,v,b = previous
         if key==old and bounds==b and abs(x-u)<12 and abs(y-v)<12:
+            if recovery:
+                print(f"[續排] 接受後未記錄開局，兩幀確認 {page} {label}")
             return label,x,y
 
     def sent(self,label,now):
         self.last = None
+        self.awaiting_match = label == "接受"
         if label in ("現在離開", "繼續", "再來一場", "再玩一場"):
             self.after_result = True
         elif label == "接受":
@@ -562,11 +599,20 @@ class NormalSession:
             self.state = "end"
 
     def stage(self,stage):
-        self.last = None
-        if (self.state=="queued" and stage.startswith("1-")) or (
-            self.state=="init" and bool(re.fullmatch(r"[1-9]-[1-7]", str(stage)))
-        ):
+        previous, self.last = self.last, None
+        if not re.fullmatch(r"[1-9]-[1-7]", str(stage)):
+            return None
+        if self.state == "queued" and not stage.startswith("1-"):
+            if not self._recovering():
+                return None
+            now = time.monotonic()
+            if not previous or previous[:2] != ("回合", stage) or now - previous[2] > 5:
+                self.last = ("回合", stage, now)
+                return None
+            print(f"[續排] 接受後兩幀確認 {stage}，中途接管")
+        if self.state in ("queued", "init"):
             self.state = "match"
+            self.awaiting_match = False
             self.after_result = False
             self.games += 1
             return "new"
