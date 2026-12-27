@@ -139,3 +139,114 @@ class AugmentTargetTests(unittest.TestCase):
         self.clock.monotonic.side_effect = [1, 1, 25]
         self.assertEqual(self.verify(self.before, missing=True, hint=self.hint), "畫面已過期")
         self.assertEqual(self.capture.call_count, 1)
+
+    def animated(self, text="TRAIN II"):
+        frame = self.screen(text=text)
+        crop = tft.augment_crop(frame, *self.card[:2])
+        cv2.line(crop, (40, 210), (40, 237), (245, 245, 245), 3)
+        return frame
+
+    def verify_name(self, *frames, required=False):
+        self.capture = Mock(side_effect=frames)
+        return tft.verify_augment_target(
+            self.before, self.card, self.band, "3-2", None, self.capture, 25,
+            expected_title="戰鬥訓練II", require_text=required)
+
+    def test_stable_selection_needs_no_extra_ocr(self):
+        self.assertEqual(self.verify_name(self.before, self.before), "通過")
+        self.ocr.assert_not_called()
+
+    def test_outer_animation_requires_original_and_live_text(self):
+        recent = self.animated()
+        self.assertFalse(tft.same_augment_title(self.before, recent, self.card, self.band, sending=True))
+        self.assertEqual(self.verify_name(recent, recent), "通過")
+        self.assertEqual(self.ocr.call_count, 2)
+        self.assertEqual(self.capture.call_count, 2)
+
+    def test_animation_starts_during_confirmation(self):
+        recent = self.animated()
+        self.assertEqual(self.verify_name(self.before, recent, recent, recent), "通過")
+        self.assertEqual(self.capture.call_count, 4)
+
+    def test_visual_mismatch_still_blocks_identical_ocr(self):
+        for text in ("TRAIN I", "TRAIN III", "TRAIN II+", "TRAIM II", ""):
+            wrong = self.animated(text)
+            with self.subTest(text=text):
+                self.assertNotEqual(self.verify_name(wrong, wrong), "通過")
+
+    def test_animated_final_frame_must_preserve_suffix(self):
+        recent, wrong = self.animated(), self.animated("TRAIN II+")
+        self.assertEqual(self.verify_name(recent, wrong, recent, wrong), "驗證期間換牌")
+
+    def test_changed_or_unreadable_label_cannot_be_recovered(self):
+        recent = self.animated()
+        other = [("戰鬥訓練III", self.box, .95)]
+        exact = self.ocr.return_value
+        self.ocr.side_effect = [exact, other]
+        self.assertEqual(self.verify_name(recent), "所選卡標題已變")
+        self.ocr.side_effect = [exact, [], []]
+        self.assertNotEqual(self.verify_name(recent, recent), "通過")
+        self.ocr.side_effect = [other]
+        self.assertNotEqual(self.verify_name(recent), "通過")
+
+    def test_recovered_title_must_be_read_even_if_pixels_match(self):
+        self.ocr.return_value = []
+        self.assertNotEqual(self.verify_name(self.before, required=True), "通過")
+        self.ocr.assert_called_once()
+
+    def test_same_name_in_different_box_does_not_authorize(self):
+        moved = [("戰鬥訓練II", self.box + [24, 0], .96)]
+        self.ocr.side_effect = [self.ocr.return_value, moved, moved]
+        recent = self.animated()
+        self.assertNotEqual(self.verify_name(recent, recent), "通過")
+
+    def test_ordinary_retry_survives_missing_fallback_ocr(self):
+        self.ocr.return_value = []
+        self.assertEqual(self.verify_name(self.animated(), self.before, self.before), "通過")
+
+    def test_expiry_and_interruption_while_reading_anchor(self):
+        recent = self.animated()
+        self.assertEqual(self.verify_name(recent, None), "視窗或控制狀態已變")
+        self.clock.monotonic.side_effect = [1, 1, 25]
+        self.assertEqual(self.verify_name(recent), "畫面已過期")
+        self.assertEqual(self.capture.call_count, 1)
+
+    def recovered(self, mutate=None):
+        blank = [("", "保留說明", None)] * 3
+        stride = max(int(.70*len(tft.augment_crop(self.before, x, y))) for x, y, _ in self.cards) + 16
+        rows = [(title, self.box + [0, 210+i*stride-15], .95)
+                for i, title in enumerate(("向上流動", "回收再利用", "珠光蓮花"))]
+        if mutate:
+            mutate(rows)
+        self.ocr.return_value = rows
+        return tft.recover_augment_titles(self.before, self.cards, blank, None)
+
+    def test_empty_sheet_recovery_preserves_card_order_and_description(self):
+        result = self.recovered(lambda rows: rows.reverse())
+        self.assertEqual([r[0] for r in result], ["向上流動", "回收再利用", "珠光蓮花"])
+        self.assertEqual(result[1][1], "回收再利用 保留說明")
+        self.assertTrue(all(0 < top < bottom <= .70 for _, _, (top, bottom) in result))
+
+    def test_missing_duplicate_and_unaligned_rows_stay_unconfirmed(self):
+        self.assertIsNone(self.recovered(lambda rows: rows.pop()))
+        self.assertIsNone(self.recovered(lambda rows: rows.append(rows[1])))
+        for dx, dy, confidence in ((80, 0, .95), (0, 36, .95), (0, 0, .50)):
+            def change(rows):
+                title, box, _ = rows[1]
+                rows[1] = (title, box + [dx, dy], confidence)
+            self.assertIsNone(self.recovered(change))
+
+    def test_recovery_does_not_replace_read_cards(self):
+        self.assertIsNone(tft.recover_augment_titles(self.before, self.cards, self.readings, None))
+        self.assertIsNone(tft.recover_augment_titles(
+            self.before, [self.card]*3, [("", "", None)]*3, None))
+        self.ocr.assert_not_called()
+
+    def test_card_read_aborts_on_expiry_without_returning_partial_choices(self):
+        scans = [(self.before, [])]*3
+        with patch.object(tft, "read_augment_card", return_value=("標題", "", self.band)) as read:
+            safe = Mock(side_effect=[True, False])
+            self.assertIsNone(tft.read_augment_choices(self.before, self.cards, scans, set(), None, safe))
+            read.assert_called_once()
+            self.assertIsNone(tft.read_augment_choices(self.before, self.cards, scans, set(), None, lambda: False))
+            read.assert_called_once()
