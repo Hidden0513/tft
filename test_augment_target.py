@@ -156,6 +156,61 @@ class AugmentTargetTests(unittest.TestCase):
         self.assertEqual(self.verify_name(self.before, self.before), "通過")
         self.ocr.assert_not_called()
 
+    def test_rerolled_title_split_tier_and_variant_characters(self):
+        recent = self.animated()
+        left = np.array([[120, 15], [225, 45]])
+        right = np.array([[228, 15], [240, 45]])
+        self.ocr.side_effect = [[("Ⅰ", right, .98), ("治愈灵球", left, .97)],
+                                [("治愈靈球I", self.box, .96)]]
+        self.assertEqual(tft.verify_augment_target(
+            self.before, self.card, self.band, "3-2", None, lambda: recent, 25,
+            expected_title="治愈靈球I"), "通過")
+        self.assertEqual(self.ocr.call_count, 2)
+
+    def test_only_isolated_edge_square_is_ignored(self):
+        for symbol, x, allowed in (("■", 20, True), ("□", 330, True), ("■", 245, False),
+                                   ("+", 20, False), ("I", 330, False), ("II", 248, False)):
+            rows = [("治愈灵球Ⅰ", self.box, .94), (symbol, np.array([[x, 15], [x+8, 45]]), .73)]
+            self.assertEqual(tft._anchor_line(rows, 361, 60, 0)[0] == "治愈靈球I", allowed)
+
+    def test_split_tier_requires_aligned_adjacent_boxes(self):
+        for x, y, probability in ((230, 15, .94), (280, 15, .98), (245, 27, .91), (245, 15, .55)):
+            rows = [("治愈靈球", self.box, .96), ("I", np.array([[x,y],[x+7,y+30]]), probability)]
+            self.assertEqual(tft._anchor_line(rows, 361, 60, 0), ("", None))
+
+    def test_partial_word_requires_complete_second_read(self):
+        recent = self.animated()
+        self.ocr.side_effect = [[("光四射", self.box, .98)], [("鳞光四射", self.box*2, .96)]]*2
+        self.assertEqual(tft.verify_augment_target(
+            self.before, self.card, self.band, "2-1", None, lambda: recent, 25,
+            expected_title="鱗光四射"), "通過")
+        self.assertEqual(self.ocr.call_count, 4)
+
+    def test_explicit_tier_or_plus_conflict_cannot_retry(self):
+        for wrong in ("治愈靈球II", "治愈靈球I+", "治愈靈球1", "治愈靈球川"):
+            self.ocr.side_effect = [[(wrong, self.box, .96)]]
+            self.assertNotEqual(tft.verify_augment_target(
+                self.before, self.card, self.band, "3-2", None, lambda: self.animated(), 25,
+                expected_title="治愈靈球I"), "通過")
+
+    def test_partial_read_does_not_start_retry_after_deadline(self):
+        self.clock.monotonic.return_value = 25
+        self.ocr.return_value = [("治愈靈球", self.box, .97)]
+        label, _ = tft.augment_anchor_detail(self.before, self.card, self.band, None,
+                                              expected="治愈靈球I", expires=25)
+        self.assertEqual(label, "治愈靈球")
+        self.ocr.assert_called_once()
+
+    def test_missing_tier_needs_two_explicit_matching_reads(self):
+        crop = tft.augment_crop(self.before, *self.card[:2])
+        rows = [("治愈靈球", self.box + [0, 190], .99)]
+        for enlarged, native, expected in (("I", "Ⅰ", "I"), ("II", "I", ""), ("1", "I", ""),
+                                            ("+", "＋", "+"), ("I", "", "")):
+            self.ocr.side_effect = [[("治愈靈球"+enlarged, (self.box+[0, 3])*1.6, .95)],
+                                    [("治愈靈球"+native, self.box+[0, 3], .98)]]
+            actual, _ = tft.read_augment_card(None, crop, set(), rows=rows)
+            self.assertEqual(actual, "治愈靈球"+expected)
+
     def test_outer_animation_requires_original_and_live_text(self):
         recent = self.animated()
         self.assertFalse(tft.same_augment_title(self.before, recent, self.card, self.band, sending=True))

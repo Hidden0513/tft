@@ -2128,7 +2128,8 @@ def read_augment_card(engine, crop, known, *, rows=None, with_band=False, origin
 
     band = cv2.resize(band, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
     band = cv2.cvtColor(cv2.normalize(band, None, 0, 255, cv2.NORM_MINMAX), cv2.COLOR_GRAY2BGR)
-    retry = [line for line in augment_lines(read_ocr(engine, band)) if is_title(line[0])]
+    retry_rows = read_ocr(engine, band)
+    retry = [line for line in augment_lines(retry_rows) if is_title(line[0])]
     if retry:
         candidate = retry[0][0]
         if not title and len(candidate) >= 2 and re.search(r"[\u4e00-\u9fff]", candidate):
@@ -2137,6 +2138,16 @@ def read_augment_card(engine, crop, known, *, rows=None, with_band=False, origin
             _, y, h = retry[0]
             height = h / 1.6
             start, end = max(0, int((y-1.1*h)/1.6)), min(limit, int((y+1.1*h)/1.6))
+        elif (title and re.fullmatch(r"[\u4e00-\u9fff]{2,}", title)
+              and candidate.startswith(title) and re.fullmatch(r"I{1,3}|\+{1,2}", candidate[len(title):])):
+            # 整卡漏框尾碼時，只在放大與原色標題列都明示完整同一尾碼後補回。
+            # 不把 1、| 等模糊字形當作等級，也不改寫已有等級。
+            enlarged, _ = _anchor_line(retry_rows, band.shape[1], len(band), 0)
+            if enlarged == candidate:
+                tile = crop[start:end]
+                native, _ = _anchor_line(read_ocr(engine, tile), tile.shape[1], len(tile), 0)
+                if native == candidate:
+                    title = candidate
         elif title and clean(candidate) in known:
             # 補讀必須實際讀到完整名稱，只允許補一個漢字或校正一個形近字。
             if re.search(r"[I+]*$", candidate)[0] != re.search(r"[I+]*$", title)[0]:
@@ -2221,7 +2232,56 @@ def augment_reroll_band(frame, cards, readings, index):
     return (center-.5*span)/h, (center+.5*span)/h
 
 
-def augment_anchor_detail(frame, card, band, engine):
+def _anchor_text(text):
+    # 與首讀共用繁簡和全形轉換。覆核不能用猜字規則把數字、川或缺字補成等級。
+    return normalize(text).translate(str.maketrans({"Ⅰ":"I", "Ⅱ":"II", "Ⅲ":"III", "Ｉ":"I", "＋":"+"}))
+
+
+def _anchor_line(rows, w, height, top, scale=1.):
+    """只合併同列緊鄰的標題和尾碼，重複框、跨行及任一低信心片段都拒絕。"""
+    if not 1 <= len(rows) <= 3:
+        return "", None
+    pieces = []
+    # 亮線動畫有時在卡片邊緣多讀出一個方塊。只忽略完全落在外側六分之一的
+    # 獨立方塊，不忽略英數、等級、加號或標題旁的未知符號。
+    if len(rows) > 1:
+        rows = [(s, b, p) for s, b, p in rows if not (
+            s in ("■", "□") and b is not None and np.asarray(b).size
+            and (np.asarray(b).reshape(-1, 2)[:, 0].max() <= w*scale/6
+                 or np.asarray(b).reshape(-1, 2)[:, 0].min() >= 5*w*scale/6))]
+        if not rows:
+            return "", None
+    for text, box, confidence in rows:
+        if box is None or confidence < .75 or not text:
+            return "", None
+        points = np.asarray(box, dtype=np.float32).reshape(-1, 2) / scale
+        if not points.size or not np.isfinite(points).all():
+            return "", None
+        x, y = points.min(axis=0)
+        right, bottom = points.max(axis=0)
+        if (x < 0 or right > w or right-x < 1 or y < 0 or bottom > height
+                or not .25*height <= bottom-y <= .85*height):
+            return "", None
+        pieces.append((x, right, (y+bottom)/2, bottom-y, _anchor_text(text), points))
+    pieces.sort(key=lambda part: part[0])
+    for prev, cur in zip(pieces, pieces[1:]):
+        line_h = max(prev[3], cur[3])
+        if not (-.10*line_h <= cur[0]-prev[1] <= .75*line_h
+                and abs(cur[2]-prev[2]) <= .25*line_h and min(prev[3], cur[3]) >= .55*line_h):
+            return "", None
+    label = "".join(part[4] for part in pieces)
+    pts = np.vstack([part[5] for part in pieces])
+    if (np.ptp(pts[:, 0]) < 8 or abs((pieces[0][0]+pieces[-1][1])/2-w/2) > .18*w
+            or abs(pts[:, 1].mean()-height/2) > .22*height
+            or not .25*height <= np.ptp(pts[:, 1]) <= .85*height):
+        return "", None
+    if len(re.findall(r"[\u4e00-\u9fff]", label)) < 2:
+        return "", None
+    x, y, width, height = cv2.boundingRect(pts.astype(np.float32))
+    return label, (x, top+y, x+width, top+y+height)
+
+
+def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=None, reference=None):
     """只讀原格標題列，不從說明、卡片圖示或鄰卡猜名稱。"""
     crop = augment_crop(frame, *card[:2])
     h, w = crop.shape[:2]
@@ -2229,24 +2289,23 @@ def augment_anchor_detail(frame, card, band, engine):
     tile = crop[top:round(band[1]*h)]
     if tile.shape[0] < 8 or not w:
         return "", None
-    rows = read_ocr(engine, tile)
-    if len(rows) != 1:
-        return "", None
-    text, box, confidence = rows[0]
-    if box is None:
-        return "", None
-    pts = np.asarray(box).reshape(-1, 2)
-    height = tile.shape[0]
-    if (confidence < .75 or np.ptp(pts[:, 0]) < 8 or pts[:, 0].min() < 0 or pts[:, 0].max() > w
-            or abs(pts[:, 0].mean()-w/2) > .18*w
-            or abs(pts[:, 1].mean()-height/2) > .22*height
-            or not .25*height <= np.ptp(pts[:, 1]) <= .85*height):
-        return "", None
-    label = re.sub(r"\s+", "", text)
-    if len(re.findall(r"[\u4e00-\u9fff]", label)) < 2:
-        return "", None
-    x, y, width, height = cv2.boundingRect(pts.astype(np.float32))
-    return label, (x, top+y, x+width, top+y+height)
+    original = _anchor_line(read_ocr(engine, tile), w, len(tile), top)
+    label = original[0]
+    # 原尺寸只讀出部分文字時，重讀整個標題。不可覆蓋已讀到的衝突等級或加號。
+    if (expected and label and label != expected and not re.search(r"[I+0-9]$", label)
+            and (expected.startswith(label) or expected.endswith(label))
+            and expires is not None and time.monotonic() < expires):
+        if reference:
+            x1, y1, x2, y2 = reference
+            margin = max(y2-y1, 3*round(w*.012))
+            tile = tile.copy()
+            tile[:, :max(0, x1-margin)] = 0
+            tile[:, x2+margin:] = 0
+        large = cv2.resize(tile, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        retry = _anchor_line(read_ocr(engine, large), w, len(tile), top, scale=2.)
+        if retry[0] == expected:
+            return retry
+    return original
 
 
 def read_augment_anchor(frame, card, band, engine):
@@ -2414,7 +2473,7 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires, *
     shop_roi = np.s_[int(.805*h):, int(.145*w):int(.25*w)]
     detail = None
     reason = ""
-    expected = re.sub(r"\s+", "", expected_title)
+    expected = _anchor_text(expected_title)
     for attempt in range(2):
         if attempt:
             time.sleep(.08)
@@ -2428,7 +2487,8 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires, *
         if expected and (not same or require_text or reason == "驗證期間換牌"):
             # 整列可能包含動畫。原圖及新幀均須重讀到決策原文，不做近似配對。
             if detail is None:
-                detail = augment_anchor_detail(before, card, band, engine)
+                detail = augment_anchor_detail(before, card, band, engine, expected=expected, expires=expires)
+                print(f"[海克斯標題] {stage} 原格={card[0]:.3f} 預期={expected!r} 原幀={detail[0]!r} 框={detail[1]}")
             if time.monotonic() >= expires:
                 return "畫面已過期"
             original, text_box = detail
@@ -2437,15 +2497,19 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires, *
                 continue
             if original != expected or text_box is None:
                 return "所選卡標題不符"
-            fresh, fresh_box = augment_anchor_detail(recent, card, band, engine)
+            fresh, fresh_box = augment_anchor_detail(recent, card, band, engine, expected=expected,
+                                                    expires=expires, reference=text_box)
             if time.monotonic() >= expires:
                 return "畫面已過期"
             if fresh and fresh != expected:
+                print(f"[海克斯標題] {stage} 新幀名稱衝突={fresh!r}")
                 return "所選卡標題已變"
             radius = 2 * max(2, round(augment_crop(before, *card[:2]).shape[1] * .012))
             same = (fresh == expected and fresh_box is not None
                     and all(abs(a-b) <= radius for a, b in zip(text_box, fresh_box))
                     and same_augment_title(before, recent, card, band, sending=True, text_box=text_box))
+            if not same:
+                print(f"[海克斯標題] {stage} 新幀={fresh!r} 框={fresh_box} 位移上限={radius}，未確認同位置筆畫")
         if not same or (require_text and not expected):
             reason = "所選卡標題不符"
             continue
