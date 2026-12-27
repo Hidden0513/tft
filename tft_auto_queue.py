@@ -26,7 +26,7 @@ def select_monitor(sct):
                 monitors[0] if monitors else sct.monitors[0])
 
 
-def load_ocr_engine(device="cuda"):
+def load_ocr_engine(device="cuda", *, cpu_threads=None):
     gpu = device != "cpu"
     if gpu:
         resolve_device(device)
@@ -45,7 +45,10 @@ def load_ocr_engine(device="cuda"):
             module = __import__(module_name, fromlist=["RapidOCR"])
             if module_name == "rapidocr_onnxruntime" and not gpu:
                 try:
-                    engine = module.RapidOCR(det_use_cuda=False, cls_use_cuda=False, rec_use_cuda=False)
+                    limits = (dict(intra_op_num_threads=cpu_threads, inter_op_num_threads=1)
+                              if cpu_threads else {})
+                    engine = module.RapidOCR(det_use_cuda=False, cls_use_cuda=False, rec_use_cuda=False,
+                                             **limits)
                 except (TypeError, KeyError):
                     engine = module.RapidOCR()  # 舊版 1.2.x 不接受 *_use_cuda 參數
                 providers = ["CPUExecutionProvider"]
@@ -325,8 +328,8 @@ def _queue_lines(frame, engine, bounds):
     return labels
 
 
-def recover_post_match(frame, engine, *, queue_mode="normal"):
-    """已結算後才補讀。只回傳實際辨識到的唯一按鈕，交由連戰流程再次確認。"""
+def recover_post_match(frame, engine, *, queue_mode="normal", pending=False):
+    """補讀唯一按鈕。名次尚未登記時只接受模式相符的右下角重排鍵。"""
     actions = {"再來一場": "再來一場", "再玩一場": "再玩一場", "再一場": "再來一場",
                "再柬一場": "再來一場", "繼續": "繼續",
                "開始": "開始", "開始配對": "開始", "尋找對戰": "開始", "開始對戰": "開始"}
@@ -338,6 +341,10 @@ def recover_post_match(frame, engine, *, queue_mode="normal"):
         return None
     label, xy = matches[0]
     h, w = frame.shape[:2]
+    if pending and (label not in ("再來一場", "再玩一場")
+                    or not (.76*w <= xy[0] < w and .85*h <= xy[1] < h)
+                    or any(k in t for t, _ in controls for k in ("接受", "拒絕", "購買", "付款", "離開"))):
+        return None
     header = []
     for text, (x, y) in _queue_lines(frame, engine, (0., 0., .36, .12)):
         # 小字「積分對戰」偶爾會缺首字。僅在模式標題位置採信這些完整讀值。
@@ -349,6 +356,13 @@ def recover_post_match(frame, engine, *, queue_mode="normal"):
     excluded = ("一般", "雙人", "試煉") if ranked else ("積分", "雙人", "試煉")
     if not any(mode in t for t in header) or any(bad in t for t in header for bad in excluded):
         return None
+    if pending:
+        ranks = {r for t in header if (r := parse_rank([t])) is not None}
+        if len(ranks) > 1 or any(k in t for t in header for k in ("排行榜", "配對中", "取消")):
+            return None
+        page = "TFT 積分戰績" if ranked else "TFT 一般戰績"
+        # 不從按鈕位置推測名次。只有實際讀到的名次才交給既有雙讀流程。
+        return page, [], {label: xy}, next(iter(ranks), None)
     result = parse_rank(header) or any(k in t for t in header for k in ("戰績", "結算", "完賽"))
     if label == "開始":
         if result:
@@ -489,6 +503,38 @@ class NormalSession:
         self.missed_frames = 0
         self.awaiting_match = False
         self.recovery_at = 0.
+        self.unknown_since = None
+        self.unknown_count = 0
+        self.last_probe_log = None
+        self.next_refresh = None
+        self.last_result_at = None
+
+    def observe_progress(self, page, now):
+        """只追蹤已開局後的漏讀，排隊、接受、切出與新回合不能累積。"""
+        if self.probe_result() and page in ("TFT 戰績", "TFT 積分戰績", "TFT 一般戰績"):
+            # 第一幀補讀成功後，等名次和第二幀的期間也要走相同辨識路徑。
+            return
+        if (self.state != "match" or self.after_result
+                or page not in ("未辨識", "結算", "TFT 大廳", "結算或等待載入", "讀取中止")):
+            self.unknown_since = self.last_probe_log = self.next_refresh = None
+            self.unknown_count = 0
+            return
+        if self.unknown_since is None:
+            self.unknown_since = now
+            self.next_refresh = now + 60.
+        self.unknown_count += 1
+        self.last = None
+        if self.unknown_count == 2 or (self.last_probe_log is not None and now-self.last_probe_log >= 30):
+            self.last_probe_log = now
+            print(f"[續排補讀] 第{self.games}場 {page} 連續={self.unknown_count} "
+                  f"已等={now-self.unknown_since:.1f}s，重新確認戰績與重排鍵", flush=True)
+        if self.probe_result() and now >= self.next_refresh:
+            self.next_refresh = now + 120.
+            print(f"[續排恢復] 第{self.games}場 持續未辨識 {now-self.unknown_since:.1f}s，重建辨識程序", flush=True)
+            return True
+
+    def probe_result(self):
+        return self.state == "match" and not self.after_result and self.unknown_count >= 2
 
     def _recovering(self):
         # 「開始」和「再來一場」也會進入 queued，只有已送出「接受」才可補接。
@@ -568,9 +614,14 @@ class NormalSession:
             self.last = None
             return
         x,y = buttons[label]
+        if label in ("再來一場", "再玩一場"):
+            # 不能讓前一頁或卡住前的舊讀值當成第二次確認。
+            if self.last_result_at is None or now-self.last_result_at > 5:
+                self.last = None
+            self.last_result_at = now
         # 升階和戰績都可能有「繼續」，兩頁不能互相確認。
         key = page if label == "繼續" else label
-        if recovery:
+        if recovery or label in ("再來一場", "再玩一場"):
             key = (page, label)
         previous,self.last = self.last,(key,x,y,bounds)
         if not previous or now<self.until:

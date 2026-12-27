@@ -353,13 +353,29 @@ def handle_true_damage(before, stage, engine, used, choose, capture, click, guar
     return True
 
 
-def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False):
+def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False,
+                   reader=None, safe=None, probe=False, device="cpu"):
     region = client_bounds(hwnd)
     if region is None:
         return None
     frame = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
     if user32.GetForegroundWindow() != hwnd:
         return None
+    if reader is None:
+        result = classify_client(frame, engine, queue_mode, after_result, probe)
+    else:
+        result = reader.observe(frame, queue_mode, after_result, probe, safe, device)
+        if result is None or not safe() or client_bounds(hwnd) != region:
+            return None
+    stage, page, buttons, rank = result
+    if stage:
+        return stage, frame, region, None
+    print(f"[觀察] {page} 內容區 {region['width']}x{region['height']} 原點 ({region['left']}, {region['top']}) "
+          f"按鈕 {buttons} 名次 {rank} 時間={time.strftime('%H:%M:%S')} 補讀={probe}", flush=True)
+    return None, page, buttons, rank
+
+
+def classify_client(frame, engine, queue_mode, after_result, probe):
     # 出局後上方仍保留回合，先判斷灰階結算遮罩。
     h,w = frame.shape[:2]
     field = frame[int(.19*h):int(.70*h):6,int(.25*w):int(.75*w):6]
@@ -367,12 +383,17 @@ def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False
         buttons, rank = read_end_dialog(frame, engine)
         if buttons:
             return None, "TFT 完賽", buttons, rank
-        if not after_result:
+        if not after_result and not probe:
             return None, "結算或等待載入", {}, None
     else:
         stage = match_stage(frame, engine)
         if stage and (not after_result or stage.startswith("1-")):
-            return stage, frame, region, None
+            return stage, None, {}, None
+    if probe and not after_result:
+        recovered = recover_post_match(frame, engine, queue_mode=queue_mode, pending=True)
+        if recovered:
+            page, _, buttons, rank = recovered
+            return None, page, buttons, rank
     page, menu, buttons, rank = observe_lobby(
         frame, engine, queue_mode=queue_mode, after_result=after_result,
     )
@@ -381,9 +402,19 @@ def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False
         if recovered:
             page, menu, buttons, rank = recovered
             print(f"[續排] 補讀辨識 {page} {list(buttons)}")
-    print(f"[觀察] {page} 內容區 {region['width']}x{region['height']} 原點 ({region['left']}, {region['top']}) "
-          f"選單 {menu} 按鈕 {buttons} 名次 {rank}", flush=True)
     return None, page, buttons, rank
+
+
+@lru_cache(maxsize=1)
+def _client_engine(device):
+    if device == "cpu":
+        return _augment_cpu_engine()
+    engine = load_ocr_engine(device)
+    return engine if engine is not None else _augment_cpu_engine()
+
+
+def _isolated_client_scan(frame, queue_mode, after_result, probe, device):
+    return classify_client(frame, _client_engine(device), queue_mode, after_result, probe)
 
 
 def tap_key(key_name: str, hold: float = 0.05):
@@ -2397,7 +2428,8 @@ def recover_augment_titles(frame, cards, readings, engine):
 
 @lru_cache(maxsize=1)
 def _augment_cpu_engine():
-    engine = load_ocr_engine("cpu")
+    # 單一子程序串行處理小裁切，避免三套推論執行緒池同時搶佔整台 CPU。
+    engine = load_ocr_engine("cpu", cpu_threads=2)
     if engine is None:
         raise RuntimeError("海克斯補讀無法載入 CPU OCR")
     return engine
@@ -2455,6 +2487,19 @@ class AugmentReader:
         except TimeoutError:
             return "覆核OCR中止，重新觀察"
 
+    def observe(self, frame, mode, after_result, probe, safe, device="cpu"):
+        start = time.monotonic()
+        limit = 12. if self.pool is None else 6.
+        result = self._run(_isolated_client_scan, (frame, mode, after_result, probe, device),
+                           "回合與戰績辨識", safe, start+limit, limit)
+        age = time.monotonic()-start
+        if result is None or age >= 5.:
+            # 冷啟可留用已就緒的引擎，但不能用舊畫面按鍵或回報名次。
+            print(f"[續排恢復] {time.strftime('%H:%M:%S')} 耗時={age:.2f}s "
+                  f"重建辨識={self.pool is None}，丟棄舊幀", flush=True)
+            return None
+        return result
+
     def _run(self, fn, args, label, safe, deadline, limit):
         start = time.monotonic()
         expires = min(deadline, start + limit)
@@ -2478,7 +2523,8 @@ class AugmentReader:
                 job.wait(min(.05, remaining))
         except Exception as exc:
             reason = f"補讀程序異常 {type(exc).__name__}: {exc}"
-        print(f"[海克斯] {label} {reason} 耗時={time.monotonic()-start:.2f}s，丟棄整組並重新觀察",
+        tag = "續排恢復" if fn is _isolated_client_scan else "海克斯"
+        print(f"[{tag}] {label} {reason} 耗時={time.monotonic()-start:.2f}s，丟棄整組並重新觀察",
               flush=True)
         self.close()
         return None
@@ -2954,7 +3000,7 @@ def main():
                 if not interrupted.is_set():
                     lost_at = time.monotonic()
                     interrupted.set()
-                    print("[單場] TFT 已離開前景，暫停操作")
+                    print(f"[單場] TFT 已離開前景，暫停操作 {time.strftime('%H:%M:%S')}", flush=True)
                 if not session and time.monotonic()-lost_at > 3:
                     stopped.set()
                     return
@@ -3046,12 +3092,15 @@ def main():
                         break
                     if hwnd!=args.play_match or window_kind!="tft":
                         session.last = None
+                        session.observe_progress(None, time.monotonic())
                         emit_flylock("WAIT","切出暫停，等待 TFT",pulse(),None,None)
                         time.sleep(.5)
                         continue
                     if interrupted.is_set():
                         interrupted.clear()
                         session.last = None
+                        session.observe_progress(None, time.monotonic())
+                        print(f"[續排] TFT 已回到前景 {time.strftime('%H:%M:%S')}，重新取幀", flush=True)
                         time.sleep(.25)
                         continue
                 if playing and args.wait_opening and not started.is_set():
@@ -3111,15 +3160,29 @@ def main():
                     if bounds:
                         last_capture_region = bounds
                     observed_at = time.monotonic()
+                    def scan_safe():
+                        return (playing and not interrupted.is_set() and not stopped.is_set()
+                                and not quit_requested.is_set() and bounds is not None
+                                and client_bounds(hwnd) == bounds)
                     observation = observe_client(sct, hwnd, ocr_engine, queue_mode=queue_mode,
-                                                 after_result=bool(session and session.after_result))
+                                                 after_result=bool(session and session.after_result),
+                                                 reader=augment_reader if session else None,
+                                                 safe=scan_safe, probe=bool(session and session.probe_result()),
+                                                 device=args.device)
                     if observation is None:
                         if not session:
                             playing = False
+                        else:
+                            session.last = None
+                            if session.observe_progress("讀取中止" if scan_safe() else None, time.monotonic()):
+                                augment_reader.close()
                         trial.clear()
                         time.sleep(.25)
                         continue
                     stage, frame, region, end_rank = observation
+                    if session and session.observe_progress(None if stage else frame, time.monotonic()):
+                        augment_reader.close()
+                        continue
                     if not stage:
                         last_yolo_boxes = []
                         last_det_counts = {}
@@ -3131,9 +3194,11 @@ def main():
                                     session.after_result = True
                                     if live_bridge is not None:
                                         live_bridge.on_match_end(end_rank)
-                            waiting_rank = bool(learner and learner.awaiting_rank(page, time.monotonic()))
+                            rank_page = "TFT 戰績" if page == "TFT 積分戰績" else page
+                            waiting_rank = bool(learner and learner.awaiting_rank(rank_page, time.monotonic()))
                             def menu_safe():
                                 return (playing and not stopped.is_set() and not interrupted.is_set()
+                                        and not quit_requested.is_set() and time.monotonic()-observed_at < 5.
                                         and bounds and bounds==client_bounds(hwnd) and tft_window_foreground(mon,hwnd)=="tft")
                             if waiting_rank:
                                 session.last = None
