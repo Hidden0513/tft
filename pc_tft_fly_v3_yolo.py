@@ -4,11 +4,13 @@ from ctypes import wintypes
 import hashlib
 import json
 import math
+import multiprocessing
 import random
 import re
 import threading
 import time
 from collections import deque
+from contextlib import closing
 from copy import copy
 from functools import lru_cache
 from pathlib import Path
@@ -2262,15 +2264,79 @@ def recover_augment_titles(frame, cards, readings, engine):
     return recovered
 
 
-def read_augment_choices(frame, cards, scans, known, engine, safe):
+@lru_cache(maxsize=1)
+def _augment_cpu_engine():
+    engine = load_ocr_engine("cpu")
+    if engine is None:
+        raise RuntimeError("海克斯補讀無法載入 CPU OCR")
+    return engine
+
+
+def _read_isolated_card(crop, rows, known, original, label):
+    # 子程序只看原格截圖與首讀文字，不接觸主程序的 CUDA 工作階段或輸入。
+    def ocr(image):
+        print(f"[海克斯] {label} 開始標題 CPU OCR", flush=True)
+        return _augment_cpu_engine()(image)
+
+    return read_augment_card(ocr, crop, known, rows=rows, with_band=True, original=original)
+
+
+class AugmentReader:
+    """同時只補讀一格。原生 OCR 或字形比對卡住時，整個子程序連同待回傳的資料一起丟棄。"""
+
+    def __init__(self):
+        self.pool = None
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.terminate()
+            self.pool = None
+
+    def read(self, crop, rows, known, original, label, safe, deadline):
+        start = time.monotonic()
+        expires = min(deadline, start + 8.)
+        try:
+            if start >= expires or not safe():
+                return None
+            if self.pool is None:
+                self.pool = multiprocessing.get_context("spawn").Pool(1)
+            job = self.pool.apply_async(_read_isolated_card, (crop, rows, known, original, label))
+            while True:
+                remaining = expires - time.monotonic()
+                if remaining <= 0 or not safe():
+                    reason = "逾時" if remaining <= 0 else "控制狀態改變"
+                    break
+                if job.ready():
+                    result = job.get()
+                    if time.monotonic() < expires and safe():
+                        return result
+                    reason = "結果已過期或控制狀態改變"
+                    break
+                job.wait(min(.05, remaining))
+        except Exception as exc:
+            reason = f"補讀程序異常 {type(exc).__name__}: {exc}"
+        print(f"[海克斯] {label} {reason} 耗時={time.monotonic()-start:.2f}s，丟棄整組並重新觀察",
+              flush=True)
+        self.close()
+        return None
+
+
+def read_augment_choices(frame, cards, scans, known, engine, safe, *, reader=None, deadline=None, stage=""):
     """每次補讀前後確認控制權及原始期限，過期時不再處理後面的卡。"""
     readings = []
     for i, ((crop, rows), (x, y, _)) in enumerate(zip(scans, cards)):
         if not safe():
             return None
         start = time.monotonic()
-        readings.append(read_augment_card(engine, crop, known, rows=rows, with_band=True,
-                                          original=augment_crop(frame, x, y)))
+        original = augment_crop(frame, x, y)
+        if reader is None:
+            reading = read_augment_card(engine, crop, known, rows=rows, with_band=True, original=original)
+        else:
+            label = f"{stage} 第{i+1}格補讀"
+            reading = reader.read(crop, rows, known, original, label, safe, deadline)
+            if reading is None:
+                return None
+        readings.append(reading)
         if not safe():
             print(f"[海克斯] 第{i+1}格補讀後停止 耗時={time.monotonic()-start:.2f}s，控制狀態或期限已變")
             return None
@@ -2733,7 +2799,7 @@ def main():
             print("[單場] 等待手動進入新對局，不操作大廳")
         threading.Thread(target=watch_session, daemon=True).start()
 
-    with mss.MSS() as sct:
+    with mss.MSS() as sct, closing(AugmentReader()) as augment_reader:
         mon = select_monitor(sct)
         mon_left, mon_top = mon["left"], mon["top"]
         scr_w, scr_h = mon["width"], mon["height"]
@@ -4085,7 +4151,9 @@ def main():
                     known.update(name for _, name in board_plan.guide.global_augments)
                     recovered_titles = False
                     if not reused_text:
-                        readings = read_augment_choices(frame, cards, aug_rows, known, ocr_engine, augment_safe)
+                        readings = read_augment_choices(
+                            frame, cards, aug_rows, known, ocr_engine, augment_safe,
+                            reader=augment_reader, deadline=augment_deadline, stage=stage)
                         if readings is None:
                             continue
                         if not any(t for t, _, _ in readings):

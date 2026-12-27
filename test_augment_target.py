@@ -250,3 +250,90 @@ class AugmentTargetTests(unittest.TestCase):
             read.assert_called_once()
             self.assertIsNone(tft.read_augment_choices(self.before, self.cards, scans, set(), None, lambda: False))
             read.assert_called_once()
+
+
+class AugmentTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.
+        self.enterContext(patch.object(tft, "time")).monotonic.side_effect = lambda: self.now
+        self.factory = self.enterContext(patch.object(tft.multiprocessing, "get_context")).return_value.Pool
+        self.pool = self.factory.return_value
+        self.reader = tft.AugmentReader()
+        self.addCleanup(self.reader.close)
+        self.frame = np.zeros((720, 1280, 3), np.uint8)
+        self.cards = AugmentTargetTests.cards
+        self.scans = [(tft.augment_crop(self.frame, *card[:2]), []) for card in self.cards]
+
+    def read(self, deadline=125., safe=lambda: True):
+        return tft.read_augment_choices(self.frame, self.cards, self.scans, set(), None, safe,
+                                        reader=self.reader, deadline=deadline, stage="2-1")
+
+    def pending(self):
+        def wait(delay):
+            self.assertGreater(delay, 0)
+            self.assertLessEqual(delay, .05)
+            self.now += delay
+        job = Mock()
+        job.ready.return_value = False
+        job.wait.side_effect = wait
+        return job
+
+    def done(self, title):
+        job = Mock()
+        job.ready.return_value = True
+        job.get.return_value = (title, title, (.3, .4))
+        return job
+
+    def test_second_card_stall_discards_first_and_restarts_on_fresh_frame(self):
+        hung = self.pending()
+        self.pool.apply_async.side_effect = [self.done("舊"), hung]
+        self.assertIsNone(self.read())
+        self.assertAlmostEqual(self.now, 108.)
+        self.assertEqual(self.pool.apply_async.call_count, 2)
+        hung.get.assert_not_called()
+        self.pool.terminate.assert_called_once()
+        fresh = Mock()
+        self.factory.return_value = fresh
+        fresh.apply_async.side_effect = [self.done(s) for s in ("左", "中", "右")]
+        self.assertEqual([r[0] for r in self.read()], ["左", "中", "右"])
+        self.assertEqual(self.factory.call_count, 2)
+        fresh.terminate.assert_not_called()
+
+    def test_remaining_frame_budget_overrides_card_limit(self):
+        self.pool.apply_async.return_value = self.pending()
+        self.assertIsNone(self.read(deadline=100.12))
+        self.assertAlmostEqual(self.now, 100.12)
+        self.pool.terminate.assert_called_once()
+
+    def test_loss_of_control_while_waiting_cancels_before_next_card(self):
+        self.pool.apply_async.return_value = self.pending()
+        self.assertIsNone(self.read(safe=lambda: self.now < 100.04))
+        self.assertAlmostEqual(self.now, 100.05)
+        self.pool.apply_async.assert_called_once()
+        self.pool.terminate.assert_called_once()
+
+    def test_expired_frame_never_starts_process(self):
+        self.assertIsNone(self.read(deadline=self.now))
+        self.factory.assert_not_called()
+
+    def test_late_result_is_not_used(self):
+        job = self.done("逾時")
+        job.get.side_effect = lambda: setattr(self, "now", 108.) or job.get.return_value
+        self.pool.apply_async.return_value = job
+        self.assertIsNone(self.read())
+        self.pool.terminate.assert_called_once()
+
+    def test_worker_error_is_not_an_empty_card(self):
+        job = self.done("")
+        job.get.side_effect = RuntimeError("OCR unavailable")
+        self.pool.apply_async.return_value = job
+        self.assertIsNone(self.read())
+        self.pool.terminate.assert_called_once()
+
+    def test_worker_uses_existing_rows_without_loading_cpu_ocr(self):
+        crop = self.scans[0][0]
+        box = np.array([[50, 100], [180, 100], [180, 126], [50, 126]])
+        with patch.object(tft, "_augment_cpu_engine") as cpu:
+            result = tft._read_isolated_card(crop, [("向上流動", box, .99)], {"向上流動"}, crop, "第1格")
+        self.assertEqual(result[0], "向上流動")
+        cpu.assert_not_called()
