@@ -1129,11 +1129,18 @@ def shop_round_box(frame, roi, stage, engine):
     return np.s_[roi[0], roi[1].start+max(0, left-4):roi[1].start+right+4]
 
 
-def shop_text_boxes(frame, roi, labels, engine):
+def shop_text_boxes(frame, roi, labels, engine, *, native=False):
     """只收同一區內完整、唯一的文字。兩個商店按鈕分別定位，不跨格搜尋。"""
     tile = frame[roi]
-    sc = _ocr_scale(frame.shape[1])
-    rows = read_ocr(engine, cv2.resize(tile, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC))
+    sc = 1 if native else _ocr_scale(frame.shape[1])
+    rows = read_ocr(engine, tile if native else cv2.resize(tile, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC))
+    if len(labels) == 2:
+        counts = [sum(p >= .75 and normalize(t) == label for t, _, p in rows) for label in labels]
+        if max(counts) > 1:
+            return ()
+        if not native and min(counts) == 0:
+            # 放大圖漏字時整組回到原尺寸，不能拼接不同尺寸的兩個按鈕。
+            return shop_text_boxes(frame, roi, labels, engine, native=True)
     if len(labels) == 1 and any(p >= .55 and normalize(t) != normalize(labels[0]) for t, _, p in rows):
         return ()
     boxes = []
@@ -1151,6 +1158,23 @@ def shop_text_boxes(frame, roi, labels, engine):
             return ()
         boxes.append(np.s_[y-3:y+h+3, x-4:x+w+4])
     return boxes
+
+
+def shop_button_strokes(a, b, boxes):
+    """只在兩個按鈕都已定位後，比對同位置亮字，容許暗底及字色明暗變化。"""
+    if len(boxes) != 2:
+        return False
+    for box in boxes:
+        old, new = (cv2.cvtColor(img[box], cv2.COLOR_BGR2GRAY) for img in (a, b))
+        strokes = old >= 140
+        if (strokes.mean() < .02 or strokes.mean() > .70
+                or not np.array_equal(strokes, new >= 140)):
+            return False
+        diff = cv2.absdiff(old, new)
+        if (diff.max() > 32 or diff[cv2.max(old, new) >= 110].max() > 24
+                or cv2.matchTemplate(old, new, cv2.TM_CCOEFF_NORMED)[0, 0] < .98):
+            return False
+    return True
 
 
 def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expires):
@@ -1225,7 +1249,12 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
                     reason = "回合未讀到"
                     continue
                 anchors["回合"] = [box]
-        if not hud_stable(verified, current, buttons) and not shop_visible(current, engine):
+        if "商店按鈕" in changed and "金幣" not in changed and "卡圖" not in changed:
+            anchors["商店按鈕"] = shop_text_boxes(current, buttons, ("購買經驗值", "重抽"), engine)
+            if time.monotonic() >= expires:
+                return "畫面已過期"
+        if (not hud_stable(verified, current, buttons) and not anchors.get("商店按鈕")
+                and not shop_visible(current, engine)):
             reason = "商店未確認"
             continue
         if not hud_stable(verified, current, coins):
@@ -1250,8 +1279,6 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
                     box = shop_round_box(current, round_roi, stage, engine)
                 if box is not None:
                     anchors["回合"] = [box]
-            if "商店按鈕" in changed:
-                anchors["商店按鈕"] = shop_text_boxes(current, buttons, ("購買經驗值", "重抽"), engine)
             if "牌名" in changed:
                 anchors["牌名"] = shop_text_boxes(current, title, (name,), engine)
         # OCR 期間可能刷新商店，不能只憑較早那一幀按下去。
@@ -1262,7 +1289,16 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
             return "視窗或控制狀態已變"
         def text_stable(label, roi):
             boxes = anchors.get(label)
-            if not boxes or cv2.absdiff(current[roi], final[roi]).mean() >= 10:
+            if not boxes:
+                return False
+            delta = cv2.absdiff(current[roi], final[roi])
+            if label == "商店按鈕" and shop_button_strokes(current, final, boxes):
+                # 大面積變化只准出現在深色底板。保留原本對亮色動畫的整區上限。
+                if delta.mean() < 10:
+                    return True
+                light = cv2.max(current[roi], final[roi]) >= 110
+                return delta.max() <= 32 and not np.any(light & (delta >= 12))
+            if delta.mean() >= 10:
                 return False
             if label == "牌名":
                 # 不能因原名仍在就忽略框外新增的字，避免把較長的新名稱當成原棋。

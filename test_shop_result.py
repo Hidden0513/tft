@@ -255,6 +255,48 @@ class ShopTargetTests(unittest.TestCase):
         self.assertEqual(self.check_frames(self.frame, self.flash, self.frame, self.flash), "通過")
         self.assertEqual(self.read.call_count, 3)
 
+    def check_button_animation(self, final):
+        return self.check_frames(self.frame, final, self.frame, final)
+
+    def test_two_labels_survive_dark_panel_pulse_or_text_dimming(self):
+        for source, value in ((25, 45), (225, 205)):
+            final = self.frame.copy()
+            panel = final[self.buttons]
+            panel[panel == source] = value
+            self.assertEqual(self.check_button_animation(final), "通過")
+
+    def test_button_retry_uses_both_native_labels_together(self):
+        final = self.frame.copy()
+        final[self.buttons][10:25, 90:150] = 220
+        def read(engine, tile):
+            rows = self.ocr(engine, tile)
+            if tile.shape[1] == 202:
+                return [(s, box/2, p) for s, box, p in rows]
+            return rows[:1]
+        self.read.side_effect = read
+        self.assertEqual(self.check_button_animation(final), "通過")
+        self.assertEqual(self.read.call_count, 2)
+
+    def test_missing_duplicate_or_swapped_buttons_block_fallback(self):
+        final = self.frame.copy()
+        final[self.buttons][final[self.buttons] == 225] = 205
+        a, b = self.ocr(None, self.frame[self.buttons])
+        for rows in ([a], [a, a, b], [(a[0], b[1], .98), (b[0], a[1], .98)]):
+            self.read.side_effect = None
+            self.read.return_value = rows
+            self.assertIn("商店按鈕", self.check_button_animation(final))
+
+    def test_panel_pulse_does_not_cover_changed_stroke_or_overlay(self):
+        for y in (65, 165):
+            final = self.frame.copy()
+            panel = final[self.buttons]
+            panel[panel == 25] = 45
+            panel[y:y+12, 11:16] = 45
+            self.assertIn("商店按鈕", self.check_button_animation(final))
+        final = self.frame.copy()
+        final[self.buttons][:, 90:] = 180
+        self.assertIn("商店按鈕", self.check_button_animation(final))
+
     def test_changed_text_and_hidden_button_never_pass(self):
         for roi, y, label in ((self.round, 10, "回合"), (self.buttons, 65, "商店按鈕"),
                               (self.buttons, 165, "商店按鈕"), (self.title, 10, "牌名")):
