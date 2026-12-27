@@ -1,13 +1,65 @@
 """Offline verification of the three readout paths. No live game or input."""
 from unittest import TestCase
+from unittest.mock import Mock, patch
+from http.client import HTTPConnection
+import json
+import threading
 
 import tft_runtime
 import numpy as np
 import torch
+import tft_flylock_ui as ui
 from pc_tft_fly_v3_yolo import DrosophilaBrain
 from tft_commander import CommanderFly
 from tft_flylock_ui import ReadoutMonitor, measured_activity
 from tft_ppo_brain import PPOBrain
+
+
+class DashboardRefreshTest(TestCase):
+    def setUp(self):
+        self.server = ui.ThreadingHTTPServer(("127.0.0.1", 0), ui.FlylockHandler)
+        self.server.ranked = Mock()
+        self.server.ranked.update.return_value = ("idle", "等待啟動")
+        worker = threading.Thread(target=self.server.serve_forever, args=(.02,), daemon=True)
+        worker.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, path, method="GET"):
+        conn = HTTPConnection(*self.server.server_address, timeout=3)
+        try:
+            conn.request(method, path)
+            response = conn.getresponse()
+            data = response.read()
+            if response.status == 200:
+                self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                self.assertEqual(int(response.getheader("Content-Length")), len(data))
+            return response.status, data
+        finally:
+            conn.close()
+
+    def test_refresh_reuses_panel_without_action(self):
+        for i in range(4):
+            self.assertEqual(self.request("/?reload="+str(i))[0], 200)
+            self.assertIn("last_agent_push", json.loads(self.request("/api/state")[1]))
+            self.assertEqual(json.loads(self.request("/api/ranked")[1])["phase"], "idle")
+        self.assertEqual(self.server.ranked.update.call_count, 4)
+        self.assertTrue(all(args == (None,) for args, _ in self.server.ranked.update.call_args_list))
+
+    def test_refresh_cannot_turn_into_start(self):
+        self.assertEqual(self.request("/api/ranked/start")[0], 404)
+        self.assertEqual(self.request("/api/ranked/start", "POST")[0], 403)
+        self.server.ranked.update.assert_not_called()
+
+    def test_local_panel_sleeps_and_wakes_on_refresh(self):
+        with patch.object(ui, "HOST", "127.0.0.1"), patch.object(ui, "last_view", -16.), \
+                patch.dict(ui.LIVE_STATE, last_agent_push=0):
+            self.assertTrue(ui.panel_idle())
+            self.assertEqual(self.request("/")[0], 200)
+            self.assertFalse(ui.panel_idle())
+            ui.last_view = -16.
+            ui.LIVE_STATE["last_agent_push"] = ui.time.time()
+            self.assertFalse(ui.panel_idle())
 
 
 class ReadoutTest(TestCase):

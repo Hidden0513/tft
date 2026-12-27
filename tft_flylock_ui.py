@@ -90,6 +90,15 @@ CLASS_COLORS = {
 }
 
 state_lock = threading.Lock()
+last_view = 0.
+
+
+def panel_idle():
+    # 捷徑啟動的本機面板會跨場保留。沒有瀏覽器或代理時，不持續擷取桌面與跑預覽。
+    return (HOST == "127.0.0.1" and time.monotonic() - last_view > 15
+            and time.time() - LIVE_STATE["last_agent_push"] >= 8)
+
+
 start_time = time.time()
 latest_jpeg = None
 latest_frame_seq = 0
@@ -357,6 +366,11 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
         while True:
             t0 = time.time()
             try:
+                if panel_idle():
+                    with state_lock:
+                        latest_jpeg = None
+                    time.sleep(.3)
+                    continue
                 with state_lock:
                     live_active = (t0 - LIVE_STATE["last_agent_push"]) < 8.0
                     agent_region = LIVE_STATE["capture_region"] if live_active else None
@@ -490,6 +504,9 @@ def demo_brain_loop():
     ppo_file = BASE_DIR / "ppo_best.pt"
 
     while True:
+        if panel_idle():
+            time.sleep(.3)
+            continue
         now = time.time()
         # 若 ppo_best.pt 存在或更新，DEMO 模式直接由真實 PPOBrain.activity_ui() 驅動點雲
         if (now - LIVE_STATE.get("last_agent_push", 0.0)) >= 8.0 and ppo_file.exists():
@@ -987,7 +1004,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   const detail = document.getElementById('ranked-detail');
   const labels = {idle:'待命', starting:'啟動中', running:'執行中', paused:'已暫停',
                   stopping:'停止中', error:'連戰異常', offline:'未連線', waiting:'等待回報'};
-  let sequence = 0, sending = false;
+  let sequence = 0, sending = false, reading = false;
   function show(status, message, control) {
     state.dataset.phase = status;
     phase.textContent = labels[status] || '狀態未知';
@@ -996,7 +1013,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     stop.disabled = !control || !['starting','running','paused','waiting'].includes(status);
   }
   async function refresh(action = '') {
-    if (sending) return;
+    // 讀取較慢時不可讓下一次輪詢把尚未回來的結果作廢。手動操作仍可優先。
+    if (sending || (!action && reading)) return;
+    if (!action) reading = true;
     const id = ++sequence;
     if (action) {
       sending = true;
@@ -1013,16 +1032,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const result = await response.json();
       if (id === sequence) show(result.phase, result.detail, result.control);
     } catch {
-      if (id === sequence) show('offline', '無法確認連戰狀態，請檢查儀表板服務', false);
+      if (id === sequence) show('offline', '正在重新連線，恢復後會自動更新狀態', false);
     } finally {
       clearTimeout(timer);
       if (action) sending = false;
+      else reading = false;
     }
   }
   start.onclick = () => refresh('start');
   stop.onclick = () => refresh('stop');
   refresh();
   setInterval(() => refresh(), 1200);
+  window.addEventListener('online', () => refresh());
+  window.addEventListener('pageshow', event => { if (event.persisted) refresh(); });
 })();
 </script>
 
@@ -1158,27 +1180,30 @@ function drawScope(pct01, isFiring) {
 
 // 畫面串流自動重連
 const liveFeedImg = document.getElementById("live-feed");
-let lastReconnectAt = 0, streamErrorCount = 0, fallbackTimer = null;
+let lastReconnectAt = 0, streamErrorCount = 0, fallbackTimer = null, reconnectTimer = null;
 function stopFallbackPolling() { if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = null; } }
 function startFallbackPolling() {
   if (fallbackTimer) return;
-  fallbackTimer = setInterval(() => { if (!document.hidden && liveFeedImg) liveFeedImg.src = `/api/frame?t=${Date.now()}`; }, 150);
+  fallbackTimer = setInterval(() => { if (!document.hidden && liveFeedImg.complete) liveFeedImg.src = `/api/frame?t=${Date.now()}`; }, 500);
 }
 function reconnectStream(force = false) {
   if (!liveFeedImg) return;
   const now = Date.now();
   if (!force && now - lastReconnectAt < 1500) return;
   lastReconnectAt = now;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
   stopFallbackPolling();
   liveFeedImg.src = `/stream?t=${now}`;
 }
 if (liveFeedImg) {
   liveFeedImg.addEventListener("error", () => {
+    if (reconnectTimer !== null || fallbackTimer !== null || document.hidden) return;
     streamErrorCount += 1;
     if (streamErrorCount >= 3) {
       startFallbackPolling();
-      setTimeout(() => { streamErrorCount = 0; reconnectStream(true); }, 6000);
-    } else setTimeout(() => reconnectStream(true), 800);
+      reconnectTimer = setTimeout(() => { streamErrorCount = 0; reconnectStream(true); }, 6000);
+    } else reconnectTimer = setTimeout(() => reconnectStream(true), 800);
   });
   liveFeedImg.addEventListener("load", () => { streamErrorCount = 0; });
 }
@@ -1221,10 +1246,16 @@ function renderMetrics(st) {
   }
 }
 // 狀態輪詢
+let stateFailures = 0;
 async function pollState() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4000);
   try {
-    const r = await fetch("/api/state");
+    const r = await fetch("/api/state", {cache:"no-store", signal:controller.signal});
+    if (!r.ok) throw new Error("state unavailable");
     const st = await r.json();
+    if (stateFailures && !document.hidden) reconnectStream(true);
+    stateFailures = 0;
     currentState = st;
     if (typeof st.burst_seq === "number" && st.burst_seq !== lastSeenBurstSeq) {
       lastSeenBurstSeq = st.burst_seq;
@@ -1331,9 +1362,12 @@ async function pollState() {
     }
   } catch (e) {
     renderMetrics({});
-    document.getElementById("badge-mode").textContent = "已斷線";
+    stateFailures++;
+    document.getElementById("badge-mode").textContent = "重新連線中";
+    document.getElementById("footer-status").textContent = "等待儀表板回應";
   } finally {
-    setTimeout(pollState, 180);
+    clearTimeout(timeout);
+    setTimeout(pollState, stateFailures ? Math.min(3000, 500 * stateFailures) : 180);
   }
 }
 pollState();
@@ -1799,6 +1833,9 @@ class FlylockHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        global last_view
+        if self.path.split("?", 1)[0] in ("/", "/stream", "/api/frame", "/api/state"):
+            last_view = time.monotonic()
         if self.path == "/" or self.path.startswith("/?"):
             body = HTML_PAGE.encode("utf-8")
             self.send_response(200)
@@ -1816,6 +1853,7 @@ class FlylockHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
         elif self.path == "/api/frame" or self.path.startswith("/api/frame?"):
@@ -1846,6 +1884,7 @@ class FlylockHandler(BaseHTTPRequestHandler):
             try:
                 while True:
                     now_s = time.monotonic()
+                    last_view = now_s
                     with state_lock:
                         jpg = latest_jpeg
                         seq = latest_frame_seq
