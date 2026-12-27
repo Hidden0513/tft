@@ -1213,6 +1213,35 @@ def level_button_visible(frame, engine, *, native=False):
     return "購買經驗值" in "".join(labels)
 
 
+def level_text_box(frame, roi, expected, engine, *, native=False):
+    """補看時只採用唯一且完整的目標文字框，外擴以涵蓋筆畫邊緣。"""
+    tile = frame[roi]
+    sc = 1 if native else _ocr_scale(frame.shape[1])
+    enlarged = tile if native else cv2.resize(tile, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+    rows = [(text.strip().replace("－", "-").replace(" ", ""), box)
+            for text, box, score in read_ocr(engine, enlarged) if score >= .80]
+    boxes = [box for text, box in rows if text == expected]
+    if "-" in expected:
+        if any(re.fullmatch(r"[1-9]-[1-9]", t) and t != expected for t, _ in rows):
+            return None
+        if not boxes and not native:
+            return level_text_box(frame, roi, expected, engine, native=True)
+    if len(boxes) != 1 or boxes[0] is None:
+        return None
+    xy = np.asarray(boxes[0]).reshape(-1, 2) / sc
+    # OCR 偶爾會另框首位數字。納入所有數字符號框，避免漏掉階段變化。
+    if "-" in expected:
+        for text, box in rows:
+            if box is not None and text != expected and re.fullmatch(r"[0-9-]+", text):
+                xy = np.vstack([xy, np.asarray(box).reshape(-1, 2) / sc])
+    x, y, w, h = cv2.boundingRect(xy.astype(np.float32))
+    if h < 6 or w < 1.2*h or x < 0 or y < 0 or x+w > tile.shape[1] or y+h > tile.shape[0]:
+        return None
+    x += roi[1].start
+    y += roi[0].start or 0
+    return np.s_[max(0, y-3):y+h+3, max(0, x-4):x+w+4]
+
+
 def verify_level_target(before, stage, gold, engine, capture, expires):
     """原圖已確認商店與回合。僅重看變動的區域，不在覆核內送出任何按鍵。"""
     if not stage or gold is None:
@@ -1231,16 +1260,22 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
         # 局部筆畫不能被整區平均沖淡。決策幀到覆核幀仍須補讀所有明顯變動。
         if peak < 12 and mean < 1:
             return True
-        if not allow_background or peak >= 48 or mean >= 10:
+        if not allow_background or mean >= 10:
             return False
         # 僅末幀容許深色底板波動。取兩幀聯集，同時檢查新增與消失的筆畫。
         light = cv2.max(cv2.cvtColor(x, cv2.COLOR_BGR2GRAY),
                         cv2.cvtColor(y, cv2.COLOR_BGR2GRAY))
-        return (np.count_nonzero(light >= 140) >= light.size * .01
-                and diff[light >= 110].max() <= 3)
+        if np.count_nonzero(light >= 140) < light.size * .01:
+            return False
+        if roi is coins:
+            return peak < 48 and diff[light >= 110].max() <= 3
+        # 按鈕及回合底板常有局部亮度跳動。亮字不可增減，暗處只容許稀疏波動。
+        return (diff[light >= 110].max() < 12
+                and np.count_nonzero(diff >= 48) <= diff.size * .01)
 
     verified = before
     missed_button = None
+    changed = []
     for attempt in range(2):
         if attempt:
             time.sleep(.08)
@@ -1249,12 +1284,15 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
         current = capture()
         if current is None or current.shape != before.shape:
             return "視窗或控制狀態已變"
+        anchors = {}
         if not unchanged(verified, current, round_roi):
             observed = match_stage(current, engine)
             if not observed:
-                reason = "回合未讀到"
-                continue
-            if observed != stage:
+                anchors["回合"] = level_text_box(current, round_roi, stage, engine, native=True)
+                if anchors["回合"] is None:
+                    reason = "回合未讀到"
+                    continue
+            elif observed != stage:
                 return "回合已變"
         if not unchanged(verified, current, coins):
             balance = read_balance(current, engine)
@@ -1270,6 +1308,12 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
                 missed_button = current
                 reason = "購買經驗值未確認"
                 continue
+        # 大框包含經驗條、圖示與計時動畫。首次末幀不穩才在補看幀定位文字，
+        # 仍須再截最新畫面比對同位置筆畫，金幣永遠使用完整原區。
+        if "金幣" not in changed:
+            for label, roi, text in (("回合", round_roi, stage), ("經驗按鈕", button, "購買經驗值")):
+                if label in changed and label not in anchors:
+                    anchors[label] = level_text_box(current, roi, text, engine)
         # 補讀可能耗時，在最新畫面重新確認，不能用第一次 OCR 放行過期的操作。
         final = capture()
         if time.monotonic() >= expires:
@@ -1277,13 +1321,122 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
         if final is None or final.shape != before.shape:
             return "視窗或控制狀態已變"
         changed = [label for label, roi in regions
-                   if not unchanged(current, final, roi, allow_background=True)]
+                   if not unchanged(current, final, roi, allow_background=True)
+                   and not (anchors.get(label) is not None
+                            and cv2.absdiff(current[roi], final[roi]).mean() < 10
+                            and unchanged(current, final, anchors[label], allow_background=True))]
         if not changed:
             return "通過"
         # 補看只沿用已完成覆核的畫面，不信任尚未辨識的末幀。
         verified = current
         reason = "覆核期間畫面變動(" + "、".join(changed) + ")"
     return reason
+
+
+def level_progress(frame, engine):
+    from tft_board import canonical, read_level_xp
+    return read_level_xp(canonical(frame), engine)
+
+
+def level_xp_delta(before, after):
+    lv, xp, need = before
+    new_lv, new_xp, new_need = after
+    if None in (lv, xp, need, new_lv, new_xp) or not 0 <= xp < need or new_xp < 0:
+        return None
+    if new_need is not None and new_xp >= new_need:
+        return None
+    if new_lv == lv and new_need == need:
+        return new_xp - xp
+    if new_lv == lv + 1:
+        return need - xp + new_xp
+    return None
+
+
+def level_price(frame, engine):
+    """價格必須在購買經驗值標題旁或下方，排除上方等級與進度數字。"""
+    h, w = frame.shape[:2]
+    tile = frame[int(.805*h):int(.935*h), int(.145*w):int(.25*w)]
+    rows = [(normalize(text), np.asarray(box).reshape(-1, 2).mean(0))
+            for text, box, score in read_ocr(engine, tile) if score >= .85 and box is not None]
+    labels = [p for t, p in rows if t == "購買經驗值"]
+    if len(labels) != 1:
+        return None
+    y = labels[0][1]
+    prices = [int(t) for t, p in rows if t in ("3", "4") and y-.03*len(tile) <= p[1] <= y+.35*len(tile)]
+    return prices[0] if len(prices) == 1 else None
+
+
+def verify_level_result(before, stage, gold, sent, engine, capture, guard, progress=None):
+    """唯讀覆核。連續兩幀同回合、商店與餘額一致，非標準扣金另核對經驗或標價。"""
+    if not stage or gold is None or sent <= 0:
+        return None, 0, None, "缺少原始回合、金幣或送出次數"
+    previous = balance = None
+    native = False
+    h, w = before.shape[:2]
+    round_roi = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
+    shop_roi = np.s_[int(.805*h):, int(.145*w):int(.25*w)]
+    checked = before
+
+    def identical_hud(frame, roi):
+        # 原圖已通過回合及商店檢查。僅逐像素完全相同的非空區塊沿用讀值。
+        tile = frame[roi]
+        return np.array_equal(tile, checked[roi]) and tile.std() > 5 and tile.max() >= 140
+
+    reason = "餘額未穩定"
+    delays = (.16, .10, .14, .18)
+    for index, delay in enumerate(delays):
+        if not guard():
+            return None, 0, None, "視窗、控制狀態或期限已變"
+        time.sleep(delay)
+        frame = capture()
+        if frame is None or frame.shape != before.shape or not guard():
+            return None, 0, None, "視窗、控制狀態或期限已變"
+        observed = stage if identical_hud(frame, round_roi) else match_stage(frame, engine)
+        if observed and observed != stage:
+            return None, 0, None, "回合已變"
+        if not observed and level_text_box(frame, round_roi, stage, engine, native=True) is not None:
+            observed = stage
+        if not observed or not (identical_hud(frame, shop_roi) or shop_visible(frame, engine, native=native)):
+            if observed:
+                native = not native
+            previous = None
+            reason = "回合或商店未確認"
+            continue
+        checked = frame
+        balance = read_balance(frame, engine)
+        if balance is None or previous != balance:
+            previous = balance
+            reason = "餘額未穩定"
+            continue
+        debit = gold - balance
+        if debit <= 0:
+            reason = "未扣金" if debit == 0 else "金幣增加"
+            continue
+        if progress is None:
+            progress = level_progress(before, engine)
+        gain = level_xp_delta(progress, level_progress(frame, engine))
+        count = 0
+        if gain is not None:
+            # 例如連按四次扣十二金，不能直接除以四記為三次。
+            if gain % 4 == 0 and 0 < gain // 4 <= sent and debit in (gain, 3 * (gain // 4)):
+                count = gain // 4
+                reason = f"經驗增加{gain}"
+            else:
+                reason = f"經驗變化{gain}與扣金不符"
+        elif debit == 4 * sent:
+            count, reason = sent, "全額扣金"
+        elif debit == 3 * sent and level_price(before, engine) == level_price(frame, engine) == 3:
+            count, reason = sent, "前後標價均為3"
+        else:
+            reason = "扣金缺少經驗或標價佐證"
+        if not guard():
+            return None, 0, None, "視窗、控制狀態或期限已變"
+        # 部分扣款可能只是連發尚未結束，保留後續觀察機會，絕不補按。
+        if count and (count == sent or index == len(delays) - 1):
+            return True, count, balance, reason
+    if not guard():
+        return None, 0, None, "視窗、控制狀態或期限已變"
+    return False if reason == "未扣金" else None, 0, balance, reason
 
 
 def verify_reroll_frames(before, frames, engine, stage, shop_names, gold):
@@ -3552,6 +3705,13 @@ def main():
                           f"dt={now-last_hud:.2f}s 結果={reason}")
                     return reason == "通過"
 
+                def confirm_level_result(source, sent, progress=None):
+                    ok, count, balance, reason = verify_level_result(
+                        source, stage, gold, sent, ocr_engine, capture_shop, buy_guard, progress)
+                    print(f"[驗證] F_LEVEL x{sent} 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity} "
+                          f"回合={stage} 確認次數={count} 結果={reason}")
+                    return ok, count, balance
+
             fly = pop.active_fly
             live_decision = None
             if playing and stage:
@@ -3859,20 +4019,14 @@ def main():
                                         time.sleep(.06)
                                 if f_sent <= 0:
                                     break
-                                time.sleep(.14)
-                                if stopped.is_set() or interrupted.is_set() or client_bounds(hwnd) != region:
-                                    break
-                                after_b = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
-                                bal_after = read_balance(after_b, ocr_engine)
-                                spent_f = max(0, (gold - bal_after) // 4) if (bal_after is not None and gold is not None and bal_after < gold) else 0
-                                ok_b = (0 < spent_f <= f_sent and gold - bal_after == 4 * spent_f)
+                                ok_b, spent_f, bal_after = confirm_level_result(
+                                    cur_raw, f_sent, (cur_lv, seen_xp, seen_need))
                                 if ok_b:
                                     live_bridge.on_level_click(spent_f)
                                     used.extend(["F_LEVEL"] * spent_f)
                                     if learner:
                                         learner.commit(b_id)
                                     burst_actions_done += spent_f
-                                print(f"[驗證] F_LEVEL x{f_sent} 畫面符合={ok_b} 金幣={gold}→{bal_after} 候補={board_plan.capacity}")
                                 if not ok_b:
                                     break
                                 gold = bal_after
@@ -4055,7 +4209,10 @@ def main():
                         if act_code.startswith("SHOP_"):
                             confirm_purchase_result(frame, act_code, .35)
                             continue
-                        time.sleep(.20 if act_code == "F_LEVEL" else .35)
+                        if act_code == "F_LEVEL":
+                            confirm_level_result(frame, 1)
+                            continue
+                        time.sleep(.35)
                         if not stopped.is_set() and not interrupted.is_set() and client_bounds(hwnd)==region:
                             after = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
                             if match_stage(after,ocr_engine)==stage:
