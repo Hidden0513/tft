@@ -1949,17 +1949,33 @@ def augment_crop(frame, cx, cy):
                  int(max(0., cx - .094) * w):int(min(1., cx + .094) * w)]
 
 
+def _augment_box_points(box):
+    """只接受有面積的兩角或四角文字框，避免殘缺座標中斷整批辨識。"""
+    if box is None:
+        return None
+    try:
+        points = np.asarray(box, dtype=np.float32).reshape(-1, 2)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if len(points) not in (2, 4) or not np.isfinite(points).all():
+        return None
+    if np.any(np.ptp(points, axis=0) <= 0):
+        return None
+    return points
+
+
 def augment_lines(rows):
     """依文字框重建閱讀順序，先接回同一行被拆開的字和等級，再正規化。"""
     boxes = []
     for text, box, confidence in rows:
-        if confidence <= .40 or not text:
+        if not (.40 < confidence <= 1) or not text:
             continue
-        points = np.asarray(box).reshape(-1, 2)
+        points = _augment_box_points(box)
+        if points is None:
+            continue
         x, y = points.min(axis=0)
         height = float(np.ptp(points[:, 1]))
-        if height > 0:
-            boxes.append((y + height / 2, x, height, text))
+        boxes.append((y + height / 2, x, height, text))
     lines = []
     for cy, x, height, text in sorted(boxes):
         if not lines or cy - lines[-1][0] > .55 * max(height, lines[-1][1]):
@@ -2094,7 +2110,9 @@ def scan_augment_cards(frame, cards, engine):
     for i, crop in enumerate(crops):
         sheet[:crop.shape[0], i*stride:i*stride+crop.shape[1]] = crop
     for text, box, prob in read_ocr(engine, sheet):
-        points = np.asarray(box, dtype=np.float32).reshape(-1, 2)
+        points = _augment_box_points(box)
+        if points is None:
+            continue
         index = int(points[:, 0].mean() // stride)
         if not 0 <= index < len(crops):
             continue
@@ -2299,18 +2317,15 @@ def _anchor_line(rows, w, height, top, scale=1.):
     pieces = []
     # 亮線動畫有時在卡片邊緣多讀出一個方塊。只忽略完全落在外側六分之一的
     # 獨立方塊，不忽略英數、等級、加號或標題旁的未知符號。
-    if len(rows) > 1:
-        rows = [(s, b, p) for s, b, p in rows if not (
-            s in ("■", "□") and b is not None and np.asarray(b).size
-            and (np.asarray(b).reshape(-1, 2)[:, 0].max() <= w*scale/6
-                 or np.asarray(b).reshape(-1, 2)[:, 0].min() >= 5*w*scale/6))]
-        if not rows:
-            return "", None
     for text, box, confidence in rows:
-        if box is None or confidence < .75 or not text:
+        points = _augment_box_points(box)
+        if points is None:
             return "", None
-        points = np.asarray(box, dtype=np.float32).reshape(-1, 2) / scale
-        if not points.size or not np.isfinite(points).all():
+        points = points / scale
+        if (len(rows) > 1 and text in ("■", "□")
+                and (points[:, 0].max() <= w/6 or points[:, 0].min() >= 5*w/6)):
+            continue
+        if not (.75 <= confidence <= 1) or not text:
             return "", None
         x, y = points.min(axis=0)
         right, bottom = points.max(axis=0)
@@ -2318,6 +2333,8 @@ def _anchor_line(rows, w, height, top, scale=1.):
                 or not .25*height <= bottom-y <= .85*height):
             return "", None
         pieces.append((x, right, (y+bottom)/2, bottom-y, _anchor_text(text), points))
+    if not pieces:
+        return "", None
     pieces.sort(key=lambda part: part[0])
     for prev, cur in zip(pieces, pieces[1:]):
         line_h = max(prev[3], cur[3])
@@ -2405,9 +2422,11 @@ def recover_augment_titles(frame, cards, readings, engine):
         sheet[i*stride:i*stride+len(gray), :gray.shape[1]] = gray
     rows = [[] for _ in cards]
     for text, box, score in read_ocr(engine, cv2.cvtColor(sheet, cv2.COLOR_GRAY2BGR)):
-        if box is None or score < .55:
+        if score < .55:
             continue
-        pts = np.asarray(box).reshape(-1, 2)
+        pts = _augment_box_points(box)
+        if pts is None or not (.55 <= score <= 1):
+            return None
         idx = int(pts[:, 1].mean() // stride)
         if not 0 <= idx < 3:
             return None

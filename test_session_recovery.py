@@ -22,6 +22,24 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(queue, "_queue_lines", side_effect=[buttons or [self.replay], header]):
             return queue.recover_post_match(self.frame, None, queue_mode="ranked", pending=True)
 
+    def test_invalid_augment_boxes_never_hide_valid_first_read_or_authorize_click(self):
+        valid = ("有效標題", [[50, 20], [150, 20], [150, 60], [50, 60]], .98)
+        cards = [(.25, .4, .9), (.50, .4, .9), (.75, .4, .9)]
+        invalid = [None, [], [1, 2, 3], [[1], [2, 3]], [[0, 0], [np.nan, 1]],
+                   [[0, 0], [1, np.inf]], [[10, 1], [10, 9]]]
+        rows = [("雜訊", box, .99) for box in invalid] + [valid]
+        with patch.object(agent, "read_ocr", return_value=rows):
+            scans = agent.scan_augment_cards(self.frame, cards, None)
+            self.assertEqual([len(items) for _, items in scans], [1, 0, 0])
+            self.assertEqual(agent.augment_lines(rows), [("有效標題", 40, 40)])
+            self.assertIsNone(agent.recover_augment_titles(
+                self.frame, cards, [("", "", None)]*3, None))
+        self.assertEqual(agent._anchor_line([valid], 200, 80, 0)[0], "有效標題")
+        for box in invalid:
+            with self.subTest(box=box):
+                self.assertEqual(agent._anchor_line([valid, ("■", box, .9)], 200, 80, 0),
+                                 ("", None))
+
     def test_augment_missing_marker_only_for_empty_slots(self):
         with patch("builtins.print") as log:
             agent.log_augment_titles("3-2", ["甲乙", "丙丁", "保訓"], {"甲乙", "丙丁"})
