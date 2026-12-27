@@ -64,6 +64,75 @@ class OrbRouteTests(unittest.TestCase):
         self.assertNotIn((860, 500), (p, q))
         self.assertEqual((p[0]+q[0], p[1]+q[1]), (1900, 1000))
 
+    def test_batch_edges_use_only_ground_points_from_crossing(self):
+        # 批次四個高頻球位，血條相對位置為合成情境。
+        for center, body in [((728, 132), (728, 132)), ((484, 440), (484, 416)),
+                             ((1420, 661), (1420, 637)), ((584, 669), (629, 669))]:
+            with self.subTest(center=center):
+                img = scene(body)
+                ball = orb(*center)
+                original = crossing(img, ball)
+                self.assertTrue(not original or any(game.orb_point_blocked(img, p) for p in original))
+                route = game.orb_route(img, img, ball, False, crossing)
+                self.assertTrue(game.orb_segment_reaches(route, center))
+                mid = tuple((a+b)/2 for a, b in zip(*route))
+                self.assertEqual(crossing(img, orb(*mid)), route)
+                for point in route:
+                    self.assertNotEqual(point, center)
+                    self.assertFalse(game.orb_point_blocked(img, point))
+
+    def test_joined_bars_never_enable_direct_click(self):
+        img = scene((728, 132), (768, 127))
+        self.assertTrue(game.orb_point_blocked(img, (728, 132)))
+        self.assertNotEqual(game.orb_route(img, img, orb(728, 132), False, crossing), ((728, 132),))
+
+    def test_shift_rejected_when_either_frame_has_occupied_end(self):
+        blocked, open_end = scene((728, 132), (638, 144)), scene((728, 132))
+        for a, b in [(blocked, open_end), (open_end, blocked), (blocked, blocked)]:
+            self.assertEqual(game.orb_route(a, b, orb(728, 132), False, crossing), ())
+
+    def test_cannot_extend_board_or_travel_past_wrong_target(self):
+        for pos in [(470, 500), (728, 124), (1445, 410), (912, 730)]:
+            img = scene(pos)
+            self.assertEqual(game.orb_route(img, img, orb(*pos), False, crossing), ())
+        for route in [((480, 500), (1040, 500)), ((920, 500), (1040, 500)),
+                      ((860, 520), (1040, 520)), ((760, 500), (890, 500)),
+                      ((950, 500), (950, 500))]:
+            self.assertFalse(game.orb_segment_reaches(route, (950, 500)))
+
+    def test_no_route_does_not_bypass_planner_or_reuse_positive_route(self):
+        img = scene((950, 500))
+        planner = Mock(return_value=())
+        self.assertEqual(game.orb_route(img, img, orb(), False, planner), ())
+        self.assertLessEqual(planner.call_count, 10)
+        self.assertEqual(game.orb_route(img, img[:-1], orb(), True, crossing), ())
+
+    def test_no_path_deferred_only_while_bars_and_target_are_unchanged(self):
+        memo = {}
+        blocked = scene((1420, 661))
+        clear = scene((1420, 637))
+        target = orb(1420, 661)
+        planner = Mock(wraps=crossing)
+        with patch.object(game.time, "monotonic", return_value=10) as now:
+            self.assertEqual(game.orb_route(blocked, blocked, target, False, planner, deferred=memo), ())
+            planner.reset_mock()
+            now.return_value = 12
+            self.assertIsNone(game.orb_route(blocked, blocked, target, False, planner, deferred=memo))
+            planner.assert_not_called()
+            route = game.orb_route(clear, clear, target, False, planner, deferred=memo)
+            self.assertTrue(game.orb_segment_reaches(route, (1420, 661)))
+            self.assertFalse(memo)
+
+    def test_negative_cache_expires_without_becoming_a_permanent_ignore(self):
+        memo = {}
+        img = scene((950, 500))
+        with patch.object(game.time, "monotonic", return_value=1) as now:
+            self.assertEqual(game.orb_route(img, img, orb(), False, lambda *_: (), deferred=memo), ())
+            now.return_value = 6
+            self.assertEqual(game.orb_route(img, img, orb(), False, crossing, deferred=memo),
+                             ((860, 500), (1040, 500)))
+            self.assertFalse(memo)
+
 
 class PickupTests(unittest.TestCase):
     def setUp(self):
@@ -129,3 +198,22 @@ class PickupTests(unittest.TestCase):
                                   detect=lambda img: [orb(975)]))
         self.click.assert_called_once_with(1050, 530, right=True, guard=self.safe)
         self.stage.assert_not_called()
+
+    def test_shifted_path_uses_real_orb_and_rechecks_distance_before_second_click(self):
+        frame = scene((728, 132))
+        target = orb(728, 132)
+        route = game.orb_route(frame, frame, target, False, crossing)
+        # 新球位只漂移 10px，但已離偏移穿越線 22px，不能沿用第二點。
+        detect = Mock(side_effect=[[target], [orb(728, 122)]])
+        self.assertTrue(self.send(route=route, ball=target, current=lambda: frame, detect=detect))
+        self.click.assert_called_once_with(738, 174, right=True, guard=self.safe)
+
+    def test_shifted_path_stops_on_new_block_or_changed_stage(self):
+        frame = scene((728, 132))
+        target = orb(728, 132)
+        route = game.orb_route(frame, frame, target, False, crossing)
+        for latest in (scene((728, 132), (638, 144)), frame):
+            self.stage.return_value = "2-4" if latest is frame else "2-3"
+            self.assertFalse(self.send(route=route, ball=target, current=lambda: latest,
+                                       detect=lambda img: [target]))
+        self.click.assert_not_called()

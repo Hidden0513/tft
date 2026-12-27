@@ -417,39 +417,101 @@ def move_and_click(x: int, y: int, right: bool = False, guard=lambda: True):
     return True
 
 
+def orb_bar_mask(tile):
+    hsv = cv2.cvtColor(tile, cv2.COLOR_BGR2HSV)
+    bars = (cv2.inRange(hsv, (40, 90, 80), (88, 255, 255)) |
+            cv2.inRange(hsv, (0, 110, 90), (8, 255, 255)) |
+            cv2.inRange(hsv, (172, 110, 90), (179, 255, 255)))
+    # 補血量刻度的細縫，濾掉球光和零星色塊。殘血時也保留較短的可見段。
+    bars = cv2.morphologyEx(bars, cv2.MORPH_CLOSE, np.ones((1, 5), np.uint8))
+    return cv2.morphologyEx(bars, cv2.MORPH_OPEN, np.ones((3, 21), np.uint8))
+
+
 def orb_point_blocked(frame, point):
     """在標準畫面只查落點上方的血條，涵蓋野怪區與移動中的棋身。"""
     x, y = point
     if frame.shape[:2] != (1057, 1920) or not (0 <= x < 1920 and 0 <= y < 1057):
         return True
     left, top = max(0, x - 100), max(0, y - 128)
-    hsv = cv2.cvtColor(frame[top:y+24, left:x+101], cv2.COLOR_BGR2HSV)
-    bars = (cv2.inRange(hsv, (40, 90, 80), (88, 255, 255)) |
-            cv2.inRange(hsv, (0, 110, 90), (8, 255, 255)) |
-            cv2.inRange(hsv, (172, 110, 90), (179, 255, 255)))
-    # 補血量刻度的細縫，濾掉球光和零星色塊。殘血時也保留較短的可見段。
-    bars = cv2.morphologyEx(bars, cv2.MORPH_CLOSE, np.ones((1, 5), np.uint8))
-    bars = cv2.morphologyEx(bars, cv2.MORPH_OPEN, np.ones((3, 21), np.uint8))
+    bars = orb_bar_mask(frame[top:y+24, left:x+101])
     for contour in cv2.findContours(bars, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         bx, by, w, h = cv2.boundingRect(contour)
-        if 21 <= w <= 84 and 3 <= h <= 10 and -12 <= y - (top + by) <= 116:
-            if abs(x - (left + bx + w / 2)) <= 46 + max(0, 60 - w) / 2:
+        if w >= 21 and 3 <= h <= 10 and -12 <= y - (top + by) <= 116:
+            # 相接的血條會合成寬框，整段都不能作為落點。
+            reach = 46 + max(0, 60-w)/2 if w <= 84 else w/2 + 16
+            if abs(x - (left + bx + w / 2)) <= reach:
                 return True
     return False
 
 
-def orb_route(frame, fresh, ball, retry, crossing):
+def orb_segment_reaches(route, target, tolerance=12):
+    """原球要在兩個場內落點之間，離線段夠近，且兩側都保留行走距離。"""
+    if len(route) != 2 or not all(480 < x < 1440 and 142 < y < 709 for x, y in route):
+        return False
+    (ax, ay), (bx, by) = route
+    dx, dy = bx-ax, by-ay
+    length = math.hypot(dx, dy)
+    if length < 84:
+        return False
+    x, y = target[0]-ax, target[1]-ay
+    along = (x*dx + y*dy) / length
+    return 42 <= along <= length-42 and abs(x*dy - y*dx) <= tolerance*length
+
+
+def orb_route(frame, fresh, ball, retry, crossing, *, deferred=None):
+    """只暫存無路時的遮擋狀態。None 表示短暫略過，空路徑表示這次找不到落點。"""
     center = round(ball[0]*1920), round(ball[1]*1057)
-    if not retry and not any(orb_point_blocked(img, center) for img in (frame, fresh)):
-        return (center,)
-    # 僅使用原有場地內的穿越路徑。兩端都要能落地，不能退回點受阻的球心。
-    route = crossing(fresh, ball)
-    if len(route) != 2 or any(orb_point_blocked(img, p) for img in (frame, fresh) for p in route):
+    x, y = center
+    if frame.shape[:2] != (1057, 1920) or fresh.shape != frame.shape:
         return ()
-    return route
+    if not retry and not any(orb_point_blocked(img, center) for img in (frame, fresh)):
+        if deferred is not None:
+            deferred.pop(center, None)
+        return (center,)
+    if not (480 < x < 1440 and 132 <= y <= 708):
+        return ()
+
+    def signature(img):
+        # 包含候選端點及其上方血條。只保存二值遮擋，不保存截圖或可點擊座標。
+        tile = img[max(0, y-260):y+160, x-240:x+241]
+        return np.packbits(orb_bar_mask(tile)).tobytes()
+
+    if deferred is not None:
+        pending = deferred.pop(center, None)
+        if (pending and time.monotonic() < pending[0]
+                and signature(fresh) == pending[1] == signature(frame)):
+            deferred[center] = pending
+            return None
+
+    # 只平移穿越線的中點，兩個實際落點仍由 crossing 在最新場地產生。
+    # 上緣可沿場內平行通過，角落可讓原球偏向線段的一端。
+    row = max(144, y)
+    centers = [center, (x, row)]
+    if y > 624 and (x <= 570 or x >= 1350):
+        centers.append((x, 624))
+    centers.extend((x+dx, row+dy) for dx, dy in (
+        (-24, 0), (24, 0), (0, -24), (0, 24), (-12, 0), (12, 0), (0, -12), (0, 12)))
+    for cx, cy in dict.fromkeys(centers):
+        if not (480 < cx < 1440 and 142 < cy < 709):
+            continue
+        probe = ball if (cx, cy) == center else (cx/1920, cy/1057, ball[2])
+        route = crossing(fresh, probe)
+        if not orb_segment_reaches(route, center):
+            continue
+        if any(orb_point_blocked(fresh, p) for p in route):
+            continue
+        if any(orb_point_blocked(frame, p) for p in route):
+            # 前幀受阻、此刻剛讓開，等待兩幀一致再走。
+            return ()
+        return route
+    if deferred is not None:
+        mask = signature(fresh)
+        if mask == signature(frame):
+            deferred[center] = (time.monotonic()+5, mask)
+    return ()
 
 
-def loot_target_present(ball, candidates, near, orb_min_sim):
+def loot_target_present(ball, candidates, near, orb_min_sim, route=()):
     if orb_min_sim is None:  # 金幣
         return any(near(ball, p) for p in candidates)
     # 約 50px 的範圍用於去重與消失確認，不能拿鄰球替原球授權下一步。
@@ -457,7 +519,9 @@ def loot_target_present(ball, candidates, near, orb_min_sim):
     if len(nearby) != 1 or not nearby[0][2] >= orb_min_sim:
         return False
     x, y = nearby[0][:2]
-    return math.hypot((x-ball[0])*1920, (y-ball[1])*1057) <= 18
+    if not math.hypot((x-ball[0])*1920, (y-ball[1])*1057) <= 18:
+        return False
+    return len(route) <= 1 or orb_segment_reaches(route, (x*1920, y*1057), tolerance=18)
 
 
 def follow_loot_route(route, kind, ball, stage, *, current, safe, can_collect, detect,
@@ -471,7 +535,7 @@ def follow_loot_route(route, kind, ball, stage, *, current, safe, can_collect, d
         fresh = current()
         if not can_collect(fresh):
             break
-        if not loot_target_present(ball, detect(fresh), near, orb_min_sim):
+        if not loot_target_present(ball, detect(fresh), near, orb_min_sim, route):
             if kind == "晶球":
                 print(f"[晶球覆核] {stage} 第{i+1}點原球無法定位，停止路徑")
             break
@@ -2660,6 +2724,7 @@ def main():
         board_plan = BoardPlan(args.play_match)
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
         orb_tries = {}
+        orb_deferred = {}
         orb_ignore = []
         orb_stuck = {}
         anvil_pending = False
@@ -2892,6 +2957,7 @@ def main():
                             board_plan = BoardPlan(hwnd)
                             orb_ignore.clear()
                             orb_stuck.clear()
+                            orb_deferred.clear()
                             if live_bridge is not None:
                                 live_bridge.reset_match()
                             meta_guard.reset_match()
@@ -2914,6 +2980,7 @@ def main():
                         carousel_contact_at = None
                         if playing:
                             orb_tries.clear()
+                            orb_deferred.clear()
                             board_plan.merge_failed.clear()
                             if live_bridge is not None:
                                 live_bridge.on_stage_change(stage, hp)
@@ -3315,10 +3382,17 @@ def main():
                             x,y = round(ball[0]*1920), round(ball[1]*1057)
                             retry = bool(orb_tries.get(key, 0))
                             if kind == "晶球":
-                                route = orb_route(frame, fresh, ball, retry, crossing)
+                                route = orb_route(frame, fresh, ball, retry, crossing, deferred=orb_deferred)
+                                if route is None:
+                                    continue
                                 if len(route) != 1:
                                     reason = "重試" if retry else "球心受阻"
-                                    print(f"[晶球覆核] {stage} ({x},{y}) {reason} 穿越={route or '無安全路徑'}")
+                                    if route:
+                                        offset = (route[0][0]+route[1][0]-2*x, route[0][1]+route[1][1]-2*y)
+                                        detail = "偏移穿越" if offset != (0, 0) else "原線穿越"
+                                    else:
+                                        detail = "遮擋不變暫緩5秒" if (x,y) in orb_deferred else "未暫緩"
+                                    print(f"[晶球覆核] {stage} ({x},{y}) {reason} 穿越={route or '無安全路徑'} {detail}")
                             else:
                                 route = crossing(fresh,ball) if retry else ((x,y),)
                             if not route:
@@ -4227,6 +4301,7 @@ def main():
                                                 board_plan.known.pop(old_k, None)
                                             if blocked_orb:
                                                 orb_tries.clear()
+                                                orb_deferred.clear()
                                                 used[:] = [k for k in used if k not in ("LOOT_ORB", "FULL_ORB")]
                                             burst_actions_done += 1
                                             continue
@@ -4388,6 +4463,7 @@ def main():
                                         board_plan.known.pop(x,None)
                                         if blocked_orb:
                                             orb_tries.clear()
+                                            orb_deferred.clear()
                                             used[:] = [k for k in used if k not in ("LOOT_ORB","FULL_ORB")]
                                 continue
                 if resumed_stage==stage:
