@@ -13,6 +13,7 @@ from concurrent.futures import ProcessPoolExecutor
 import copy
 from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -510,7 +511,7 @@ def eval_commander(shared: Shared, games: int, *, hide_guide: bool = False):
     return out
 
 
-def train(args):
+def train(args, *, continuation=None):
     device = "cuda:0" if torch.cuda.is_available() and not args.cpu else "cpu"
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -597,6 +598,8 @@ def train(args):
             p.requires_grad_(False)
 
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, eps=1e-5)
+    offset = continuation.restore(out, opt, args) if continuation is not None else 0
+    decay_updates = continuation.decay_updates if continuation is not None else args.updates
     N, T = args.envs, args.steps
     opp_scale_range = parse_scale_range(getattr(args, "opponent_scale_range", "1.0,1.0"))
     low_hp_drill = max(0.0, min(1.0, float(getattr(args, "low_hp_drill", 0.0))))
@@ -624,7 +627,7 @@ def train(args):
 
     for upd in range(1, args.updates + 1):
         t0 = time.time()
-        frac = 1.0 - (upd - 1) / max(1, args.updates)
+        frac = 1.0 - (offset + upd - 1) / max(1, decay_updates)
         cur_lr = args.lr * max(0.20, frac)
         for pg_opt in opt.param_groups:
             pg_opt["lr"] = cur_lr
@@ -676,7 +679,7 @@ def train(args):
         model.train()
         idx = np.arange(T * N)
         ent_val, kl_val = 0.0, 0.0
-        vf_only = upd <= critic_warmup
+        vf_only = offset + upd <= critic_warmup
 
         for _ in range(args.epochs):
             np.random.shuffle(idx)
@@ -773,6 +776,10 @@ def train(args):
             (ROOT / "reports").mkdir(exist_ok=True)
             (ROOT / "reports" / "ppo_train_log.json").write_text(json.dumps(log, indent=1), encoding="utf-8")
 
+    if continuation is not None:
+        if not log or log[-1]["upd"] != args.updates or not math.isfinite(best_key[0]):
+            raise RuntimeError("Missing final PPO evaluation")
+        continuation.publish(out, opt, offset + args.updates)
     if out.exists():
         model = load_brain(out, device)
     return model, shared, device
