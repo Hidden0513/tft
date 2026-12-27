@@ -2281,7 +2281,8 @@ def _anchor_line(rows, w, height, top, scale=1.):
     return label, (x, top+y, x+width, top+y+height)
 
 
-def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=None, reference=None):
+def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=None, reference=None,
+                          retry_blank=False):
     """只讀原格標題列，不從說明、卡片圖示或鄰卡猜名稱。"""
     crop = augment_crop(frame, *card[:2])
     h, w = crop.shape[:2]
@@ -2289,11 +2290,18 @@ def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=Non
     tile = crop[top:round(band[1]*h)]
     if tile.shape[0] < 8 or not w:
         return "", None
-    original = _anchor_line(read_ocr(engine, tile), w, len(tile), top)
+    rows = read_ocr(engine, tile)
+    original = _anchor_line(rows, w, len(tile), top)
     label = original[0]
+    if expected and not label:
+        print(f"[海克斯標題] {'原幀' if reference is None else '新幀'} 預期={expected!r} "
+              f"標題帶={top}:{top+len(tile)} OCR框數={len(rows)} "
+              f"片段={[(str(s)[:20], round(float(p), 2)) for s, _, p in rows[:4]]}")
     # 原尺寸只讀出部分文字時，重讀整個標題。不可覆蓋已讀到的衝突等級或加號。
-    if (expected and label and label != expected and not re.search(r"[I+0-9]$", label)
-            and (expected.startswith(label) or expected.endswith(label))
+    partial = (label and label != expected and not re.search(r"[I+0-9]$", label)
+               and (expected.startswith(label) or expected.endswith(label)))
+    # 只補救完全沒有框的原幀。低信心、跨行或衝突框不得視為空白。
+    if (expected and (partial or (retry_blank and not rows and reference is None))
             and expires is not None and time.monotonic() < expires):
         if reference:
             x1, y1, x2, y2 = reference
@@ -2303,8 +2311,11 @@ def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=Non
             tile[:, x2+margin:] = 0
         large = cv2.resize(tile, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
         retry = _anchor_line(read_ocr(engine, large), w, len(tile), top, scale=2.)
+        print(f"[海克斯標題] 放大覆核 預期={expected!r} 首讀={label!r} 放大={retry[0]!r} 框={retry[1]}")
         if retry[0] == expected:
             return retry
+        if not rows and retry[0]:
+            return retry  # 已明讀到其他標題，交給呼叫端拒絕，不能改走像素重試。
     return original
 
 
@@ -2487,7 +2498,8 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires, *
         if expected and (not same or require_text or reason == "驗證期間換牌"):
             # 整列可能包含動畫。原圖及新幀均須重讀到決策原文，不做近似配對。
             if detail is None:
-                detail = augment_anchor_detail(before, card, band, engine, expected=expected, expires=expires)
+                detail = augment_anchor_detail(before, card, band, engine, expected=expected, expires=expires,
+                                               retry_blank=not require_text)
                 print(f"[海克斯標題] {stage} 原格={card[0]:.3f} 預期={expected!r} 原幀={detail[0]!r} 框={detail[1]}")
             if time.monotonic() >= expires:
                 return "畫面已過期"
@@ -2505,11 +2517,12 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires, *
                 print(f"[海克斯標題] {stage} 新幀名稱衝突={fresh!r}")
                 return "所選卡標題已變"
             radius = 2 * max(2, round(augment_crop(before, *card[:2]).shape[1] * .012))
-            same = (fresh == expected and fresh_box is not None
-                    and all(abs(a-b) <= radius for a, b in zip(text_box, fresh_box))
+            shift = max(abs(a-b) for a, b in zip(text_box, fresh_box)) if fresh_box is not None else None
+            same = (fresh == expected and shift is not None and shift <= radius
                     and same_augment_title(before, recent, card, band, sending=True, text_box=text_box))
             if not same:
-                print(f"[海克斯標題] {stage} 新幀={fresh!r} 框={fresh_box} 位移上限={radius}，未確認同位置筆畫")
+                print(f"[海克斯標題] {stage} 第{attempt+1}次 新幀={fresh!r} 框={fresh_box} "
+                      f"位移={shift} 上限={radius} 筆畫={'未比對' if shift is None or shift > radius else '不符'}")
         if not same or (require_text and not expected):
             reason = "所選卡標題不符"
             continue
@@ -2532,15 +2545,20 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires, *
                 reason = "重抽原格標題未讀到"
                 continue
         # OCR 也可能耗時，送出前再以新截圖確認相同標題仍在。
+        if time.monotonic() >= expires:
+            return "畫面已過期"
         final = capture()
         if time.monotonic() >= expires:
             return "畫面已過期"
         if final is None or final.shape != before.shape:
             return "視窗或控制狀態已變"
         if not same_augment_title(before, final, card, band, sending=True, text_box=text_box):
+            print(f"[海克斯標題] {stage} 第{attempt+1}次 末幀筆畫不符 預期={expected!r} 框={text_box}")
             reason = "驗證期間換牌"
             continue
-        if any(cv2.absdiff(recent[roi], final[roi]).mean() > 6 for roi in (stage_roi, shop_roi)):
+        stage_diff, shop_diff = (cv2.absdiff(recent[roi], final[roi]).mean() for roi in (stage_roi, shop_roi))
+        if stage_diff > 6 or shop_diff > 6:
+            print(f"[海克斯覆核] {stage} 第{attempt+1}次 末幀差異 回合={stage_diff:.2f} 商店={shop_diff:.2f} 上限=6")
             reason = "驗證期間回合或商店畫面變動"
             continue
         if text_box is not None:
@@ -4723,7 +4741,10 @@ def main():
                         time.sleep(.35)
                         if not stopped.is_set() and not interrupted.is_set() and client_bounds(hwnd)==region:
                             after = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
-                            if match_stage(after,ocr_engine)==stage:
+                            after_stage = match_stage(after,ocr_engine)
+                            if act_code == "AUGMENT" and after_stage != stage:
+                                print(f"[海克斯] 選擇後回合未確認 原={stage} 新={after_stage!r} 第{aug_idx+1}格")
+                            if after_stage == stage:
                                 if act_code=="AUGMENT":
                                     print(f"[海克斯] 選擇後商店恢復={shop_visible(after,ocr_engine)}")
                                 elif shop_visible(after,ocr_engine):

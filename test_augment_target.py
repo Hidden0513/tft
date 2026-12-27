@@ -259,6 +259,37 @@ class AugmentTargetTests(unittest.TestCase):
         self.ocr.return_value = []
         self.assertEqual(self.verify_name(self.animated(), self.before, self.before), "通過")
 
+    def test_blank_original_retry_requires_matching_live_title_and_strokes(self):
+        frame = self.animated()
+        large = [("戰鬥訓練II", self.box * 2, .96)]
+        self.ocr.side_effect = [[], large, self.ocr.return_value]
+        self.assertEqual(self.verify_name(frame, frame), "通過")
+        self.assertEqual(self.ocr.call_count, 3)
+        self.assertEqual(self.capture.call_count, 2)
+        self.ocr.side_effect = [[], large, [("戰鬥訓練III", self.box, .96)]]
+        self.assertEqual(self.verify_name(frame), "所選卡標題已變")
+
+    def test_blank_retry_cannot_override_conflicting_tier(self):
+        self.ocr.side_effect = [[], [("戰鬥訓練III", self.box * 2, .96)]]
+        self.assertEqual(self.verify_name(self.animated()), "所選卡標題不符")
+        self.assertEqual(self.capture.call_count, 1)
+
+    def test_rejected_boxes_are_not_a_blank_original(self):
+        self.ocr.side_effect = [[("戰鬥訓練III", self.box, .12)]]
+        self.assertEqual(self.verify_name(self.animated(), self.animated()), "所選卡標題不符")
+        self.ocr.assert_called_once()
+
+    def test_expired_blank_does_not_start_enlargement(self):
+        self.ocr.return_value = []
+        self.clock.monotonic.side_effect = [1, 25, 25]
+        self.assertEqual(self.verify_name(self.animated()), "畫面已過期")
+        self.ocr.assert_called_once()
+
+    def test_no_final_capture_when_validation_budget_has_expired(self):
+        self.clock.monotonic.side_effect = [1, 25]
+        self.assertEqual(self.verify_name(self.before), "畫面已過期")
+        self.capture.assert_called_once()
+
     def test_expiry_and_interruption_while_reading_anchor(self):
         recent = self.animated()
         self.assertEqual(self.verify_name(recent, None), "視窗或控制狀態已變")
