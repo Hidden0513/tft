@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pc_tft_fly_v3_yolo as agent
@@ -87,6 +87,79 @@ class RecoveryTests(unittest.TestCase):
                 s = queue.NormalSession("ranked")
                 self.assertIsNone(s.arm(page, buttons, self.bounds, 1))
                 self.assertEqual(s.state == "queued", header == "積分")
+
+    def test_replay_second_frame_uses_one_fresh_full_scan(self):
+        s = self.session
+        for t in (0, 1):
+            s.observe_progress("讀取中止", t)
+        page = "TFT 戰績"
+        first = {"再來一場": (2295, 1330)}
+        self.assertFalse(s.pending_replay(self.bounds, 2))
+        self.assertIsNone(s.arm(page, first, self.bounds, 3))
+        self.assertTrue(s.pending_replay(self.bounds, 3.3))
+        fresh = self.frame.copy()
+        fresh[0, 0] = 1
+        second = {"再來一場": (2295, 1329)}
+        scan = (["第8名", "再來一場"], second, True, 8)
+        with patch.object(agent, "_client_engine", return_value=None), \
+             patch.object(agent, "classify_client") as slow, \
+             patch.object(queue, "scan_screen", return_value=scan) as fast:
+            stage, page, buttons, rank = agent._isolated_client_scan(
+                fresh, "ranked", False, True, "cpu", s.pending_replay(self.bounds, 3.3))
+            slow.assert_not_called()
+            fast.assert_called_once()
+            self.assertIs(fast.call_args.args[0], fresh)
+        self.assertEqual((stage, page, rank), (None, "TFT 戰績", 8))
+        self.assertEqual(s.arm(page, buttons, self.bounds, 3.9), ("再來一場", 2295, 1329))
+        s.sent("再來一場", 4)
+        self.assertFalse(s.pending_replay(self.bounds, 4.1))
+        self.assertEqual(s.games, 1)
+
+    def test_zero_decisions_wait_for_rank_then_allow_fresh_recheck(self):
+        s = self.session
+        pop = MagicMock(gen=16, current_idx=3)
+        learner = agent.NormalSessionLearner(pop)
+        learner.begin(5, "1-1")
+        page = "TFT 戰績"
+        buttons = dict([self.replay])
+        self.assertIsNone(learner.report(8))
+        self.assertTrue(learner.awaiting_rank(page, 10))
+        self.assertFalse(s.pending_replay(self.bounds, 10))
+        s.observe_progress("讀取中止", 17)
+        self.assertIsNone(learner.report(8))
+        self.assertFalse(learner.awaiting_rank(page, 22))
+        self.assertFalse(learner.active)
+        self.assertIsNone(s.arm(page, buttons, self.bounds, 22))
+        self.assertTrue(s.pending_replay(self.bounds, 22.28))
+        self.assertEqual(s.arm(page, buttons, self.bounds, 23), ("再來一場", 2300, 1320))
+        pop.finish_episode_and_rotate.assert_not_called()
+
+    def test_replay_recheck_rejects_conflicts_duplicates_and_wrong_regions(self):
+        label = "再來一場"
+        for extra, xy in [(["一般對戰"], (2295, 1330)), (["取消"], (2295, 1330)),
+                          ([label], (2295, 1330)), (["接受"], (2295, 1330)), ([], (1280, 700))]:
+            scan = (["第8名", label] + extra, {label: xy}, True, 8)
+            with patch.object(queue, "scan_screen", return_value=scan):
+                self.assertEqual(queue.recheck_replay(self.frame, None, "ranked"),
+                                 (None, "重排未確認", {}, None))
+        with patch.object(queue, "scan_screen", return_value=([label], dict([self.replay]), True, None)):
+            self.assertFalse(queue.recheck_replay(self.frame, None, "ranked")[2])
+
+    def test_replay_recheck_cannot_reuse_older_or_interrupted_frame(self):
+        s = self.session
+        buttons = dict([self.replay])
+        self.assertIsNone(s.arm("TFT 戰績", buttons, self.bounds, 10))
+        self.assertFalse(s.pending_replay(dict(self.bounds, left=1), 11))
+        self.assertFalse(s.pending_replay(self.bounds, 15.1))
+        self.assertIsNone(s.arm("TFT 戰績", buttons, self.bounds, 15.1))
+        self.assertIsNone(s.arm("重排未確認", {}, self.bounds, 16))
+        self.assertFalse(s.pending_replay(self.bounds, 16.1))
+        self.assertIsNone(s.arm("TFT 戰績", buttons, self.bounds, 17))
+        self.assertIsNone(s.arm("TFT 戰績", {"再來一場": (2312, 1320)}, self.bounds, 18))
+        s.observe_progress("讀取中止", 18.1)
+        self.assertFalse(s.pending_replay(self.bounds, 18.2))
+        self.assertIsNone(s.arm("TFT 積分戰績", buttons, self.bounds, 19))
+        self.assertFalse(s.pending_replay(self.bounds, 19.1))
 
     def test_gray_result_without_previous_settlement(self):
         s = self.session

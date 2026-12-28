@@ -418,6 +418,25 @@ def _has_queue_timer(frame, engine):
     return float(score) >= .85 and bool(re.fullmatch(pattern, normalize(text)))
 
 
+def recheck_replay(frame, engine, queue_mode):
+    """一般戰績頁已由全畫面 OCR 命中，下一張新畫面只重跑該辨識器。"""
+    texts, buttons, result, rank = scan_screen(frame, engine, button_labels=OBSERVATION_BUTTONS)
+    ranked = queue_mode == "ranked"
+    bad_modes = ("一般", "雙人", "試煉") if ranked else ("積分", "雙人", "試煉")
+    conflicts = bad_modes + ("接受", "拒絕", "取消", "配對中", "開始配對", "購買", "付款", "離開")
+    mode = "積分" if ranked else "一般對"
+    h, w = frame.shape[:2]
+    labels = [t for t in texts if t in ("再來一場", "再玩一場")]
+    if (result and len(labels) == 1 and set(buttons) == set(labels)
+            and (rank or any(mode in t for t in texts))
+            and not any(word in t for t in texts for word in conflicts)):
+        x, y = buttons[labels[0]]
+        if .76*w <= x < w and .85*h <= y < h:
+            return None, "TFT 戰績", buttons, rank
+    # 換頁或結果有歧義時清掉第一幀，下一輪恢復完整流程。
+    return None, "重排未確認", {}, None
+
+
 def observe_lobby(frame, engine, *, queue_mode="normal", after_result=False):
     """獨立版首頁、模式卡片與配對大廳只供畫面辨識。"""
     h,w = frame.shape[:2]
@@ -573,6 +592,13 @@ class NormalSession:
 
     def probe_result(self):
         return self.state == "match" and not self.after_result and self.unknown_count >= 2
+
+    def pending_replay(self, bounds, now):
+        """只有已通過名次等待、同視窗的一般戰績第一幀才可走快速複讀。"""
+        return bool(self.last and bounds and self.last_result_at is not None
+                    and 0 <= now - self.last_result_at < 5 and now >= self.until
+                    and self.last[0] in (("TFT 戰績", "再來一場"), ("TFT 戰績", "再玩一場"))
+                    and self.last[3] == bounds)
 
     def _recovering(self):
         # 「開始」和「再來一場」也會進入 queued，只有已送出「接受」才可補接。

@@ -26,7 +26,7 @@ from ultralytics import YOLO
 
 from tft_auto_queue import AutoQueueManager, load_ocr_engine, normalize, observe_lobby, read_ocr, select_monitor
 from tft_carousel import carousel_visible, ring_units, intercept, tactician, contact, on_ring, should_stop_carousel
-from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match
+from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match, recheck_replay
 from tft_strategy import reserve as bank_reserve
 from tft_fly_learning import NormalSessionLearner, resting_pn
 from tft_flylock_ui import ReadoutMonitor, measured_activity
@@ -354,7 +354,7 @@ def handle_true_damage(before, stage, engine, used, choose, capture, click, guar
 
 
 def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False,
-                   reader=None, safe=None, probe=False, device="cpu"):
+                   reader=None, safe=None, probe=False, device="cpu", replay_check=False):
     region = client_bounds(hwnd)
     if region is None:
         return None
@@ -364,14 +364,14 @@ def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False
     if reader is None:
         result = classify_client(frame, engine, queue_mode, after_result, probe)
     else:
-        result = reader.observe(frame, queue_mode, after_result, probe, safe, device)
+        result = reader.observe(frame, queue_mode, after_result, probe, safe, device, replay_check)
         if result is None or not safe() or client_bounds(hwnd) != region:
             return None
     stage, page, buttons, rank = result
     if stage:
         return stage, frame, region, None
     print(f"[觀察] {page} 內容區 {region['width']}x{region['height']} 原點 ({region['left']}, {region['top']}) "
-          f"按鈕 {buttons} 名次 {rank} 時間={time.strftime('%H:%M:%S')} 補讀={probe}", flush=True)
+          f"按鈕 {buttons} 名次 {rank} 時間={time.strftime('%H:%M:%S')} 補讀={probe} 重排複讀={replay_check}", flush=True)
     return None, page, buttons, rank
 
 
@@ -413,7 +413,9 @@ def _client_engine(device):
     return engine if engine is not None else _augment_cpu_engine()
 
 
-def _isolated_client_scan(frame, queue_mode, after_result, probe, device):
+def _isolated_client_scan(frame, queue_mode, after_result, probe, device, replay_check=False):
+    if replay_check:
+        return recheck_replay(frame, _client_engine(device), queue_mode)
     return classify_client(frame, _client_engine(device), queue_mode, after_result, probe)
 
 
@@ -2517,11 +2519,11 @@ class AugmentReader:
         except TimeoutError:
             return "覆核OCR中止，重新觀察"
 
-    def observe(self, frame, mode, after_result, probe, safe, device="cpu"):
+    def observe(self, frame, mode, after_result, probe, safe, device="cpu", replay_check=False):
         start = time.monotonic()
         limit = 12. if self.pool is None else 6.
-        result = self._run(_isolated_client_scan, (frame, mode, after_result, probe, device),
-                           "回合與戰績辨識", safe, start+limit, limit)
+        result = self._run(_isolated_client_scan, (frame, mode, after_result, probe, device, replay_check),
+                           "重排複讀" if replay_check else "回合與戰績辨識", safe, start+limit, limit)
         age = time.monotonic()-start
         if result is None or age >= 5.:
             # 冷啟可留用已就緒的引擎，但不能用舊畫面按鍵或回報名次。
@@ -3198,6 +3200,7 @@ def main():
                                                  after_result=bool(session and session.after_result),
                                                  reader=augment_reader if session else None,
                                                  safe=scan_safe, probe=bool(session and session.probe_result()),
+                                                 replay_check=bool(session and session.pending_replay(bounds, observed_at)),
                                                  device=args.device)
                     if observation is None:
                         if not session:
