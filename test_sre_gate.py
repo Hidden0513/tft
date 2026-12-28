@@ -49,6 +49,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.git("log", "-1", "--format=%s").strip(), "base")
 
     def test_weight_opt_in_and_literal_paths(self):
+        self.assertTrue(gate.is_weight("models/unlocks/Taliyah.npy"))
         model = "commander_best.json"
         (self.root / model).write_text("{}", encoding="utf8")
         self.git("add", model)

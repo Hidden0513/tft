@@ -3,4 +3,6 @@
 *.ps1 text eol=crlf
 *.pt binary
 *.npz binary
+*.npy binary
+models/items/rankings.json text eol=lf
 *.png binary

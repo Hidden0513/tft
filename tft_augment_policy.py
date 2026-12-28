@@ -1,4 +1,4 @@
-"""Offline-only state-conditioned augment and follow-up plan ranking."""
+"""Augment and follow-up plan ranking, with read-only live estimates."""
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
@@ -227,6 +227,26 @@ def decide(pos, titles, *, held=False):
     plans = [p for card in cards for p in pos.choices(card,held)]
     values = predict([pos.features(p,held) for p in plans])
     return plans[int(np.argmax(values))]
+
+def passive_estimate(state, cat, titles, stage, hp, gold, opponent):
+    """Rank verified titles without assuming any follow-up purchases, sales or moves.
+
+    OCR provides approximate stars/items. Never send this estimate as input.
+    """
+    cards = [canonical(t) for t in titles]
+    if not cards or None in cards or not state.board:
+        return None
+    def units(roster):
+        return [[u.name, u.star, u.items] for u in roster]
+    pos = Position(dict(board=units(state.board), bench=units(state.bench), shop=[],
+                        core=state.core_targets, bought=[], sells=0, actions=0,
+                        streak=state.streak, stage=stage, hp=hp, gold=gold, level=state.level,
+                        xp=state.xp, opponent=opponent), cat)
+    if not pos.valid:
+        return None
+    values = predict([pos.features(Plan(c, front=pos.front), False) for c in cards])
+    return cards[int(np.argmax(values))] if np.isfinite(values).all() else None
+
 
 def defer_purchase(pos,slot):
     if not pos.valid:

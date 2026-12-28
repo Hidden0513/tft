@@ -1,4 +1,4 @@
-"""Independent 24576 equipment policy. Install once with --init, outside a game."""
+"""Independent 24576 equipment policy with a bundled, verified teacher."""
 from __future__ import annotations
 
 import argparse
@@ -7,7 +7,6 @@ import io
 import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 
 import numpy as np
@@ -16,7 +15,7 @@ from tft_strategy import clean
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / "fly_population_choko/equipment_24576/student.bin"
-REV = "eb10ebdf7375a3d367527a4b6c449a512fc7b863"
+TEACHER = ROOT / "models/items/rankings.json"
 EXPORT = "1e544667349077a2810f1e403c7e0d4e0a693d9c61e8dff4094e06933de28b4f"
 SOURCE = "be1b8646117132b3837eeb933c819824f1145d0f180d45a4aff5ec2a98c162c9"
 SCHEMA = "equipment-24576-v1"
@@ -125,8 +124,7 @@ def _save(path, state, original=None):
 
 def initialize(path=STATE):
     _check_source()
-    blob = subprocess.check_output(["git", "show", f"{REV}:models/items/rankings.json"], cwd=ROOT)
-    state = initial_state(blob)
+    state = initial_state(TEACHER.read_bytes())
     _save(path, state)
     return EquipmentPolicy(path)
 
@@ -134,10 +132,12 @@ def initialize(path=STATE):
 class EquipmentPolicy:
     """One match per instance. No writes before a clean, confirmed settlement."""
 
-    def __init__(self, path, rng=None):
+    def __init__(self, path, rng=None, *, inference_only=False):
         _check_source()
         self.path = path
-        self.original = path.read_bytes()
+        self.inference_only = inference_only
+        self.original = (_encode(initial_state(TEACHER.read_bytes()))
+                         if inference_only and not path.exists() else path.read_bytes())
         self.state = s = _decode(self.original)
         self.rows = {tuple(row): i for i, row in enumerate(s["rows"])}
         self.defaults = {key: i for (key, _), i in self.rows.items() if s["defaults"][i]}
@@ -199,7 +199,7 @@ class EquipmentPolicy:
             logits = (1 - self.alpha) * logits + self.alpha * s["teacher"][rows, items]
         probs = np.exp(logits - logits.max())
         probs /= probs.sum()
-        pick = int(self.rng.choice(len(probs), p=probs))
+        pick = int(np.argmax(probs) if self.inference_only else self.rng.choice(len(probs), p=probs))
         plan, name, _, item, _ = options[pick]
         self.pending = dict(signature=signature, plan=plan, name=name, item=item, first=None,
                             sample=(rows, items, features, probs, pick))
@@ -229,7 +229,7 @@ class EquipmentPolicy:
             print(f"[配裝學習] 雙件覆核通過 {name} {result}，本場樣本={len(self.confirmed)}")
 
     def finish(self, rank, ppo_loss):
-        if self.closed:
+        if self.closed or self.inference_only:
             return False
         self.closed = True
         from tft_auto_queue import RANK_REWARDS
@@ -256,12 +256,15 @@ class EquipmentPolicy:
 
 
 def begin_match(bridge, ranked, mid_attach, path=STATE):
-    if (not ranked or mid_attach or bridge is None or not bridge.autonomous
+    if (mid_attach or bridge is None or not bridge.autonomous
             or bridge.active_brain != "ppo" or bridge.ppo_brain.total_neurons != 24576
             or bridge.ppo_learner is None):
         return None
     try:
-        policy = EquipmentPolicy(path)
+        if ranked and not path.exists():
+            policy = initialize(path)
+        else:
+            policy = EquipmentPolicy(path, inference_only=not ranked)
         print(f"[配裝學習] 24576 已載入 場數={policy.state['games']} 教師={policy.alpha:.3f}")
         return policy
     except Exception as exc:

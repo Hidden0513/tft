@@ -2,7 +2,7 @@
 
 Training labels come from UnlockTracker on simulated post-move states. No
 policy, optimizer, reward, observations or mask in the production PPO are
-updated. The learned heads are local only. No demonstration actions.
+updated. The release bundles four one-step heads. No demonstration actions.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from torch import nn
 
 from tft_evaluator import UnitState
 from tft_ppo_env import A_END, A_REROLL, A_SWAP, MAX_BOARD, STAGES, Shared, TFTEnv
-from tft_unlocks import UnlockTracker, metadata
+from tft_unlocks import EXCLUDES, UnlockTracker, metadata
 
 TARGETS = ("Seraphine", "AkaliKDA", "Mordekaiser", "Smeech")
 
@@ -244,7 +244,9 @@ def score_actions(predictor,env):
 
 class UnlockObserver:
     """Local inference for offline PPO episodes. Observe only, never call step."""
-    def __init__(self, directory):
+    def __init__(self, directory=None):
+        if directory is None:
+            directory = Path(__file__).resolve().parent / "models/unlocks"
         self.heads = {}
         for key in TARGETS:
             head = load_head(Path(directory)/(key+".pt"))
@@ -257,7 +259,8 @@ class UnlockObserver:
             return {}
         hits = {}
         for key, predictor in self.heads.items():
-            if key in env.unlocks.opened:
+            if (key in env.unlocks.opened or EXCLUDES.get(key) in env.unlocks.opened
+                    or (env.unlocks.conflict and key in EXCLUDES)):
                 continue
             if key != "Seraphine" and env._board_slots() != env.level:
                 continue  # Auto-fill would also change the board.

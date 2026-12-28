@@ -1,5 +1,4 @@
 from pathlib import Path
-import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -15,10 +14,6 @@ from tft_strategy import clean
 class TestEquipmentLearning(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Full-history checkouts exercise the actual pinned export, never the live student.
-        if subprocess.run(["git", "cat-file", "-e", f"{eq.REV}:models/items/rankings.json"],
-                          cwd=eq.ROOT, capture_output=True).returncode:
-            raise unittest.SkipTest("Historical export unavailable in shallow checkout")
         with tempfile.TemporaryDirectory() as folder:
             cls.base = eq.initialize(Path(folder) / "test.bin").original
 
@@ -71,12 +66,20 @@ class TestEquipmentLearning(unittest.TestCase):
             eq.initialize(self.path)
         self.assertEqual(self.path.read_bytes(), self.base)
 
-    def test_isolated_ranked_full_matches_only(self):
+    def test_only_ranked_full_matches_update_the_student(self):
         bridge = SimpleNamespace(autonomous=True, active_brain="ppo",
                                  ppo_brain=SimpleNamespace(total_neurons=24576), ppo_learner=object())
         self.assertIsNotNone(eq.begin_match(bridge, True, False, self.path))
         self.assertIsNone(eq.begin_match(bridge, True, True, self.path))
-        self.assertIsNone(eq.begin_match(bridge, False, False, self.path))
+        for path in (self.path, self.path.with_name("new.bin")):
+            normal = eq.begin_match(bridge, False, False, path)
+            self.assertTrue(normal.inference_only)
+            normal.confirmed.append(None)
+            self.assertFalse(normal.finish(1, .5))
+        self.assertFalse(path.exists())
+        self.assertEqual(self.path.read_bytes(), self.base)
+        self.assertFalse(eq.begin_match(bridge, True, False, path).inference_only)
+        self.assertTrue(path.exists())
         bridge.ppo_brain.total_neurons = 8192
         self.assertIsNone(eq.begin_match(bridge, True, False, self.path))
         bridge.ppo_brain.total_neurons = 24576

@@ -1,0 +1,55 @@
+{
+  "patch": "19.2",
+  "source_updated": "2026-12-21T05:21:01+00:00",
+  "source_sha256": "be1b8646117132b3837eeb933c819824f1145d0f180d45a4aff5ec2a98c162c9",
+  "device": "NVIDIA GeForce RTX 4070 Ti",
+  "seed": 192,
+  "epochs": 90,
+  "samples": 672,
+  "compositions": 124,
+  "champions": 94,
+  "supported": 89,
+  "items": 36,
+  "holdout_carriers": [
+    "Aurora",
+    "Graves",
+    "Kayn",
+    "MissFortune",
+    "Qiyana",
+    "Seraphine",
+    "Smeech",
+    "Vi",
+    "Xayah",
+    "Zoe"
+  ],
+  "validation_rows": 132,
+  "train_rows": 540,
+  "validation": {
+    "ndcg3": 0.7719,
+    "hit3": 0.7045
+  },
+  "global_baseline": {
+    "ndcg3": 0.3103,
+    "hit3": 0.2727
+  },
+  "unit_role_baseline": {
+    "ndcg3": 0.7633,
+    "hit3": 0.697
+  },
+  "network": {
+    "ndcg3": 0.7736,
+    "hit3": 0.7045
+  },
+  "model_share": 0.65,
+  "final_loss": 1.894584,
+  "unsupported": [
+    "法洛士",
+    "卡蜜兒",
+    "睿娜妲．格萊斯克",
+    "煞蜜拉",
+    "索娜"
+  ],
+  "backfilled": [
+    "銳空"
+  ]
+}

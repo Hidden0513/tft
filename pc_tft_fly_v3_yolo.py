@@ -3083,7 +3083,7 @@ def main():
             else None
         )
         if think_payload is not None and getattr(live_bridge, "unlocks", None) is not None:
-            think_payload = dict(think_payload, unlocks=live_bridge.unlocks.summary())
+            think_payload = dict(think_payload, unlocks=live_bridge.training_summary())
         activity = (getattr(pop.active_fly,"last_activity",None) if len(neural_24)==24
                     else meter.measurement if meter else None)
         if activity:
@@ -4682,6 +4682,8 @@ def main():
                     card_texts = [(title, full) for title, full, _ in readings]
                     labels = [title for title, _ in card_texts]
                     log_augment_titles(stage, labels, known)
+                    if live_bridge is not None:
+                        live_bridge.observe_augments(labels, stage, hp, gold)
                     rerolled_set = {i for i in range(len(cards)) if f"AUG_REROLL_{i}" in used}
                     active_traits = []
                     for _ch in board_plan.roles.values():

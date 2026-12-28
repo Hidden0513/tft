@@ -1101,6 +1101,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span id="urg-pct" class="route-pct">8%</span>
         </div>
         <div id="think-reason" class="think-reason">待命推演中</div>
+        <div id="unlock-status" style="color: var(--amber)" hidden></div>
       </div>
     </section>
 
@@ -1312,6 +1313,13 @@ async function pollState() {
     urgPctEl.style.color = urgFill.style.background;
 
     const reasonEl = document.getElementById("think-reason");
+    const unlockEl = document.getElementById("unlock-status");
+    const u = th.unlocks;
+    unlockEl.hidden = !u?.thresholds;
+    if (u?.thresholds) {
+      const stats = `解鎖推定 ${u.predicted.length}/${u.thresholds} · 商店複核 ${u.shop_seen_twice.length} · 單步 ${u.single} / 多回合 ${u.multi}`;
+      unlockEl.textContent = [stats, ...u.hints, u.augment].filter(Boolean).join(" ｜ ");
+    }
     reasonEl.textContent = th.reason || "待命推演中";
     reasonEl.style.borderLeftColor = th.deliberating ? "#2dd4bf" : "#fbbf24";
 
@@ -1967,6 +1975,7 @@ class FlylockHandler(BaseHTTPRequestHandler):
                         "pivots": int(th.get("pivots", 0)),
                         "reason": str(th.get("reason", "")),
                         "deliberating": bool(th.get("deliberating", False)),
+                        "unlocks": th.get("unlocks") if isinstance(th.get("unlocks"), dict) else None,
                     }
                 prev_act = LIVE_STATE.get("action", "WAIT")
                 prev_neural = LIVE_STATE.get("neural", [])

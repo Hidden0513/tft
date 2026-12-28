@@ -238,9 +238,19 @@ class LiveCommanderBridge:
         )
         self.last_think_summary: dict = self.think_engine.build_ui_summary()
         self.unlocks = None
+        self.unlock_models = None
+        self.unlock_hints = []
+        self.augment_hint = ""
+        self.last_prep = None
         if self.active_brain == "ppo" and self.ppo_brain.total_neurons == 24576:
             from tft_unlocks import UnlockTracker
             self.unlocks = UnlockTracker(self.catalog)
+            try:
+                from tft_unlock_models import UnlockModels
+                self.unlock_models = UnlockModels()
+                print("[解鎖學習] 已驗證 32 個門檻、4 個單步及 8 個多回合模型")
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                print(f"[解鎖學習] 僅保留門檻追蹤 {exc}")
         self.position_model = {}
         if self.think_mode and self.think_engine.power_search:
             try:
@@ -349,6 +359,9 @@ class LiveCommanderBridge:
             self.ppo_learner.restore_snapshot()
 
     def reset_match(self) -> None:
+        self.unlock_hints = []
+        self.augment_hint = ""
+        self.last_prep = None
         if getattr(self, "unlocks", None) is not None:
             self.unlocks = type(self.unlocks)(self.catalog)
         if self.active_brain == "ppo" and self.ppo_learner is not None:
@@ -382,6 +395,8 @@ class LiveCommanderBridge:
 
     def on_stage_change(self, stage: str, hp: Optional[int]) -> None:
         if stage and stage != self.last_stage:
+            self.unlock_hints = []
+            self.augment_hint = ""
             if getattr(self, "unlocks", None) is not None:
                 self.unlocks.stage_transition(self.last_stage, stage, hp)
             if (
@@ -1103,6 +1118,31 @@ class LiveCommanderBridge:
             return board_plan.equip(frame, board, strict=bool(board_plan.observed_stage))
         return None
 
+    def training_summary(self):
+        models = self.unlock_models
+        return dict(self.unlocks.summary(), thresholds=len(self.unlocks.model),
+                    single=len(models.single.heads) if models else 0,
+                    multi=len(models.multi) if models else 0,
+                    hints=self.unlock_hints, augment=self.augment_hint)
+
+    def observe_augments(self, titles, stage, hp, gold):
+        """Read-only estimate using the most recent roster and the simulator's power curve."""
+        self.augment_hint = ""
+        if self.unlocks is None or not self.last_prep or not titles:
+            return
+        state = self.last_prep
+        idx = stage_to_index(stage)[0]
+        if idx - stage_to_index(state.stage)[0] not in (0, 1) or hp is None or gold is None:
+            return
+        try:
+            from tft_augment_policy import passive_estimate
+            card = passive_estimate(state, self.catalog, titles, stage, hp, gold,
+                                    float(self.ppo_shared.base_curve[idx]))
+            if card:
+                self.augment_hint = "海克斯估計 " + card
+        except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
+            print(f"[海克斯模型] 跳過估計 {exc}")
+
     def observe_unlocks(self, state, shop_names, level, equipment=None):
         """Telemetry only. Never filter the real shop or change the policy."""
         tracker = getattr(self, "unlocks", None)
@@ -1169,6 +1209,12 @@ class LiveCommanderBridge:
         live_xp = int(getattr(self, "live_xp", 0))
         if live_xp > 0 and state.xp == 0:
             state = replace(state, xp=live_xp)
+        self.unlock_hints = []
+        if in_prep and getattr(self, "unlocks", None) is not None:
+            self.last_prep = state if level == state.level else None
+            if self.unlock_models and self.last_prep:
+                self.unlock_hints = self.unlock_models.live(
+                    state, self.unlocks, self.ppo_shared, used.count("D_REROLL"), gold_known=gold is not None)
         if self.think_mode and not in_prep:
             vec_bg, _ = self.deliberate_background(gold=gold, hp=hp, stage=stage)
             wait_c = ActionCandidate(kind="WAIT", score=0.0, delta=0.0, note="combat_deliberate")

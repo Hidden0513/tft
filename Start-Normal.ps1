@@ -1,4 +1,4 @@
-param([switch]$CheckOnly, [string]$Python)
+param([switch]$CheckOnly, [string]$Python, [switch]$Guided)
 $ErrorActionPreference = 'Stop'
 $clients = @(Get-Process -Name 'TFTClient-Win64-Shipping' -ErrorAction SilentlyContinue |
     Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle.Trim() -eq 'TFT' })
@@ -65,5 +65,6 @@ function Start-TftWorker([string]$ScriptFile,[string]$Options) {
     Start-Process -FilePath $python -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru -ArgumentList "-X utf8 -u $ScriptFile.py --device cuda $Options" -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err.log"
 }
 if (-not $displays.Count) { Start-TftWorker 'tft_flylock_ui' '--no-yolo' }
-Start-TftWorker 'pc_tft_fly_v3_yolo' "--normal-session $handle"
+$brain = if ($Guided) { '--brain ppo' } else { '--brain ppo --autonomous' }
+Start-TftWorker 'pc_tft_fly_v3_yolo' "--normal-session $handle $brain"
 Write-Output 'Keep TFT in the foreground. F6 stops control. F9 exits. Dashboard http://127.0.0.1:8765/'

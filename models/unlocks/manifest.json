@@ -1,0 +1,357 @@
+{
+  "version": 1,
+  "one_step": {
+    "Seraphine": "d5cc2ce4aa3316f2a29bec342464519415cc425c8e531d890b1716c8dfcee650",
+    "AkaliKDA": "c632cae7eea8300c5cd0802acb60ffe5d04d143fd9928cb98066f5fdd23a82d8",
+    "Mordekaiser": "724681970268682d99c9d8be76fc628c0e21fb5559a992e75c5bda202bbfd039",
+    "Smeech": "2075b2f01a569f33c45b59c868677be627b55e93eee801324a869a1bc7794725"
+  },
+  "multi": {
+    "Seraphine": {
+      "name": "瑟菈紛",
+      "sha256": "0dbcee753e95f9dcfb23d7811457a6863ba38daf258e2f34d133266612e2a8e7",
+      "metrics": {
+        "prior": 0,
+        "random": 83,
+        "trained": 192
+      },
+      "multi": 192,
+      "seed": 202601000,
+      "train": 960,
+      "actions": 2413,
+      "transfer_total": 128,
+      "transfer": 17
+    },
+    "AkaliKDA": {
+      "name": "阿卡莉（K/DA）",
+      "sha256": "6a64c7a7c91f4ad0af34e4c5cfe233eb2bbf7646b93c112586d5362767f0bf00",
+      "metrics": {
+        "prior": 52,
+        "random": 42,
+        "trained": 65
+      },
+      "multi": 13,
+      "seed": 202701000,
+      "train": 960,
+      "actions": 3296,
+      "transfer_total": 255,
+      "transfer": 0
+    },
+    "Mordekaiser": {
+      "name": "魔鬥凱薩",
+      "sha256": "7c25a8e6ff92cd68e94d3579de9c06339797fb23f84eaf323c16956036224627",
+      "metrics": {
+        "prior": 136,
+        "random": 109,
+        "trained": 145
+      },
+      "multi": 9,
+      "seed": 202801000,
+      "train": 960,
+      "actions": 2098,
+      "transfer_total": 255,
+      "transfer": 0
+    },
+    "Smeech": {
+      "name": "斯米奇",
+      "sha256": "d2cb37c34b8367dc24169596d4420ed00b425edd4e569ab80ec27c8b899d66e5",
+      "metrics": {
+        "prior": 19,
+        "random": 4,
+        "trained": 32
+      },
+      "multi": 13,
+      "seed": 202901000,
+      "train": 2160,
+      "actions": 7901,
+      "transfer_total": 255,
+      "transfer": 0
+    },
+    "Teemo": {
+      "name": "提摩",
+      "sha256": "911b8c03cd4c3f705aede3dbe7c0197a371b6dd6bf09bd42e5064608db466a78",
+      "metrics": {
+        "prior": 120,
+        "random": 173,
+        "trained": 192
+      },
+      "multi": 192,
+      "seed": 203001000,
+      "train": 960,
+      "actions": 9266,
+      "transfer_total": 255,
+      "transfer": 0
+    },
+    "AkaliTrueDamage": {
+      "name": "阿卡莉（True Damage）",
+      "sha256": "ac8efb18fe7b608e31d5733f32398a95518abf1adfa7f3944a519333dabd6061",
+      "metrics": {
+        "prior": 97,
+        "random": 99,
+        "trained": 100
+      },
+      "multi": 100,
+      "seed": 206101000,
+      "train": 960,
+      "actions": 11158,
+      "transfer_total": 255,
+      "transfer": 1
+    },
+    "BaronNashor": {
+      "name": "巴龍納什",
+      "sha256": "b8a7191cadc36136b3d58c296bfef350d50e94b63e6891d30f561fd7a96f493d",
+      "metrics": {
+        "prior": 0,
+        "random": 42,
+        "trained": 127
+      },
+      "multi": 127,
+      "seed": 203201000,
+      "train": 960,
+      "actions": 19904,
+      "transfer_total": 255,
+      "transfer": 19
+    },
+    "Taliyah": {
+      "name": "塔莉雅",
+      "sha256": "8e97c78a3a6207f37f3413458d74a8caf63b06eba2f33a219aaf482fd7cf81e6",
+      "metrics": {
+        "prior": 2,
+        "random": 3,
+        "trained": 176
+      },
+      "multi": 159,
+      "seed": 206301000,
+      "train": 960,
+      "actions": 3991,
+      "transfer_total": 255,
+      "transfer": 1
+    }
+  },
+  "frontiers": {
+    "Kobuko": [
+      [
+        1,
+        2,
+        1
+      ]
+    ],
+    "Ashe": [
+      [
+        1,
+        2,
+        0
+      ]
+    ],
+    "Lulu": [
+      [
+        1,
+        10,
+        0
+      ]
+    ],
+    "Samira": [
+      [
+        1,
+        2,
+        0
+      ]
+    ],
+    "Seraphine": [
+      [
+        1,
+        4,
+        0
+      ]
+    ],
+    "Tristana": [
+      [
+        1,
+        5,
+        0
+      ]
+    ],
+    "Evelynn": [
+      [
+        1,
+        3,
+        0
+      ]
+    ],
+    "Tibbers": [
+      [
+        1,
+        2,
+        1
+      ]
+    ],
+    "Alistar": [
+      [
+        7,
+        1,
+        0
+      ]
+    ],
+    "Alune": [
+      [
+        7,
+        4,
+        0
+      ]
+    ],
+    "Jinx": [
+      [
+        7,
+        3,
+        0
+      ]
+    ],
+    "Kayle": [
+      [
+        7,
+        4,
+        0
+      ]
+    ],
+    "Thresh": [
+      [
+        1,
+        275,
+        0
+      ]
+    ],
+    "Vayne": [
+      [
+        7,
+        5,
+        0
+      ]
+    ],
+    "Wukong": [
+      [
+        1,
+        25000,
+        0
+      ]
+    ],
+    "Yasuo": [
+      [
+        7,
+        6,
+        0
+      ]
+    ],
+    "Zac": [
+      [
+        7,
+        5,
+        0
+      ]
+    ],
+    "AkaliKDA": [
+      [
+        1,
+        12,
+        0
+      ]
+    ],
+    "AkaliTrueDamage": [
+      [
+        1,
+        320,
+        0
+      ]
+    ],
+    "Aphelios": [
+      [
+        1,
+        2,
+        0
+      ]
+    ],
+    "Gwen": [
+      [
+        1,
+        250,
+        0
+      ]
+    ],
+    "Janna": [
+      [
+        1,
+        25,
+        0
+      ]
+    ],
+    "LeeSin": [
+      [
+        1,
+        40,
+        0
+      ]
+    ],
+    "Mordekaiser": [
+      [
+        1,
+        9,
+        0
+      ]
+    ],
+    "Pyke": [
+      [
+        7,
+        85,
+        0
+      ]
+    ],
+    "Taliyah": [
+      [
+        1,
+        5,
+        0
+      ]
+    ],
+    "Teemo": [
+      [
+        1,
+        900,
+        0
+      ]
+    ],
+    "Vladimir": [
+      [
+        8,
+        1,
+        0
+      ]
+    ],
+    "BaronNashor": [
+      [
+        1,
+        5,
+        60000
+      ]
+    ],
+    "Rakan": [
+      [
+        8,
+        4,
+        3
+      ]
+    ],
+    "Smeech": [
+      [
+        9,
+        9,
+        0
+      ]
+    ],
+    "Sona": [
+      [
+        10,
+        20,
+        0
+      ]
+    ]
+  }
+}

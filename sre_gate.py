@@ -16,7 +16,7 @@ PY = sys.executable
 def is_weight(path: str) -> bool:
     file = Path(path)
     return file.name.lower() == "commander_best.json" or file.suffix.lower() in {
-        ".npz", ".pt", ".pth", ".onnx", ".safetensors", ".ckpt",
+        ".npz", ".npy", ".pt", ".pth", ".onnx", ".safetensors", ".ckpt",
     }
 
 
