@@ -1141,6 +1141,15 @@ def read_stage_hud(frame, engine, hp, shop_open):
     return parse_shop_and_hud(frame, engine, hp, None, read_shop=shop_open)
 
 
+def read_burst_hud(frame, engine, stage, hp):
+    """連發後的下一次讀取必須同回合且商店仍開啟。逾時不回傳部分資料。"""
+    try:
+        if match_stage(frame, engine) == stage and shop_visible(frame, engine):
+            return parse_shop_and_hud(frame, engine, hp, None)
+    except MatchFrameExpired:
+        return None
+
+
 def shop_round_box(frame, roi, stage, engine):
     """原尺寸補讀。回合可能拆成「1」與「-4」，只合併緊鄰且同列的完整讀值。"""
     parts = []
@@ -2362,8 +2371,21 @@ def _anchor_line(rows, w, height, top, scale=1.):
     return label, (x, top+y, x+width, top+y+height)
 
 
+def _retry_title_glyph(label, expected, known_titles):
+    """一字差只觸發同格放大，不能用字典自動替換讀值。"""
+    if (len(label) < 4 or len(label) != len(expected)
+            or not re.fullmatch(r"[一-鿿]+", label + expected)
+            or sum(x != y for x, y in zip(label, expected)) != 1):
+        return False
+    names = {_anchor_text(t) for t in known_titles if isinstance(t, str)}
+    if label in names or expected not in names:
+        return False
+    return not any(t != expected and len(t) == len(label)
+                   and sum(x != y for x, y in zip(label, t)) == 1 for t in names)
+
+
 def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=None, reference=None,
-                          retry_blank=False):
+                          retry_blank=False, known_titles=()):
     """只讀原格標題列，不從說明、卡片圖示或鄰卡猜名稱。"""
     crop = augment_crop(frame, *card[:2])
     h, w = crop.shape[:2]
@@ -2382,7 +2404,8 @@ def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=Non
     partial = (label and label != expected and not re.search(r"[I+0-9]$", label)
                and (expected.startswith(label) or expected.endswith(label)))
     # 只補救完全沒有框的原幀。低信心、跨行或衝突框不得視為空白。
-    if (expected and (partial or (retry_blank and not rows and reference is None))
+    glyph_retry = _retry_title_glyph(label, expected, known_titles)
+    if (expected and (partial or glyph_retry or (retry_blank and not rows and reference is None))
             and expires is not None and time.monotonic() < expires):
         if reference:
             x1, y1, x2, y2 = reference
@@ -2394,6 +2417,9 @@ def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=Non
         retry = _anchor_line(read_ocr(engine, large), w, len(tile), top, scale=2.)
         print(f"[海克斯標題] 放大覆核 預期={expected!r} 首讀={label!r} 放大={retry[0]!r} 框={retry[1]}")
         if retry[0] == expected:
+            if glyph_retry and (not original[1] or not retry[1] or
+                                max(abs(a-b) for a,b in zip(original[1], retry[1])) > max(4, round(.024*w))):
+                return original
             return retry
         if not rows and retry[0]:
             return retry  # 已明讀到其他標題，交給呼叫端拒絕，不能改走像素重試。
@@ -2546,6 +2572,20 @@ class AugmentReader:
         return self._run(_read_isolated_card, (crop, rows, known, original, label),
                          label, safe, deadline, 8.)
 
+    def augment_sheet_engine(self, stage, kind, safe, deadline):
+        """首讀與全格補讀同樣在子程序執行，不能把逾時當成空白候選。"""
+        def engine(sheet):
+            start = time.monotonic()
+            label = f"{stage} {kind} {sheet.shape[1]}x{sheet.shape[0]}"
+            rows = self._run(_read_isolated_ocr, (sheet,), label, safe, deadline, 8.)
+            now = time.monotonic()
+            if rows is None or now >= deadline or not safe():
+                raise MatchFrameExpired
+            print(f"[海克斯] {label} 框數={len(rows)} 耗時={now-start:.2f}s "
+                  f"剩餘={deadline-now:.2f}s", flush=True)
+            return [(box, text, score) for text, box, score in rows], None
+        return engine
+
     def match_engine(self, stage, device, safe, deadline):
         """沿用回合辨識子程序，只傳送裁切。保留 RapidOCR 的文字框與分數。"""
         def engine(tile):
@@ -2661,7 +2701,7 @@ def retry_augment_text(cache, frame, stage, cards):
 
 
 def verify_augment_target(before, card, band, stage, engine, capture, expires, *,
-                          reroll_band=None, expected_title="", require_text=False):
+                          reroll_band=None, expected_title="", require_text=False, known_titles=()):
     """僅重看畫面，不能以等待時間取代卡片身分。回傳原因供送出紀錄使用。"""
     if not stage:
         return "缺少原始回合"
@@ -2695,7 +2735,7 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires, *
             # 整列可能包含動畫。原圖及新幀均須重讀到決策原文，不做近似配對。
             if detail is None:
                 detail = augment_anchor_detail(before, card, band, engine, expected=expected, expires=expires,
-                                               retry_blank=not require_text)
+                                               retry_blank=not require_text, known_titles=known_titles)
                 print(f"[海克斯標題] {stage} 原格={card[0]:.3f} 預期={expected!r} 原幀={detail[0]!r} 框={detail[1]}")
             if time.monotonic() >= expires:
                 return "畫面已過期"
@@ -2706,7 +2746,7 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires, *
             if original != expected or text_box is None:
                 return "所選卡標題不符"
             fresh, fresh_box = augment_anchor_detail(recent, card, band, engine, expected=expected,
-                                                    expires=expires, reference=text_box)
+                                                    expires=expires, reference=text_box, known_titles=known_titles)
             if time.monotonic() >= expires:
                 return "畫面已過期"
             if fresh and fresh != expected:
@@ -4481,7 +4521,12 @@ def main():
                     readings = retry_augment_text(previous_augment, frame, stage, cards)
                     reused_text = readings is not None
                     if not reused_text:
-                        aug_rows = scan_augment_cards(frame, cards, ocr_engine)
+                        try:
+                            sheet_engine = augment_reader.augment_sheet_engine(
+                                stage, "首讀", augment_safe, augment_deadline)
+                            aug_rows = scan_augment_cards(frame, cards, sheet_engine)
+                        except MatchFrameExpired:
+                            continue
                         if not augment_safe():
                             print("[海克斯] 首讀後控制狀態或期限已變，重新觀察")
                             continue
@@ -4504,7 +4549,12 @@ def main():
                         if readings is None:
                             continue
                         if not any(t for t, _, _ in readings):
-                            readings = recover_augment_titles(frame, cards, readings, ocr_engine)
+                            try:
+                                title_engine = augment_reader.augment_sheet_engine(
+                                    stage, "全格補讀", augment_safe, augment_deadline)
+                                readings = recover_augment_titles(frame, cards, readings, title_engine)
+                            except MatchFrameExpired:
+                                continue
                             if not readings:
                                 log_augment_titles(stage, [""] * len(cards), known)
                                 print(f"[海克斯] {stage} 全格缺標題，補讀未確認，重新觀察")
@@ -4549,7 +4599,7 @@ def main():
                         reason = augment_reader.verify(
                             frame, selected_card, title_band, stage, capture_augment, augment_safe,
                             augment_deadline, reroll_band=hint, expected_title=labels[aug_idx],
-                            require_text=recovered_titles)
+                            require_text=recovered_titles, known_titles=known)
                         now = time.monotonic()
                         if reason == "畫面已過期" and not reused_text and not recovered_titles and now < stop_at:
                             augment_retry = (frame, stage, cards, readings)
@@ -4608,9 +4658,12 @@ def main():
                                 if tft_window_foreground(mon) != "tft":
                                     break
                                 cur_raw = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
-                                if match_stage(cur_raw, ocr_engine) != stage or not shop_visible(cur_raw, ocr_engine):
+                                burst_engine = (augment_reader.match_engine(stage, args.device, buy_guard, buy_deadline)
+                                                if session else ocr_engine)
+                                refreshed = read_burst_hud(cur_raw, burst_engine, stage, hp)
+                                if refreshed is None or not buy_guard():
                                     break
-                                raw_s, hp_b, gold_b = parse_shop_and_hud(cur_raw, ocr_engine, hp, None)
+                                raw_s, hp_b, gold_b = refreshed
                                 shop_names = board_plan.shop(raw_s)
                                 if hp_b is not None:
                                     hp = hp_b

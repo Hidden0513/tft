@@ -7,6 +7,62 @@ import numpy as np
 import pc_tft_fly_v3_yolo as tft
 
 
+class AugmentSheetTests(unittest.TestCase):
+    def setUp(self):
+        self.reader = tft.AugmentReader()
+        self.addCleanup(self.reader.close)
+        self.now = 0.
+        self.enterContext(patch.object(tft.time, "monotonic", side_effect=lambda: self.now))
+        self.addCleanup(self.enterContext(patch.object(tft, "move_and_click")).assert_not_called)
+        self.frame = np.zeros((1440, 2560, 3), np.uint8)
+        self.cards = [(.278, .49, .85), (.5, .49, .85), (.722, .49, .85)]
+
+    def test_scan_keeps_original_three_card_coordinates_and_text(self):
+        def rows(sheet):
+            stride = sheet.shape[1] // 3
+            box = np.array([[23, 51], [165, 51], [165, 85], [23, 85]])
+            return [(box + (stride*i, 0), name, .94)
+                    for i, name in enumerate(("甲甲", "乙乙", "丙丙"))], None
+
+        direct = tft.scan_augment_cards(self.frame, self.cards, rows)
+        isolated = self.reader.augment_sheet_engine("3-2", "首讀", lambda: True, 25.)
+        with patch.object(tft, "_augment_cpu_engine", return_value=rows), \
+             patch.object(self.reader, "_run", side_effect=lambda fn, args, *_: fn(*args)) as run:
+            actual = tft.scan_augment_cards(self.frame, self.cards, isolated)
+        run.assert_called_once()
+        self.assertEqual(len(actual), 3)
+        for (_, expected), (_, got) in zip(direct, actual, strict=True):
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0][::2], expected[0][::2])
+            np.testing.assert_array_equal(got[0][1], expected[0][1])
+
+    def test_hung_sheet_discards_frame_and_respects_remaining_budget(self):
+        for kind, deadline in (("首讀", 25.), ("全格補讀", 1.25)):
+            self.now = 0.
+            pool = self.reader.pool = Mock()
+            job = pool.apply_async.return_value
+            job.ready.return_value = False
+            job.wait.side_effect = lambda delay: setattr(self, "now", self.now + delay)
+            engine = self.reader.augment_sheet_engine("3-2", kind, lambda: True, deadline)
+            with self.assertRaises(tft.MatchFrameExpired):
+                engine(self.frame)
+            self.assertAlmostEqual(self.now, min(8., deadline))
+            pool.terminate.assert_called_once()
+            job.get.assert_not_called()
+            self.assertIsNone(self.reader.pool)
+
+    def test_empty_read_is_distinct_from_interrupted_or_expired(self):
+        with patch.object(self.reader, "_run", return_value=[]):
+            engine = self.reader.augment_sheet_engine("2-1", "首讀", lambda: True, 5.)
+            self.assertEqual(tft.read_ocr(engine, self.frame), [])
+            lost = self.reader.augment_sheet_engine("2-1", "首讀", lambda: False, 5.)
+            with self.assertRaises(tft.MatchFrameExpired):
+                lost(self.frame)
+            self.now = 5.
+            with self.assertRaises(tft.MatchFrameExpired):
+                engine(self.frame)
+
+
 class AugmentTargetTests(unittest.TestCase):
     cards = [(.278, .49, .85), (.50, .49, .85), (.722, .49, .85)]
 
@@ -220,6 +276,30 @@ class AugmentTargetTests(unittest.TestCase):
                                     [("治愈靈球"+native, self.box+[0, 3], .98)]]
             actual, _ = tft.read_augment_card(None, crop, set(), rows=rows)
             self.assertEqual(actual, "治愈靈球"+expected)
+
+    def test_single_glyph_reread_still_requires_exact_title_on_both_frames(self):
+        name = "魂力覺醒"
+        wrong = [("魂力景醒", self.box, .94)]
+        enlarged = [(name, self.box * 2, .98)]
+        recent = self.animated()
+        self.ocr.side_effect = [wrong, enlarged, wrong, enlarged]
+        self.assertEqual(tft.verify_augment_target(
+            self.before, self.card, self.band, "3-2", None, lambda: recent, 25,
+            expected_title=name, known_titles={name}), "通過")
+        self.assertEqual(self.ocr.call_count, 4)
+        for retry in (wrong, [], [(name, self.box * 2 + (48, 0), .99)]):
+            self.ocr.side_effect = [wrong, retry]
+            self.assertEqual(tft.verify_augment_target(
+                self.before, self.card, self.band, "3-2", None, lambda: recent, 25,
+                expected_title=name, known_titles={name}), "所選卡標題不符")
+
+    def test_glyph_reread_excludes_real_or_ambiguous_titles_and_tiers(self):
+        name = "魂力覺醒"
+        for known in (set(), {name, "魂力景醒"}, {name, "魂力夢醒"}):
+            self.assertFalse(tft._retry_title_glyph("魂力景醒", name, known))
+        for suffix in ("I", "II", "+", "2"):
+            self.assertFalse(tft._retry_title_glyph("魂力景醒"+suffix, name+suffix, {name+suffix}))
+        self.assertFalse(tft._retry_title_glyph("魂能景醒", name, {name}))
 
     def test_outer_animation_requires_original_and_live_text(self):
         recent = self.animated()

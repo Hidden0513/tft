@@ -63,6 +63,16 @@ class RecoveryTests(unittest.TestCase):
                                       ("重抽", np.zeros((4, 2)), .99)]
             self.assertTrue(agent.shop_visible(self.frame, engine))
 
+    def test_burst_refresh_stops_on_expiry_or_changed_stage(self):
+        with patch.object(agent, "match_stage", side_effect=["2-4", "2-3", "2-3", "2-3"]), \
+             patch.object(agent, "shop_visible", side_effect=[False, True, True]), \
+             patch.object(agent, "parse_shop_and_hud",
+                          side_effect=[agent.MatchFrameExpired(), ([""]*5, 92, 9)]) as hud:
+            for _ in range(3):
+                self.assertIsNone(agent.read_burst_hud(self.frame, None, "2-3", 92))
+            self.assertEqual(hud.call_count, 1)
+            self.assertEqual(agent.read_burst_hud(self.frame, None, "2-3", 92), ([""]*5, 92, 9))
+
     def test_match_ocr_interrupted_or_expired_never_returns_partial_hud(self):
         reader = agent.AugmentReader()
         with patch.object(reader, "_run", return_value=[]), \
