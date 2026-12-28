@@ -1556,6 +1556,8 @@ class BoardPlan:
         slot = bench_slot(bench_x)
 
         def locate(frame):
+            if frame is None:
+                return None
             board, bench = roster(frame)
             field = self.same_tile(board_pos, board)
             reserve = [p for p in bench if bench_slot(p[0]) == slot]
@@ -1569,9 +1571,19 @@ class BoardPlan:
         reserve = inspect_slot(bx, by + 48, verify_only=True)
         field = inspect_slot(fx, fy + 48, field=True, verify_only=True)
         final = current()
-        latest = locate(final) if final is not None else None
+        if final is None:
+            return None, "回合、商店或控制未確認"
+        latest = locate(final)
+        if not latest:
+            # One missing bar just after closing a panel is not a new target.
+            # Confirm the same pair twice before accepting a recovered reading.
+            recovered = locate(current())
+            if recovered and all(self.same_tile(a, [b]) for a, b in zip(pair, recovered)):
+                latest = locate(current())
+                if not latest or not all(self.same_tile(a, [b]) for a, b in zip(recovered, latest)):
+                    return None, "關閉詳情後兩格未穩定"
         if not latest or not all(self.same_tile(a, [b]) for a, b in zip(pair, latest)):
-            return None, "回合、視窗或兩格位置已變"
+            return None, "兩格位置已變或遮擋"
         self.remember_unit(latest[1], reserve)
         self.remember_unit(latest[0], field, field=True)
         if (reserve, field) != (bench_name, board_name):
@@ -1588,13 +1600,15 @@ class BoardPlan:
         anchor = self.same_tile(board_pos, original)
         others = [p for p in original if p != anchor]
 
-        def locate(frame):
+        def locate(frame, counts=None):
             if frame is None:
                 return None
             board, bench = roster(frame)
             # 換人後身高、持裝或星級會改變血條高度。只放寬交換格的垂直範圍。
             targets = [p for p in board if abs(p[0]-board_pos[0]) < 30 and abs(p[1]-board_pos[1]) < 45]
             matches = [p for p in bench if bench_slot(p[0]) == slot]
+            if counts is not None:
+                counts[:] = len(board), len(bench), len(matches)
             # 血條移得更遠或上下兩排重疊時，先逐一排除其他原棋，後續還須雙向認名。
             if anchor and (len(targets) != 1 or self.same_tile(targets[0], others)):
                 if len(board) != len(original):
@@ -1613,17 +1627,18 @@ class BoardPlan:
         def stable_pair(samples):
             previous = None
             seen = located = 0
+            counts = []
             for frame in samples:
                 if frame is None:
                     print(f"[交換覆核] 觀察中斷 取樣={seen} 可定位={located}")
                     return None
-                pair = locate(frame)
+                pair = locate(frame, counts)
                 seen += 1
                 located += int(pair is not None)
                 if same_pair(previous, pair):
                     return pair
                 previous = pair
-            print(f"[交換覆核] 無連續穩定配對 取樣={seen} 可定位={located}")
+            print(f"[交換覆核] 無連續穩定配對 取樣={seen} 可定位={located} 最後一幀場上/候補/原格={counts}")
 
         # 先清除兩格的舊座標，避免血條漂移留下重複棋名，或未確認時沿用舊身分。
         benched = self.memory.lookup((bench_x, None), False, bench_name)
@@ -1652,7 +1667,12 @@ class BoardPlan:
             latest = locate(latest_frame)
             if latest_frame is not None and not latest:
                 # 詳情面板剛關閉時可能遮住血條，只沿用尚未取樣的幀補讀。
-                latest = stable_pair(frames)
+                recovered = stable_pair(frames)
+                if same_pair(pair, recovered):
+                    # Raw samples alone cannot prove the stage is still current.
+                    latest = locate(current())
+                    if not same_pair(recovered, latest):
+                        return None
             if not same_pair(pair, latest):
                 print(f"[交換覆核] 第{attempt+1}次 詳情關閉後位置未確認 {pair} → {latest}")
                 return None

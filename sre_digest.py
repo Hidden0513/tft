@@ -24,6 +24,7 @@ def analyze_agent_log(path: Path) -> dict:
     matches: list[str] = []
     tracebacks: list[str] = []
     board_fails = Counter()
+    board_unknown = Counter()
     verify_fails = Counter()
     sell_miss = 0
     skip_reasons = Counter()
@@ -62,6 +63,9 @@ def analyze_agent_log(path: Path) -> dict:
             if after_end:
                 requeued += 1
                 after_end = False
+        elif "變化符合=None" in line or ("變化符合=False" in line and "無法確認" in line):
+            m = re.search(r"\('([A-Z_]+)'", line)
+            board_unknown[m.group(1) if m else "OTHER"] += 1
         elif "變化符合=False" in line:
             m = re.search(r"\('([A-Z_]+)'", line)
             board_fails[m.group(1) if m else "OTHER"] += 1
@@ -86,6 +90,9 @@ def analyze_agent_log(path: Path) -> dict:
     for k, v in skip_reasons.most_common():
         if v >= 2:
             issues.append((80, f"送出檢查攔截 {k} ({v} 次)", "pc_tft_fly_v3_yolo.py（檢查 stable/dt/fg 條件）"))
+    for k, v in board_unknown.most_common():
+        if v >= 3:
+            issues.append((70, f"棋盤結果未確認 {k} ({v} 次)", "tft_board.py / pc_tft_fly_v3_yolo.py"))
     for k, v in board_fails.items():
         if v >= 3:
             issues.append((70, f"棋盤執行失敗 {k} ({v} 次)", "tft_board.py / pc_tft_fly_v3_yolo.py"))
@@ -107,6 +114,7 @@ def analyze_agent_log(path: Path) -> dict:
         "checks": dict(checks.most_common()),
         "carousel": dict(carousel),
         "board_fails": dict(board_fails),
+        "board_unknown": dict(board_unknown),
         "verify_fails": dict(verify_fails),
         "sell_miss": sell_miss,
         "aug_miss": aug_miss,
@@ -132,6 +140,8 @@ def main() -> int:
     lines.append(
         f"- **技術統計**: 棋盤失敗={res['board_fails']} | 經濟驗證失敗={res['verify_fails']} | 賣出重認失敗={res['sell_miss']} | 海克斯漏讀={res['aug_miss']}"
     )
+    if res["board_unknown"]:
+        lines.append(f"- **棋盤結果未確認** {res['board_unknown']}（另計，不當成已證實失敗）")
     if res["carousel"]:
         lines.append(f"- **選秀** {res['carousel']}（送出不代表拿牌）")
     if res["checks"]:

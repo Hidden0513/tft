@@ -7,6 +7,27 @@ import numpy as np
 import pc_tft_fly_v3_yolo as tft
 
 
+class DimStageTests(unittest.TestCase):
+    def test_empty_dim_stage_retries_with_contrast(self):
+        frame = np.full((720, 1280, 3), 18, np.uint8)
+        frame[10:20, 512:530] = 104
+        with patch.object(tft, "read_ocr", side_effect=[[], [("3-2", None, .99)]]) as read:
+            self.assertEqual(tft.match_stage(frame, object()), "3-2")
+        first, retry = [call.args[1] for call in read.call_args_list]
+        self.assertLess(retry.shape[1], first.shape[1])
+        self.assertEqual(np.ptp(retry), 255)
+
+    def test_do_not_override_other_round_or_guess_on_blank_frame(self):
+        frame = np.full((720, 1280, 3), 18, np.uint8)
+        with patch.object(tft, "read_ocr", return_value=[]) as read:
+            self.assertIsNone(tft.match_stage(frame, object()))
+            read.assert_called_once()
+        frame[10:20, 512:530] = 104
+        with patch.object(tft, "read_ocr", return_value=[("3-3", None, .99)]) as read:
+            self.assertEqual(tft.match_stage(frame, object()), "3-3")
+            read.assert_called_once()
+
+
 class AugmentSheetTests(unittest.TestCase):
     def setUp(self):
         self.reader = tft.AugmentReader()
@@ -258,6 +279,49 @@ class AugmentTargetTests(unittest.TestCase):
             self.assertNotEqual(tft.verify_augment_target(
                 self.before, self.card, self.band, "3-2", None, lambda: self.animated(), 25,
                 expected_title="治愈靈球I"), "通過")
+
+    def tier_image(self, bars):
+        image = np.zeros((60,361,3),np.uint8)
+        for x in range(118,230,28):
+            cv2.rectangle(image,(x,16),(x+24,43),(235,235,235),2)
+        for i in range(bars):
+            x = 232+9*i
+            image[18:41,x:x+4] = 235
+        return image
+
+    def test_recover_roman_strokes_only_with_catalog_and_same_stem(self):
+        img = self.tier_image(2)
+        known = tft.augment_catalog_titles()
+        for name in ("電音高潮", "資本利得"):
+            self.assertIn(name+"ii",known)
+            for noise in ("","1","I","1I"):
+                self.assertEqual(tft.visible_augment_tier(name+noise,img,known),name+"II")
+            for suffix in ("+", "III", "2", "川"):
+                self.assertEqual(tft.visible_augment_tier(name+suffix,img,known),name+suffix)
+            for bars in (0,1,3):
+                self.assertEqual(tft.visible_augment_tier(name,self.tier_image(bars),known),name)
+        self.assertEqual(tft.visible_augment_tier("資本利得",img,set()),"資本利得")
+        img[27:32,235:248] = 235
+        self.assertEqual(tft.visible_augment_tier("資本利得",img,known),"資本利得")
+
+    def test_tier_must_survive_fresh_and_final_frames(self):
+        before = self.before.copy()
+        crop = tft.augment_crop(before,*self.card[:2])
+        crop[195:255] = self.tier_image(2)
+        changed = before.copy()
+        tft.augment_crop(changed,*self.card[:2])[195:255] = self.tier_image(1)
+        self.ocr.return_value = [("資本利得1",self.box,.98)]
+        for recent, last, valid in ((before,before,True),(changed,changed,False),(before,changed,False)):
+            samples = iter([recent,last,last,last])
+            reason = tft.verify_augment_target(
+                before,self.card,self.band,"2-1",None,samples.__next__,25,
+                expected_title="資本利得II",require_text=True,known_titles=tft.augment_catalog_titles())
+            self.assertEqual(reason=="通過",valid,reason)
+
+    def test_title_catalog_is_independent_of_guide(self):
+        names = tft.augment_catalog_titles()
+        self.assertTrue({"中堅自強","大家來抱抱ii","生日禮物"} <= names)
+        self.assertNotIn("中自強",names)
 
     def test_partial_read_does_not_start_retry_after_deadline(self):
         self.clock.monotonic.return_value = 25

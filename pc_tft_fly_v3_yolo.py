@@ -157,7 +157,13 @@ def match_stage(frame, engine):
     if not strip.size:
         return None
     sc = _ocr_scale(w)
-    for raw, _, score in read_ocr(engine, cv2.resize(strip, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)):
+    area = cv2.resize(strip, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+    rows = read_ocr(engine, area)
+    # 海克斯遮罩會壓暗回合列。僅在完全空讀時補讀左側數字，不覆蓋衝突結果。
+    if not rows and 40 <= strip.max() < 150 and np.ptp(strip) >= 30:
+        digits = area[:, :int(.55 * area.shape[1])]
+        rows = read_ocr(engine, cv2.normalize(digits, None, 0, 255, cv2.NORM_MINMAX))
+    for raw, _, score in rows:
         if score >= .8 and re.fullmatch(r"[1-9][-－][1-9]", raw.strip()):
             return raw.strip().replace("－", "-")
     return None
@@ -689,6 +695,25 @@ def follow_loot_route(route, kind, ball, stage, *, current, safe, can_collect, d
         sent = True
         print(f"[{kind}] 己方場地 {stage} 路徑點 {point}")
     return sent
+
+
+def swap_drag_points(bench, field, *, retry=False):
+    """補拖只調整同一格落點，避免第一次點到角色腳下的備戰席邊界。"""
+    bx, by = bench
+    fx, fy = field
+    return (bx, bench_grab_y(by)), (fx, fy + (48 if retry else 62))
+
+
+def board_hud_matches(reference, sample, stage, engine, *, shop_confirmed=True):
+    """只沿用同一備戰期已確認且像素完全相同的 HUD，變動區域重新辨識。"""
+    if not stage or sample is None or sample.shape != reference.shape:
+        return False
+    h, w = sample.shape[:2]
+    strip = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
+    shop = np.s_[int(.805*h):, int(.145*w):int(.25*w)]
+    if not np.array_equal(reference[strip], sample[strip]) and match_stage(sample, engine) != stage:
+        return False
+    return (shop_confirmed and np.array_equal(reference[shop], sample[shop])) or shop_visible(sample, engine)
 
 
 def bench_grab_y(bar_y):
@@ -2244,6 +2269,58 @@ def scan_augment_cards(frame, cards, engine):
     return list(zip(crops, rows))
 
 
+@lru_cache(maxsize=1)
+def augment_catalog_titles():
+    """辨識字典獨立於陣容評分。"""
+    from tft_augment_learning import DATA
+    from tft_strategy import clean
+    return frozenset(clean(card["name"]) for card in DATA["cards"])
+
+
+def visible_augment_tier(label, tile, known):
+    """Only restore a catalog II/III suffix with matching, isolated vertical strokes."""
+    match = re.fullmatch(r"([一-鿿]{2,10})([I1|l]{0,3})", label)
+    if not match or not tile.size:
+        return label
+    stem, suffix = match.groups()
+    if suffix in ("II", "III") or not any(stem + "i"*n in known for n in (2, 3)):
+        return label
+    gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    # Avoid the animated frame. The stem and suffix must form one centred line.
+    threshold = max(80, int(gray.max() * .62))
+    mask = (gray >= threshold).astype(np.uint8)
+    mask[:, :w//12] = mask[:, w-w//12:] = 0
+    points = cv2.findNonZero(mask)
+    if points is None:
+        return label
+    x, y, width, height = cv2.boundingRect(points)
+    if (height < 11 or not .25*h <= height <= .85*h or abs(x+width/2-w/2) > .07*w
+            or abs(y+height/2-h/2) > .20*h):
+        return label
+    bars = []
+    right = x + width
+    for left, top, bw, bh, area in sorted(cv2.connectedComponentsWithStats(mask)[2][1:],
+                                         key=lambda row: -int(row[0]+row[2])):
+        if left + bw != right and (not bars or not .04*height <= right-left-bw <= .30*height):
+            break
+        if not (.055*height <= bw <= .24*height and bh >= .70*height and area >= .83*bw*bh):
+            break
+        if bars and (abs(top-bars[0][1]) > 2 or abs(bh-bars[0][3]) > 2 or abs(bw-bars[0][2]) > 1):
+            break
+        bars.append((left, top, bw, bh))
+        right = left
+    count = len(bars)
+    if count not in (2,3) or len(suffix) > count or stem + "i"*count not in known:
+        return label
+    # Require a gap to the last ideograph and a plausible width for the whole stem.
+    ink = np.flatnonzero(mask[:, :right].any(axis=0))
+    if (not len(ink) or not .05*height <= right-ink[-1]-1 <= .45*height
+            or not .87 <= (ink[-1]-x+1)/(height*len(stem)) <= 1.24):
+        return label
+    return stem + "I"*count
+
+
 def read_augment_card(engine, crop, known, *, rows=None, with_band=False, original=None):
     """只用卡片上方的標題比對名稱，保留說明供原本的決策流程讀取。"""
     from tft_strategy import clean
@@ -2296,6 +2373,10 @@ def read_augment_card(engine, crop, known, *, rows=None, with_band=False, origin
         area = (start / crop.shape[0], end / crop.shape[0]) if height else None
         return (*text, area)
 
+    if height:
+        native = original if original is not None and original.size else crop
+        ratio = len(native)/len(crop)
+        title = visible_augment_tier(title, native[round(start*ratio):round(end*ratio)], known)
     # 未命中時只檢查標題區，不讀取候選的攻略分數。
     if clean(title) in known or end <= start:
         return result()
@@ -2498,9 +2579,21 @@ def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=Non
     tile = crop[top:round(band[1]*h)]
     if tile.shape[0] < 8 or not w:
         return "", None
+    engine = getattr(engine, "title_reader", engine)
     rows = read_ocr(engine, tile)
     original = _anchor_line(rows, w, len(tile), top)
-    label = original[0]
+    label = visible_augment_tier(original[0], tile, known_titles)
+    if label != original[0]:
+        print(f"[海克斯標題] 原字={original[0]!r} 尾碼筆畫={label!r}")
+        original = label, original[1]
+    if (expected and original[1] and label != expected and missing_augment_char(label, expected) is not None
+            and re.fullmatch(r"[一-鿿]+", expected) and expected in known_titles and label not in known_titles):
+        _, y1, _, y2 = original[1]
+        restored = verify_augment_glyphs(label, known_titles, cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY), y2-y1)
+        if restored == expected:
+            print(f"[海克斯標題] 缺字筆畫覆核 {label!r} → {restored!r}")
+            label = restored
+            original = label, original[1]
     if expected and not label:
         print(f"[海克斯標題] {'原幀' if reference is None else '新幀'} 預期={expected!r} "
               f"標題帶={top}:{top+len(tile)} OCR框數={len(rows)} "
@@ -2518,6 +2611,13 @@ def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=Non
             tile = tile.copy()
             tile[:, :max(0, x1-margin)] = 0
             tile[:, x2+margin:] = 0
+        if glyph_retry:
+            # During the reveal animation the entire line may be dim.
+            gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+            lo, hi = np.percentile(gray, (70, 99))
+            if 20 <= hi-lo and hi < 150:
+                contrast = np.clip((gray.astype(np.float32)-lo)*255/(hi-lo), 0, 255).astype(np.uint8)
+                tile = cv2.cvtColor(contrast, cv2.COLOR_GRAY2BGR)
         large = cv2.resize(tile, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
         retry = _anchor_line(read_ocr(engine, large), w, len(tile), top, scale=2.)
         print(f"[海克斯標題] 放大覆核 預期={expected!r} 首讀={label!r} 放大={retry[0]!r} 框={retry[1]}")
@@ -2608,28 +2708,36 @@ def _read_isolated_card(crop, rows, known, original, label):
     # 子程序只看原格截圖與首讀文字，不接觸主程序的 CUDA 工作階段或輸入。
     def ocr(image):
         print(f"[海克斯] {label} 開始標題 CPU OCR", flush=True)
-        return _augment_cpu_engine()(image)
+        return _small_text_ocr(image, 192, raw=True)
 
     return read_augment_card(ocr, crop, known, rows=rows, with_band=True, original=original)
 
 
-def _read_isolated_ocr(image):
+def _read_isolated_ocr(image, title=False):
     # 子程序只回傳可序列化的文字框，不傳出引擎或操作畫面。
+    if title:
+        return _small_text_ocr(image, 192)
     return read_ocr(_augment_cpu_engine(), image)
 
 
-def _read_level_tile(image):
-    """單工 OCR 子程序專用。只縮減已放大的等級條偵測尺寸，不影響按鈕或標題。"""
+def _small_text_ocr(image, short_side, *, raw=False):
+    """單工子程序內限定短文字條的偵測尺寸。完整按鈕、商店與棋名面板不共用此設定。"""
     engine = _augment_cpu_engine()
+    def invoke():
+        return engine(image) if raw else read_ocr(engine, image)
     detector = getattr(engine, "text_det", None)
     old = getattr(detector, "limit_side_len", None)
     if getattr(detector, "limit_type", None) != "min" or old != 736:
-        return read_ocr(engine, image)
+        return invoke()
     try:
-        detector.limit_side_len = 224
-        return read_ocr(engine, image)
+        detector.limit_side_len = short_side
+        return invoke()
     finally:
         detector.limit_side_len = old
+
+
+def _read_level_tile(image):
+    return _small_text_ocr(image, 224)
 
 
 def _read_match_tile(image, device):
@@ -2746,19 +2854,20 @@ class AugmentReader:
         expires = min(deadline, time.monotonic() + 8.)
         calls = 0
 
-        def engine(tile):
+        def engine(tile, *, title=False):
             nonlocal calls
             calls += 1
             label = f"{stage} 覆核OCR#{calls} 區域={tile.shape[1]}x{tile.shape[0]}"
             start = time.monotonic()
             # 首次建立 Windows 子程序及載入 CPU 模型需要額外時間，仍共用 8 秒總額。
-            rows = self._run(_read_isolated_ocr, (tile,), label, safe, expires,
+            rows = self._run(_read_isolated_ocr, (tile, title), label, safe, expires,
                              7. if self.pool is None else 4.)
             if rows is None:
                 raise TimeoutError
             print(f"[海克斯] {label} 框數={len(rows)} 耗時={time.monotonic()-start:.2f}s")
             return [(box, text, score) for text, box, score in rows], None
 
+        engine.title_reader = lambda tile: engine(tile, title=True)
         try:
             return verify_augment_target(before, card, band, stage, engine, capture, expires, **kwargs)
         except TimeoutError:
@@ -2915,7 +3024,8 @@ def verify_augment_target(before, card, band, stage, engine, capture, expires, *
         # 原圖已確認回合與商店，像素完全一致才沿用該區的 OCR。
         if not np.array_equal(before[shop_roi], recent[shop_roi]) and shop_visible(recent, engine):
             return "商店已開啟"
-        observed = stage if np.array_equal(before[stage_roi], recent[stage_roi]) else match_stage(recent, engine)
+        observed = stage if np.array_equal(before[stage_roi], recent[stage_roi]) else match_stage(
+            recent, getattr(engine, "title_reader", engine))
         if observed and observed != stage:
             return "回合已變"
         if not observed:
@@ -3812,12 +3922,21 @@ def main():
                             image = current()
                             check = augment_reader.match_engine(stage, args.device, safe, min(stop_at, last_hud+25))
                             try:
-                                if match_stage(image, check) != stage or not shop_visible(image, check):
+                                if not board_hud_matches(frame, image, stage, check, shop_confirmed=shop_open):
                                     return None
                             except MatchFrameExpired:
                                 print(f"[棋盤覆核] {stage} 回合或商店辨識中止，不送出拖曳")
                                 return None
-                            return current() if safe() else None
+                            # Never return an unchecked later frame after a slow read.
+                            if not safe():
+                                return None
+                            final = current()
+                            try:
+                                if not board_hud_matches(image, final, stage, check):
+                                    return None
+                            except MatchFrameExpired:
+                                return None
+                            return final if safe() else None
 
                         def drag_frames(*, bench_drop=False, deploying=False, equipping=False, swapping=False):
                             delays = (.36, .14, .14, .14)
@@ -3881,7 +4000,9 @@ def main():
 
                             img = current()
                             bar = locate(img)
-                            if bar is None and preparation(img):
+                            # The detail panel can still hide the last bench bar. Observe
+                            # once more even if the first closing frame has no visible bench.
+                            if bar is None and safe():
                                 time.sleep(.10)
                                 if not safe():
                                     return img, None
@@ -3901,6 +4022,8 @@ def main():
                                 units_now = roster(before)[0 if field else 1]
                                 matched_bar = match_roster_slot(x, y - 48, units_now, field=field)
                             if matched_bar is None:
+                                if verify_only:
+                                    print(f"[棋名覆核] {stage} 開啟前未定位 場上={field} 座標={(x,y)}")
                                 return
                             click_x, click_y = matched_bar[0], matched_bar[1] + 48
                             offset=14 if field or (click_y - 48)<675 else 0
@@ -3909,6 +4032,9 @@ def main():
                             # 身分驗證只右鍵一次。面板動畫或小字漏讀時，沿用開啟前的基準圖補讀。
                             delays = (.18, .12, .10) if verify_only else (.18,)
                             name = None
+                            panel_engine = (augment_reader.match_engine(
+                                stage, args.device, safe, min(stop_at, last_hud + 25, time.monotonic()+5.))
+                                if verify_only else ocr_engine)
                             for attempt, delay in enumerate(delays):
                                 time.sleep(delay)
                                 if not safe():
@@ -3917,8 +4043,12 @@ def main():
                                 # 右欄可能遮住末格血條，關閉面板後才核對原格。
                                 if verify_only and not preparation(detail):
                                     continue
-                                name = board_plan.inspect_name(before, detail, ocr_engine,
-                                                               for_sale=verify_only, zoom=attempt == 2)
+                                try:
+                                    name = board_plan.inspect_name(before, detail, panel_engine,
+                                                                   for_sale=verify_only, zoom=attempt == 2)
+                                except MatchFrameExpired:
+                                    print(f"[棋名覆核] {stage} 詳情讀取中止 場上={field} x={click_x}")
+                                    break
                                 if name:
                                     break
                             inspect_slot.panel = detail
@@ -3942,6 +4072,7 @@ def main():
                                 if verify_only:
                                     _, confirmed_bar = read_verification_slot(x, y, field)
                                     if confirmed_bar is None or not safe():
+                                        print(f"[棋名覆核] {stage} 關閉後未定位 場上={field} x={click_x} 讀值={name}")
                                         return
                                     return name
                                 board_plan.remember_panel(matched_bar, name, field=field)
@@ -4256,13 +4387,12 @@ def main():
                                         if not pair:
                                             continue
                                         # 只使用兩格詳情剛確認的棋身，保留原計畫供事後核對。
-                                        (tx, fy), (x, by) = pair
-                                        grab_y, ty = bench_grab_y(by), fy + 62
+                                        (x, grab_y), (tx, ty) = swap_drag_points(pair[1], pair[0])
                                     label = {"BENCH":"上棋", "POSITION":"調整站位", "EQUIP":"分配裝備", "SWAP":"替換核心上陣"}[code]
                                     indicate({"BENCH":"BENCH", "POSITION":"POSITION", "SWAP":"POSITION"}.get(code, "WAIT"), label)
                                     used.append(code)
                                     dragged = drag_unit(*screen(x,grab_y),*screen(tx,ty),guard=safe,
-                                                        bench_retry=code == "POSITION")
+                                                        bench_retry=code in ("POSITION", "SWAP"))
                                     if code == "EQUIP":
                                         if not dragged:
                                             if board_plan.equipment_learner is not None:
@@ -4322,12 +4452,9 @@ def main():
                                             dst = board_plan.same_tile(field_bar, field_now)
                                             if not src or not dst or board_plan.collapsed(bench_now):
                                                 return
-                                            # 使用剛才成功開啟詳情的角色中心，避開偏高的血條。
-                                            sx, sy = src
-                                            fx, fy = dst
-                                            print(f"[交換覆核] {stage} 兩格棋名未變，原配對校正一次 {src} → {dst}")
-                                            if drag_unit(*screen(sx, bench_grab_y(sy)),
-                                                         *screen(fx, fy + 62), guard=safe, bench_retry=True):
+                                            grab, drop = swap_drag_points(src, dst, retry=True)
+                                            print(f"[交換覆核] {stage} 兩格棋名未變，原配對校正一次 {grab} → {drop}")
+                                            if drag_unit(*screen(*grab), *screen(*drop), guard=safe, bench_retry=True):
                                                 return drag_frames(bench_drop=True, deploying=True, swapping=True)
 
                                         ok = board_plan.verify_swap_frames(
@@ -4336,8 +4463,7 @@ def main():
                                             retry_drag=retry_swap, before=fresh,
                                         )
                                         if ok is None:
-                                            # 保留摘要工具的驗證失敗計數，但不把未確認的交換列入黑名單。
-                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因=兩格位置或棋名無法確認")
+                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=None 原因=兩格位置或棋名無法確認")
                                             continue
                                         if ok and live_bridge is not None:
                                             live_bridge.record_swap(key[2], key[3], stage)
@@ -4796,7 +4922,8 @@ def main():
 
                     def augment_safe():
                         return (time.monotonic() < augment_deadline and not stopped.is_set()
-                                and not interrupted.is_set() and client_bounds(hwnd) == region)
+                                and not interrupted.is_set() and not quit_requested.is_set()
+                                and user32.GetForegroundWindow() == hwnd and client_bounds(hwnd) == region)
 
                     if not augment_safe():
                         continue
@@ -4825,6 +4952,7 @@ def main():
                     aug_scanned = time.monotonic()
                     known = set(board_plan.guide.augments)
                     known.update(name for _, name in board_plan.guide.global_augments)
+                    known.update(augment_catalog_titles())
                     recovered_titles = False
                     if not reused_text:
                         readings = read_augment_choices(
@@ -4885,7 +5013,8 @@ def main():
                         reason = augment_reader.verify(
                             frame, selected_card, title_band, stage, capture_augment, augment_safe,
                             augment_deadline, reroll_band=hint, expected_title=labels[aug_idx],
-                            require_text=recovered_titles, known_titles=known)
+                            require_text=recovered_titles or bool(re.search(r"I{2,3}$", labels[aug_idx])),
+                            known_titles=known)
                         now = time.monotonic()
                         if reason == "畫面已過期" and not reused_text and not recovered_titles and now < stop_at:
                             augment_retry = (frame, stage, cards, readings)

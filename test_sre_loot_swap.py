@@ -12,6 +12,18 @@ from tft_board import BoardPlan, bench_slot
 from tft_orbs import OrbDetector, crossing
 
 
+class SwapDigestTests(unittest.TestCase):
+    def test_unknown_swaps_are_separate_for_both_log_formats(self):
+        from sre_digest import analyze_agent_log
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "swap.txt"
+            log.write_text("\n".join(f"[棋盤] 2-7 ('SWAP', 642) 變化符合={result}" for result in (
+                "True", "False", "None", "False 原因=兩格位置或棋名無法確認")), encoding="utf-8")
+            report = analyze_agent_log(log)
+        self.assertEqual(report["board_fails"], {"SWAP": 1})
+        self.assertEqual(report["board_unknown"], {"SWAP": 2})
+
+
 class OrbScaleTests(unittest.TestCase):
     def setUp(self):
         self.detector = OrbDetector()
@@ -144,6 +156,70 @@ class IdentityTests(unittest.TestCase):
         self.assertIsNone(ok)
         retry.assert_not_called()
         self.assertFalse(self.b.roles or self.b.known)
+
+    def test_panel_closing_needs_two_recovered_frames(self):
+        self.roster.side_effect = lambda i: ([], []) if i == 2 else ([self.dst], [self.src])
+        for frames, allowed in [([2,3,4],True), ([2,None],False), ([2,3,None],False)]:
+            read = Mock(side_effect=["納瑟斯", "歐拉夫"])
+            result,_ = self.b.confirm_swap_pair(self.plan,1,read,iter(frames).__next__)
+            self.assertEqual(result is not None, allowed)
+            self.assertEqual(read.call_count, 2)
+
+    def test_post_swap_recovery_cannot_cross_stage_or_change_slots(self):
+        self.roster.side_effect = lambda i: (([], []) if i == 3 else
+                                             ([self.dst], [(408,690)]) if i == 6 else
+                                             ([self.dst], [self.src]))
+        for last, expected in [(None,None),(6,None),(7,True)]:
+            retry = Mock()
+            result = self.b.verify_swap_frames(
+                self.plan, [1,2,4,5], Mock(side_effect=["歐拉夫","納瑟斯"]),
+                iter([3,last]).__next__, retry_drag=retry, before=0)
+            self.assertIs(result, expected)
+            retry.assert_not_called()
+
+    def test_recorded_swap_drift_does_not_lose_identity(self):
+        source, field = (401,673), (831,589)
+        moved = (830,563), (407,699)
+        self.b.roles = {field:"妮可"}
+        self.b.known = {401:"馬爾札哈"}
+        plan = ("SWAP",(401,720),(831,637),(field,401,"馬爾札哈","妮可"))
+        self.roster.side_effect = lambda i: ([field],[source]) if not i else ([moved[0]],[moved[1]])
+        read = Mock(side_effect=["妮可","馬爾札哈"])
+        retry = Mock()
+        self.assertTrue(self.b.verify_swap_frames(plan,[1,2],read,lambda:3,retry_drag=retry,before=0))
+        self.assertEqual(self.b.roles,{moved[0]:"馬爾札哈"})
+        self.assertEqual(self.b.known,{407:"妮可"})
+        retry.assert_not_called()
+
+    def test_logged_back_row_retry_keeps_both_units_and_adjusts_drop(self):
+        for src,dst in [((768,690),(700,602)),((523,690),(964,606))]:
+            a,b = game.swap_drag_points(src,dst)
+            c,d = game.swap_drag_points(src,dst,retry=True)
+            self.assertEqual(a,c)
+            self.assertEqual(d,(dst[0],dst[1]+48))
+            self.assertLess(d[1],b[1])
+            self.assertLess(abs(b[1]-d[1]),32)
+
+    def test_unchanged_hud_skips_reads_but_changed_regions_need_ocr(self):
+        a = np.zeros((1057,1920,3),np.uint8)
+        b = a.copy()
+        with patch.object(game,"match_stage",return_value="2-7") as stage, \
+                patch.object(game,"shop_visible",return_value=False) as shop:
+            self.assertTrue(game.board_hud_matches(a,b,"2-7",None))
+            stage.assert_not_called()
+            shop.assert_not_called()
+            b[10,800] = 255
+            self.assertFalse(game.board_hud_matches(a,b,"3-1",None))
+            b[900,320] = 255
+            self.assertFalse(game.board_hud_matches(a,b,"2-7",None))
+            shop.assert_called_once()
+
+    def test_shop_not_confirmed_at_round_start_requires_live_read(self):
+        a = np.zeros((1057,1920,3),np.uint8)
+        with patch.object(game, "shop_visible", side_effect=[False, True]) as shop:
+            self.assertFalse(game.board_hud_matches(a,a,"2-7",None,shop_confirmed=False))
+            self.assertTrue(game.board_hud_matches(a,a,"2-7",None,shop_confirmed=False))
+            self.assertEqual(shop.call_count, 2)
 
     def test_late_stability_and_both_names(self):
         self.roster.side_effect = lambda i: ([],[]) if 1 <= i <= 8 else ([self.dst],[self.src])
