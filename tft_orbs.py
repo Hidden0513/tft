@@ -68,7 +68,7 @@ def train():
                  bias=head.bias.cpu().numpy()[0])
 
 
-def crossing(frame, ball):
+def crossing(frame, ball, *, accept=None):
     """從兩側空地穿越被擋住的球，避開血條下方的單位與棋盤邊緣。"""
     h,w = frame.shape[:2]
     x,y = round(ball[0]*w), round(ball[1]*h)
@@ -88,7 +88,9 @@ def crossing(frame, ball):
         noise = max(gray[v-14:v+14,u-14:u+14].std() for u,v in pair)
         if noise < 36:
             routes.append((noise,pair))
-    return min(routes)[1] if routes else ()
+    # An otherwise quiet endpoint can still be occupied in the preceding frame.
+    # Try the remaining orientations before giving up on this centre.
+    return next((pair for _, pair in sorted(routes) if accept is None or accept(pair)), ())
 
 
 class OrbDetector:
@@ -97,8 +99,15 @@ class OrbDetector:
         self.w, self.b = data["weight"], data["bias"]
         self.templates = [cv2.resize(im, (size, size), interpolation=cv2.INTER_AREA)
                           for im in data["refs"] for size in (18, 20, 22)]
+        # HSV value and saturation preserve the glyph across hue shifts.
+        self.large_templates = [
+            cv2.resize(cv2.cvtColor(im, cv2.COLOR_BGR2HSV)[:, :, 1:], (size, size), interpolation=cv2.INTER_AREA)
+            for im in data["refs"] for size in (26, 31, 37, 44, 52)
+        ]
+        self.sizes = {}
 
     def find(self, frame):
+        self.sizes = {}
         small = cv2.resize(frame, (480, 264), interpolation=cv2.INTER_AREA)
         roi = small[19:180, 100:380]
         results = []
@@ -113,15 +122,38 @@ class OrbDetector:
                     b,g,r = cv2.split(patch)
                     if np.mean((b>205) & (g>155) & (r<140)) < .07:
                         continue
-                results.append((float(m[y,x]), (100+x+size/2)/480, (19+y+size/2)/264, patch))
+                results.append((float(m[y,x]), (100+x+size/2)/480, (19+y+size/2)/264, patch, False))
+        # Allow the outer glow to extend outside the old crop, but keep the
+        # centre inside the same play area as the smallest normal template.
+        hsv = cv2.cvtColor(small[:197, 83:397], cv2.COLOR_BGR2HSV)
+        value = np.ascontiguousarray(hsv[:, :, 2])
+        for tpl in self.large_templates:
+            size = len(tpl)
+            m = cv2.matchTemplate(value, tpl[:, :, 1], cv2.TM_CCOEFF_NORMED)
+            if cv2.minMaxLoc(m)[1] < .70:
+                continue
+            ys, xs = np.where((m >= .70) & (m == cv2.dilate(m, np.ones((9, 9), np.uint8))))
+            for x, y in zip(xs, ys):
+                cx, cy = x + 83 + size/2, y + size/2
+                if not (109 <= cx <= 371 and 28 <= cy <= 171):
+                    continue
+                patch = small[y:y+size, x+83:x+83+size]
+                if value[y:y+size, x:x+size].std() >= 24:
+                    saturation = hsv[y:y+size, x:x+size, 1]
+                    sat_match = cv2.matchTemplate(saturation, tpl[:, :, 0], cv2.TM_CCOEFF_NORMED)[0,0]
+                    shape_match = m[y,x] >= .76 and sat_match >= .55
+                    results.append((float(m[y,x]), cx/480, cy/264, patch, shape_match))
         if not results:
             return []
         scores = features([r[3] for r in results]) @ self.w + self.b
         keep = []
         for i in sorted(range(len(scores)), key=lambda i: -results[i][0]):
-            corr, x, y, _ = results[i]
-            if scores[i] > (4.5 if corr<=.49 else 1.73) and not any(abs(x-u)<.03 and abs(y-v)<.05 for u,v,_ in keep):
-                keep.append((float(x), float(y), corr))
+            corr, x, y, patch, shape_match = results[i]
+            accepted = scores[i] > (4.5 if corr<=.49 else 1.73)
+            if (accepted or shape_match) and not any(abs(x-u)<.03 and abs(y-v)<.05 for u,v,_ in keep):
+                point = float(x), float(y), corr
+                keep.append(point)
+                self.sizes[point] = len(patch) * 4
         return keep
 
 

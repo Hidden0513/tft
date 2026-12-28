@@ -1090,6 +1090,7 @@ class LiveCommanderBridge:
         board_full_ui: Optional[bool] = None,
     ) -> LiveDecision:
         """決定本拍經濟動作（SHOP_1..5 / SELL / F_LEVEL / D_REROLL / WAIT）。"""
+        self.economy_trace = ""
         if board_positions is None or bench_positions is None:
             from tft_board import roster
 
@@ -1172,35 +1173,49 @@ class LiveCommanderBridge:
             m = np.zeros(N_ACTIONS, dtype=bool)
             m[A_END] = True
 
+            buy_trace = []
             shop_notes: dict[int, tuple[str, str]] = {}
             for si in range(min(5, len(state.shop))):
+                prefix = f"{si+1}.{state.shop[si] or '?'}="
                 if si in bought_slots or si in self.failed_shop_slots or total_buys >= 6:
+                    buy_trace.append(prefix + ("已買" if si in bought_slots else
+                                               "該格失敗" if si in self.failed_shop_slots else "本輪買滿"))
                     continue
                 cname = state.shop[si]
                 info = self.catalog.get(cname) if cname else None
                 if not info or gold < info.cost:
+                    buy_trace.append(prefix + ("未辨識或空" if not info else "金幣不足"))
                     continue
                 res = simulate_add_unit(state.board, state.bench, UnitState(name=info.name, star=1), state.max_bench)
                 if res is None:
+                    buy_trace.append(prefix + "模擬無位")
                     continue
                 is_merge = res[2] > 0
                 if bench_full and not is_merge:
+                    buy_trace.append(prefix + "滿席且不合星")
                     continue
                 if bench_full and info.name in getattr(board_plan, "merge_failed", set()):
+                    buy_trace.append(prefix + "合星曾失敗")
                     continue
+                buy_trace.append(prefix + ("合星" if is_merge else "可買"))
                 m[A_BUY + si] = True
                 shop_notes[si] = (info.name, "merge_buy" if is_merge else "think_buy")
 
+            sale_trace = []
             sell_meta: dict[int, tuple[int, int, str]] = {}
             if can_sell:
                 for bi, bu in enumerate(state.bench[:MAX_BENCH]):
                     if not bu.name or bu.slot_key is None:
+                        sale_trace.append(f"{bi}.身分或座標缺失")
                         continue
                     bx, by = bu.slot_key
                     if _bench_slot_index(bx) in self.sell_failed_slots:
+                        sale_trace.append(f"{bi}.覆核曾失敗")
                         continue
                     if bu.name in self.just_bought_this_stage and not blocked_orb:
+                        sale_trace.append(f"{bi}.剛買入")
                         continue
+                    sale_trace.append(f"{bi}.{bu.name}")
                     m[A_SELL_BENCH + bi] = True
                     sell_meta[bi] = (bx, by, bu.name)
 
@@ -1220,6 +1235,16 @@ class LiveCommanderBridge:
                 m,
                 component_ids=comp_ids,
                 blocked_orb=blocked_orb,
+            )
+            sale_gate = ("未允許賣出" if not allow_sell else "本輪賣出上限" if sells_done >= sell_limit
+                         else "重認失敗上限" if sell_misses >= 2 else "開放")
+            roll_gate = ("開放" if m[A_REROLL] else "晶球騰位" if blocked_orb and bench_full and sell_meta
+                         else "金幣不足" if gold < 2 else "本輪刷新上限")
+            self.economy_trace = (
+                f"推演席位={len(state.bench)}/{state.max_bench} 判滿={bench_full} "
+                f"買格=[{','.join(buy_trace)}] 賣出={sale_gate} 可賣={len(sell_meta)} "
+                f"候補索引=[{','.join(sale_trace)}] 刷新={roll_gate} 升等可用={bool(m[A_LEVEL])} "
+                f"{getattr(self.think_engine, 'economy_trace', '')}"
             )
             out_neural = neural_ui if (self.active_brain == "ppo" and self.ppo_brain is not None) else fallback_neural
             self.last_neural_24 = out_neural

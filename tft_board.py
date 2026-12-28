@@ -285,6 +285,7 @@ class BoardPlan:
         self.targets = set()
         self.capacity = 0
         self.blocked = False
+        self.blocked_reason = ""
         self.free_reads = 0
         self.pending_pair = None
         self.equipment_learner = None
@@ -401,11 +402,16 @@ class BoardPlan:
         self.free_reads = self.free_reads+1 if self.capacity<9 else 0
         if self.capacity>=9:
             self.blocked = True
+            self.blocked_reason = "候補血條達9格"
         elif self.free_reads>=2:
             self.blocked = False
+            self.blocked_reason = ""
         if self.capacity < 9 or (stage and stage != prev_stage):
             self.merge_failed.clear()
         if stage and stage != prev_stage:
+            # OCR failures apply to this occupant in this round, not the slot forever.
+            self.board_unknown_misses.clear()
+            self.bench_unknown_misses.clear()
             self.swap_failed.clear()
             self.anvil_probed.clear()
             self.bench_failed_slots.clear()
@@ -415,9 +421,32 @@ class BoardPlan:
             self.special_scanned.clear()
             self.special_scan_limit = 1
             self.emblem_unconfirmed.clear()
-        self.known = {u:name for x,name in self.known.items() for u,_ in bench if abs(x-u)<22}
+        occupied = {bench_slot(x) for x,_ in bench}
+        self.ghost_bench_slots.intersection_update(occupied)
+        for cache in (self.bench_unknown_misses, self.inspected):
+            for slot in set(cache) - occupied:
+                cache.pop(slot)
+        # A drifting bar may have two old keys. Never resolve conflicting names
+        # by dictionary iteration order or assign one name to two detections.
+        known = {}
+        for u, _ in bench:
+            slot = bench_slot(u)
+            names = {n for x,n in self.known.items() if bench_slot(x) == slot and abs(x-u)<22}
+            if len(names) == 1 and sum(bench_slot(x)==slot for x,_ in bench)==1:
+                known[u] = names.pop()
+                self.ghost_bench_slots.discard(slot)
+        self.known = known
         self._sync_equipment_slots(board)
-        self.roles = {new:name for pos,name in self.roles.items() if (new:=self.same_tile(pos,board))}
+        prior = self.roles
+        self.roles = {}
+        for pos in board:
+            old = self.same_tile(pos, prior)
+            if old is not None and self.same_tile(old, board) == pos:
+                self.roles[pos] = prior[old]
+        tiles = {(round(x/40),round(y/40)) for x,y in board}
+        for cache in (self.board_unknown_misses, self.board_inspected):
+            for tile in set(cache) - tiles:
+                cache.pop(tile)
         self.itemized = {new for pos in self.itemized if (new:=self.same_tile(pos,board))}
         return True
 
@@ -426,6 +455,29 @@ class BoardPlan:
         matches = [p for p in board if abs(p[0]-pos[0])<30 and abs(p[1]-pos[1])<32]
         return matches[0] if len(matches)==1 else None
 
+    def remember_unit(self, pos, name, *, field=False):
+        """Replace all keys for one verified slot. None invalidates it for reinspection."""
+        x, y = pos
+        if field:
+            for old in list(self.roles):
+                if self.same_tile(pos, [old]):
+                    del self.roles[old]
+            tile = (round(x/40), round(y/40))
+            self.board_unknown_misses.pop(tile, None)
+            self.board_inspected.pop(tile, None)
+            if name:
+                self.roles[pos] = name
+        else:
+            slot = bench_slot(x)
+            for old in list(self.known):
+                if bench_slot(old) == slot:
+                    del self.known[old]
+            self.bench_unknown_misses.pop(slot, None)
+            self.inspected.pop(slot, None)
+            if name:
+                self.ghost_bench_slots.discard(slot)
+                self.known[x] = name
+
     def bought(self, before, after, name):
         if name not in self.stats or not preparation(after):
             return
@@ -433,7 +485,7 @@ class BoardPlan:
         added = [x for x,_ in new if all(abs(x-u)>45 for u,_ in old)]
         self.observe(after)
         if len(added)==1 and len(new)==len(old)+1 and preparation(before):
-            self.known[added[0]] = name
+            self.remember_unit((added[0], None), name)
 
     def next_inspection(self,bench,stage):
         # 空格換棋及辨識失敗都可在下一回合重新查詢，先查沒看過的格子。
@@ -1195,13 +1247,13 @@ class BoardPlan:
             for k in keys:
                 self.known.pop(k, None)
             if replacement:
-                self.known[replacement[0]] = replacement[1]
+                self.remember_unit((replacement[0], None), replacement[1])
 
         def commit(pos, replacement=None):
             self.equipment_slots.pop(self.same_tile(pos, self.equipment_slots), None)
             replace_source(replacement)
             if name:
-                self.roles[pos] = name
+                self.remember_unit(pos, name, field=True)
             self.bench_failed_slots.discard(slot)
             self.capacity = len(remaining) + int(replacement is not None)
             return True
@@ -1420,23 +1472,10 @@ class BoardPlan:
         latest = locate(final) if final is not None else None
         if not latest or not all(self.same_tile(a, [b]) for a, b in zip(pair, latest)):
             return None, "回合、視窗或兩格位置已變"
+        self.remember_unit(latest[1], reserve)
+        self.remember_unit(latest[0], field, field=True)
         if (reserve, field) != (bench_name, board_name):
             # 只校正看見的身分，絕不把新棋名代入這筆交換指令。
-            pos, (x, _) = latest
-            if reserve != bench_name:
-                for old in [k for k in self.known if bench_slot(k) == slot]:
-                    self.known.pop(old)
-                if reserve:
-                    self.known[x] = reserve
-                else:
-                    self.inspected.pop(slot, None)
-            if field != board_name:
-                for old in [p for p in self.roles if self.same_tile(board_pos, [p])]:
-                    self.roles.pop(old)
-                if field:
-                    self.roles[pos] = field
-                else:
-                    self.board_inspected.pop((round(pos[0]/40), round(pos[1]/40)), None)
             return None, f"棋名不符或未讀到 候補={reserve} 場上={field}"
         return latest, "通過"
 
@@ -1448,10 +1487,8 @@ class BoardPlan:
         original = roster(before)[0] if before is not None else []
         anchor = self.same_tile(board_pos, original)
         others = [p for p in original if p != anchor]
-        require_both = False
 
         def locate(frame):
-            nonlocal require_both
             if frame is None:
                 return None
             board, bench = roster(frame)
@@ -1467,8 +1504,6 @@ class BoardPlan:
                     return None
                 targets = [p for p in board if p not in kept and abs(p[0]-anchor[0]) < 30
                            and abs(p[1]-anchor[1]) < 60]
-                if targets:
-                    require_both = True
             if len(targets) == len(matches) == 1 and not self.collapsed(bench):
                 return targets[0], matches[0]
 
@@ -1477,22 +1512,23 @@ class BoardPlan:
 
         def stable_pair(samples):
             previous = None
+            seen = located = 0
             for frame in samples:
                 if frame is None:
+                    print(f"[交換覆核] 觀察中斷 取樣={seen} 可定位={located}")
                     return None
                 pair = locate(frame)
+                seen += 1
+                located += int(pair is not None)
                 if same_pair(previous, pair):
                     return pair
                 previous = pair
+            print(f"[交換覆核] 無連續穩定配對 取樣={seen} 可定位={located}")
 
         # 先清除兩格的舊座標，避免血條漂移留下重複棋名，或未確認時沿用舊身分。
-        for x in [x for x in self.known if bench_slot(x) == slot]:
-            self.known.pop(x)
-        for pos in [p for p in self.roles if self.same_tile(board_pos, [p])]:
-            self.roles.pop(pos)
+        self.remember_unit((bench_x, None), None)
+        self.remember_unit(board_pos, None, field=True)
         old_slots = self.equipment_slots.pop(self.same_tile(board_pos, self.equipment_slots), None)
-        self.inspected.pop(slot, None)
-        self.board_inspected.pop(tile, None)
 
         if not bench_name or not board_name or bench_name == board_name:
             return None
@@ -1504,12 +1540,10 @@ class BoardPlan:
                 return None
             (fx, fy), (bx, by) = pair
             bench_read = inspect_slot(bx, by + 48, verify_only=True)
-            field_read = None
-            # 大幅偏移時以場上棋名覆核。補拖前兩格都必須仍是原來的棋子。
+            # One readable name cannot establish the identity of the other occupant.
             shifted = not self.same_tile(board_pos, [(fx, fy)])
-            if not bench_read or shifted or require_both or (retry_drag and bench_read == bench_name):
-                field_read = inspect_slot(fx, fy + 48, field=True, verify_only=True)
-            if not (bench_read or field_read) or (shifted and not field_read):
+            field_read = inspect_slot(fx, fy + 48, field=True, verify_only=True)
+            if not (bench_read and field_read):
                 print(f"[交換覆核] 第{attempt+1}次 身分不足 候補={bench_read} 場上={field_read} 偏移={shifted}")
                 return None
             latest_frame = current()
@@ -1517,18 +1551,16 @@ class BoardPlan:
             if latest_frame is not None and not latest:
                 # 詳情面板剛關閉時可能遮住血條，只沿用尚未取樣的幀補讀。
                 latest = stable_pair(frames)
-            if not same_pair(pair, latest) or (require_both and not (bench_read and field_read)):
+            if not same_pair(pair, latest):
                 print(f"[交換覆核] 第{attempt+1}次 詳情關閉後位置未確認 {pair} → {latest}")
                 return None
 
-            def matches(bench, field):
-                return (not bench_read or bench_read == bench) and (not field_read or field_read == field)
-
-            pos, (x, _) = latest
-            if matches(board_name, bench_name):
-                self.roles[pos], self.known[x] = bench_name, board_name
+            pos, reserve = latest
+            if (bench_read, field_read) == (board_name, bench_name):
+                self.remember_unit(pos, field_read, field=True)
+                self.remember_unit(reserve, bench_read)
                 return True
-            if not matches(bench_name, board_name):
+            if (bench_read, field_read) != (bench_name, board_name):
                 print(f"[交換覆核] 第{attempt+1}次 配對不符 候補={bench_read} 場上={field_read}")
                 return None
             if attempt == 0 and retry_drag and bench_read == bench_name and field_read == board_name:
@@ -1537,7 +1569,8 @@ class BoardPlan:
                     return None
                 continue
             self.swap_failed.add((slot, *tile))
-            self.roles[pos], self.known[x] = board_name, bench_name
+            self.remember_unit(pos, field_read, field=True)
+            self.remember_unit(reserve, bench_read)
             if old_slots is not None:
                 self.equipment_slots[pos] = old_slots
             return False

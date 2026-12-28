@@ -1,0 +1,228 @@
+"""Offline regression tests for loot, identity verification and read-only diagnostics."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+import pc_tft_fly_v3_yolo as game
+from tft_board import BoardPlan, bench_slot
+from tft_orbs import OrbDetector, crossing
+
+
+class OrbScaleTests(unittest.TestCase):
+    def setUp(self):
+        self.detector = OrbDetector()
+        self.frame = np.full((1057, 1920, 3), 48, np.uint8)
+
+    def test_large_and_regular_sizes_and_no_duplicate_centres(self):
+        with np.load(Path(__file__).with_name("orb_model.npz")) as archive:
+            refs = archive["refs"]
+        for size in (76, 120, 160, 208):
+            for im in refs:
+                with self.subTest(size=size):
+                    frame = self.frame.copy()
+                    frame[400:400+size, 850:850+size] = cv2.resize(im, (size, size))
+                    points = self.detector.find(frame)
+                    self.assertEqual(len(points), 1)
+                    x, y, corr = points[0]
+                    self.assertGreaterEqual(corr, .62)
+                    self.assertLess(abs(x*1920-850-size/2), 10)
+                    self.assertLess(abs(y*1057-400-size/2), 10)
+                    self.assertLess(abs(self.detector.sizes[points[0]]-size), 18)
+
+    def test_hue_gradient_large_question_mark(self):
+        with np.load(Path(__file__).with_name("orb_model.npz")) as archive:
+            refs = archive["refs"]
+        for size in (124, 160, 208):
+            for sample in refs:
+                frame = self.frame.copy()
+                hsv = cv2.cvtColor(cv2.resize(sample, (size,size)), cv2.COLOR_BGR2HSV)
+                hsv[:,:,0] = (hsv[:,:,0].astype(np.int32) + np.arange(size)*180//size) % 180
+                frame[400:400+size,850:850+size] = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+                found = self.detector.find(frame)
+                self.assertEqual(len(found), 1)
+                x,y,score = found[0]
+                self.assertLess(abs(x*1920-850-size/2), 12)
+                self.assertLess(abs(y*1057-400-size/2), 12)
+                self.assertGreaterEqual(score, .62)
+
+    def test_reject_plain_ring_and_outside_arena(self):
+        with np.load(Path(__file__).with_name("orb_model.npz")) as archive:
+            self.frame[400:560, 50:210] = cv2.resize(archive["refs"][0], (160,160))
+        cv2.circle(self.frame, (950, 500), 76, (200, 200, 200), 5)
+        self.assertFalse(self.detector.find(self.frame))
+        self.assertFalse(self.detector.sizes)
+
+    def test_retry_can_change_axis_and_respects_both_frames(self):
+        target = (950/1920, 500/1057, .88)
+        first = crossing(self.frame, target)
+        initial = self.frame.copy()
+        x,y = first[0]
+        initial[y-62:y-57,x-30:x+30] = (0,220,0)
+        self.assertTrue(game.orb_point_blocked(initial, (x, y)))
+        for frame in (initial, self.frame):
+            route = game.orb_route(frame, self.frame, target, True, crossing,
+                                   alternatives=game.orb_crossings(frame, crossing, first))
+            self.assertTrue(game.orb_segment_reaches(route, (950,500)))
+            self.assertNotEqual(route, first)
+            for point in route:
+                self.assertFalse(game.orb_point_blocked(frame, point))
+
+    def test_occupied_endpoints_do_not_allow_direct_click(self):
+        ball = (950/1920, 500/1057, .88)
+        with patch.object(game, "orb_point_blocked", return_value=True):
+            result = game.orb_route(self.frame, self.frame, ball, True, crossing,
+                                    alternatives=game.orb_crossings(self.frame, crossing))
+        self.assertEqual(result, ())
+
+
+class IdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.b = BoardPlan(0)
+        self.src = (642,684)
+        self.dst = (672,384)
+        self.slot = bench_slot(642)
+        self.tile = (17,10)
+        self.plan = ("SWAP", (642,731), (672,432), (self.dst,642,"納瑟斯","歐拉夫"))
+        self.b.known[642] = "納瑟斯"
+        self.b.roles[self.dst] = "歐拉夫"
+        mock = patch("tft_board.roster", return_value=([self.dst],[self.src]))
+        self.roster = mock.start()
+        self.addCleanup(mock.stop)
+
+    def test_slot_reuse_and_ghost_recovery(self):
+        self.b.ghost_bench_slots.add(self.slot)
+        self.b.bench_unknown_misses[self.slot] = 2
+        self.b.inspected[self.slot] = "3-5"
+        self.roster.return_value = ([self.dst],[(408,690)])
+        self.b.observe(1, "3-5")
+        self.assertNotIn(self.slot, self.b.ghost_bench_slots)
+        self.assertFalse(self.b.known)
+        self.assertEqual(self.b.next_inspection([self.src], "3-5"), self.src)
+
+    def test_ocr_cooldown_does_not_follow_next_round(self):
+        self.b.observe(1,"3-5")
+        self.b.roles.clear()
+        self.b.known.clear()
+        self.b.board_unknown_misses[self.tile] = 2
+        self.b.bench_unknown_misses[self.slot] = 2
+        self.assertIsNone(self.b.next_inspection([self.src],"3-5"))
+        self.assertIsNone(self.b.next_board_inspection([self.dst],"3-5"))
+        self.b.observe(1,"3-6")
+        self.assertEqual(self.b.next_inspection([self.src],"3-6"), self.src)
+        self.assertEqual(self.b.next_board_inspection([self.dst],"3-6"), self.dst)
+
+    def test_ambiguous_identity_is_not_copied(self):
+        self.b.roles[(674,386)] = "希格斯"
+        self.b.known[643] = "伊莉絲"
+        self.b.observe(1,"3-5")
+        self.assertEqual(self.b.roles, {})
+        self.assertEqual(self.b.known, {})
+
+    def test_verified_identity_replaces_drift_and_ghost(self):
+        self.b.ghost_bench_slots.add(self.slot)
+        self.b.bench_unknown_misses[self.slot] = 2
+        self.b.remember_unit((645,690),"伊莉絲")
+        self.assertEqual(self.b.known, {645:"伊莉絲"})
+        self.assertNotIn(self.slot, self.b.ghost_bench_slots)
+        self.assertNotIn(self.slot, self.b.bench_unknown_misses)
+
+    def test_stale_target_cancels_and_repairs_identity(self):
+        read = Mock(side_effect=["納瑟斯","希格斯"])
+        pair, reason = self.b.confirm_swap_pair(self.plan, 1, read, lambda: 2)
+        self.assertIsNone(pair)
+        self.assertIn("希格斯",reason)
+        self.assertEqual(self.b.roles, {self.dst:"希格斯"})
+
+    def test_only_one_read_is_not_a_swap(self):
+        retry = Mock()
+        ok = self.b.verify_swap_frames(self.plan,[1,2],Mock(side_effect=["歐拉夫",None]),lambda: 3,
+                                       retry_drag=retry, before=0)
+        self.assertIsNone(ok)
+        retry.assert_not_called()
+        self.assertFalse(self.b.roles or self.b.known)
+
+    def test_late_stability_and_both_names(self):
+        self.roster.side_effect = lambda i: ([],[]) if 1 <= i <= 8 else ([self.dst],[self.src])
+        ok = self.b.verify_swap_frames(self.plan,range(1,11),Mock(side_effect=["歐拉夫","納瑟斯"]),
+                                       lambda: 11,before=0)
+        self.assertTrue(ok)
+        self.assertEqual(self.b.roles, {self.dst:"納瑟斯"})
+        self.assertEqual(self.b.known, {642:"歐拉夫"})
+
+    def test_interruption_stops_sampling_and_retry(self):
+        read, retry = Mock(), Mock()
+        self.assertIsNone(self.b.verify_swap_frames(self.plan,[1,None,2,3],read,lambda: 4,
+                                                   retry_drag=retry,before=0))
+        read.assert_not_called()
+        retry.assert_not_called()
+
+    def test_only_original_pair_can_retry_once(self):
+        retry = Mock(return_value=[3,4])
+        read = Mock(side_effect=["納瑟斯","歐拉夫","歐拉夫","納瑟斯"])
+        ok = self.b.verify_swap_frames(self.plan,[1,2],read,lambda: 5,retry_drag=retry,before=0)
+        self.assertTrue(ok)
+        retry.assert_called_once_with(self.src,self.dst)
+
+    def test_lock_source_clears_only_after_two_free_reads(self):
+        bench = [(408+i*121,690) for i in range(9)]
+        self.roster.return_value = ([self.dst],bench)
+        self.b.observe(1,"3-5")
+        self.assertIn("9格",self.b.blocked_reason)
+        self.roster.return_value = ([self.dst],bench[:-1])
+        self.b.observe(1,"3-5")
+        self.assertTrue(self.b.blocked)
+        self.b.observe(1,"3-5")
+        self.assertFalse(self.b.blocked)
+        self.assertFalse(self.b.blocked_reason)
+
+
+class EconomyTraceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from tft_live_bridge import LiveCommanderBridge
+        from tft_ppo_brain import PPOBrain
+        from tft_ppo_env import Shared, N_ACTIONS
+        shared = Shared()
+        with tempfile.TemporaryDirectory() as directory:
+            cls.bridge = LiveCommanderBridge(ppo_brain=PPOBrain(shared.obs_dim, N_ACTIONS),
+                                             ppo_path=Path(directory)/"isolated.pt",
+                                             autonomous=True, device="cpu", think_mode=True)
+
+    def decide(self, count, locked, *, gold=81, prep=True, allow_sell=True):
+        b = BoardPlan(0)
+        names = list(b.stats)
+        b.known = {408+121*i:names[i] for i in range(count)}
+        b.roles = {(500+100*i,420):names[10+i] for i in range(5)}
+        b.blocked = locked
+        self.bridge.on_stage_change("3-5", 47)
+        result = self.bridge.decide_economy(
+            b, np.zeros((4,4,3), np.uint8), names[20:25], gold, 5, [],
+            board_positions=list(b.roles), bench_positions=[(x,690) for x in b.known],
+            stage="3-5", hp=47, allow_sell=allow_sell, in_prep=prep)
+        return result, self.bridge.economy_trace
+
+    def test_observed_eight_and_logical_full_are_distinct(self):
+        decision, trace = self.decide(8,True)
+        self.assertIn("推演席位=8/9 判滿=True",trace)
+        self.assertIn("滿席且不合星",trace)
+        self.assertIn("刷新推演=",trace)
+        self.assertIn("最高="+decision.act_code,trace)
+        self.assertIn("WAIT=",trace)
+
+    def test_full_and_sell_guard(self):
+        _, trace = self.decide(9,True,allow_sell=False)
+        self.assertIn("模擬無位",trace)
+        self.assertIn("未允許賣出",trace)
+        self.assertIn("可賣=0",trace)
+
+    def test_no_stale_trace_for_combat_or_missing_gold(self):
+        self.assertIn("候選分數",self.decide(5,False)[1])
+        for kwargs in (dict(prep=False),dict(gold=None)):
+            decision, trace = self.decide(5,False,**kwargs)
+            self.assertEqual(trace,"")
+            self.assertEqual(decision.act_code,"WAIT")
+            self.assertIn("WAIT",decision.summary)

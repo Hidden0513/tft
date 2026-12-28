@@ -855,6 +855,10 @@ class ThinkEngine:
         cat = self.catalog
         clearance = self.get_clearance_queue(state)
         clearance_map = {v.index: v for v in clearance}
+        # Record only branches already evaluated. Never replay inference for diagnostics.
+        self.economy_trace = f"保留金={reserve_floor} 急迫度={urgency:.2f} 清倉名單={len(clearance)}"
+        roll_trace = "未開放"
+        sell_skips = []
 
         # 特殊情況：晶球滿席受阻，立刻由統一價值佇列賣出最低分牌騰位
         if blocked_orb and len(state.bench) >= state.max_bench:
@@ -863,6 +867,7 @@ class ThinkEngine:
             if legal_sells:
                 worst = min(legal_sells, key=lambda v: v.score)
                 reason = f"晶球滿席騰位: 賣最低價值 {worst.name}(val={worst.score:.1f})"
+                self.economy_trace += " 滿席晶球優先"
                 self.memory.last_reason = reason
                 return (
                     PlanRecommendation(
@@ -1020,6 +1025,8 @@ class ThinkEngine:
                         reason=sell_reason,
                     )
                 )
+            else:
+                sell_skips.append(bi)
 
         # 分支族 3：F_LEVEL 多步升等推演（直接推演連按 k 次升上 level+1 並補上備戰席最強單位！）
         if legal_mask[A_LEVEL] and state.level < MAX_LEVEL and gold >= 4:
@@ -1101,7 +1108,10 @@ class ThinkEngine:
                 (state.level >= 6 and g_roll >= reserve_floor and (gold >= 52 or urgency >= 0.45))
                 or (urgency >= 0.62 and state.level >= min(6, ideal_lv) and g_roll >= reserve_floor)
             )
+            roll_trace = ("滿席條件未過" if can_tempo_roll else
+                          "低於保留金" if g_roll < reserve_floor else "等級或急迫度條件未過")
             if can_tempo_roll and (len(state.bench) < state.max_bench or gold >= 58 or urgency >= 0.65):
+                roll_trace = "已評分"
                 roll_gain = self._roll_ev_lookahead(state, g_roll, urgency)
                 at_target_bonus = 3.2 if (state.level >= ideal_lv and state.level >= 7) else 0.0
                 sc_after_cost = self._score_lookahead_state(
@@ -1120,6 +1130,10 @@ class ThinkEngine:
                 )
 
         best_plan = max(candidates, key=lambda c: c.beam_score)
+        scores = ",".join(f"{c.act_code}{c.sell_bench_idx if c.act_code == 'SELL' else ''}={c.beam_score:.2f}"
+                          for c in candidates)
+        self.economy_trace += (f" 未擁擠且不增息略過賣出={sell_skips} 刷新推演={roll_trace} 候選分數=[{scores}] "
+                               f"最高={best_plan.act_code} 依據={best_plan.reason}")
         self.memory.last_reason = best_plan.reason
         return best_plan, activity_vec
 
