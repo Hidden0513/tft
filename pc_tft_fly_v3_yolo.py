@@ -26,7 +26,10 @@ import torch
 from ultralytics import YOLO
 
 from tft_auto_queue import AutoQueueManager, load_ocr_engine, normalize, observe_lobby, read_ocr, select_monitor
-from tft_carousel import carousel_visible, ring_units, intercept, tactician, contact, on_ring, should_stop_carousel
+from tft_carousel import (
+    carousel_visible, ring_units, intercept, tactician, contact, on_ring,
+    should_stop_carousel, angle, delta,
+)
 from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match, recheck_replay
 from tft_strategy import reserve as bank_reserve
 from tft_fly_learning import NormalSessionLearner, resting_pn
@@ -3563,7 +3566,7 @@ def main():
                         continue
                     if (playing and stage!=resumed_stage and stage[0] != "1" and stage.endswith("-4")
                             and not shop_open and not anvil_pending and carousel_visible(frame)):
-                        if "PICK_DONE" in used:
+                        if "PICK_DONE" in used or "PICK_ABORT" in used:
                             emit_flylock("WAIT", stage + " 選秀已完成等待回場",
                                          pulse(not stopped.is_set()), hp, None, controlling=not stopped.is_set())
                             time.sleep(.32)
@@ -3613,22 +3616,39 @@ def main():
                             carousel_contact_at = time.monotonic()
                             last_carousel = time.monotonic() + 0.9
                             print(f"[選秀] {stage} 接近棋子，暫停確認是否已拿到（未拿到將追下一顆）")
+                        # Leaving the ring is not proof that the tactician picked
+                        # a unit.  Require the contacted target to disappear from
+                        # the tracked ring as well, otherwise tracking loss was
+                        # incorrectly reported as PICK_DONE.
+                        target_missing_after_contact = bool(
+                            carousel_heading is not None
+                            and (not now or min(abs(delta(angle(u), carousel_heading)) for u in now) > .45)
+                        )
                         picked_after_contact = bool(
                             carousel_contact_at is not None
                             and (time.monotonic() - carousel_contact_at) >= 1.0
                             and player is not None
                             and not on_ring(player)
+                            and target_missing_after_contact
                         )
                         fail_sec = (time.monotonic() - carousel_fail_since) if carousel_fail_since is not None else 0.0
+                        picked_or_transitioned = bool(carousel_transitioned or picked_after_contact)
                         stop_car, stop_reason = should_stop_carousel(
                             released=released,
                             zero_candidate_streak=carousel_zero_streak,
                             ring_track_fail_sec=fail_sec,
-                            picked_or_transitioned=bool(carousel_transitioned or picked_after_contact),
+                            picked_or_transitioned=picked_or_transitioned,
                         )
                         if stop_car:
-                            used.append("PICK_DONE")
-                            print(f"[選秀] {stage} 自動停手：{stop_reason}")
+                            if picked_or_transitioned:
+                                used.append("PICK_DONE")
+                                print(f"[選秀] {stage} 自動停手：已確認拿牌或畫面轉場（{stop_reason}）")
+                            else:
+                                # Stop this carousel safely, but keep the log
+                                # honest and never feed a false pickup signal to
+                                # the dashboard or online learner.
+                                used.append("PICK_ABORT")
+                                print(f"[選秀] {stage} 自動停手：未確認拿牌，停止追蹤（{stop_reason}）")
                             emit_flylock("WAIT", stage + " 選秀停手",
                                          pulse(not stopped.is_set()), hp, None, controlling=not stopped.is_set())
                             time.sleep(.25)
@@ -3991,8 +4011,7 @@ def main():
                                 orb_paths[key] = route
                             print(f"[{kind}] {stage} 嘗試 ({x},{y}) 相似度={ball[2]:.2f}")
                             used.append("LOOT_ORB")
-                            if live_bridge is not None and live_bridge.think_engine.power_search:
-                                shop_turns.picked_up()
+                            orb_confirmed = False
                             time.sleep(.72)
                             if safe():
                                 after = current()
@@ -4005,6 +4024,7 @@ def main():
                                     if (can_collect(confirm) and not any(near(ball,p) for p in detect(confirm))
                                             and (kind != "晶球" or (match_stage(confirm, ocr_engine)==stage and safe()))):
                                         print(f"[{kind}] {stage} ({x},{y}) 同回合連續兩幀消失")
+                                        orb_confirmed = kind == "晶球"
                                         if kind=="金幣" and safe() and shop_open:
                                             ending = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
                                             balance = read_balance(ending,ocr_engine) if match_stage(ending,ocr_engine)==stage else None
@@ -4020,6 +4040,12 @@ def main():
                                     if orb_stuck[sk] >= 2:
                                         orb_ignore.append(ball[:2])
                                         print(f"[晶球] {stage} 連續多回合未消失，將 ({x},{y}) 加入本場假目標略過名單")
+                            if (live_bridge is not None and live_bridge.think_engine.power_search
+                                    and (kind != "晶球" or orb_confirmed)):
+                                # Do not force a shop re-read before an orb has
+                                # actually disappeared.  The next loop must get
+                                # a chance to retry the same target first.
+                                shop_turns.picked_up()
                             break
                         else:
                             if not shop_turn and shop_open and stage!=resumed_stage and home and bench and safe():

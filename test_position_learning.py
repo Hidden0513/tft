@@ -140,6 +140,19 @@ class FormationTests(unittest.TestCase):
             has_open_space=True, stage="2-2", allow_equip=False)
         self.assertEqual(move[:2], ("BENCH",(529,737)))
 
+    def test_deploy_does_not_depend_on_stale_board_population_prompt(self):
+        """A missed blue population hint must not suppress a valid bench move."""
+        a, b = self.names(1)[:2]
+        self.board.roles = {(607,441): a}
+        self.board.known = {408: b}
+        move = self.bridge.choose_board_plan(
+            self.board, None, 2, [],
+            board_positions=list(self.board.roles),
+            bench_positions=[(408,690)],
+            has_open_space=False, stage="2-2", allow_equip=False)
+        self.assertIsNotNone(move)
+        self.assertEqual(move[:2], ("BENCH", (408,737)))
+
     def test_affordable_empty_slot_precedes_more_xp_or_roll(self):
         names = self.names(1)
         self.board.roles = {(607+i*115,441):n for i,n in enumerate(names[:5])}

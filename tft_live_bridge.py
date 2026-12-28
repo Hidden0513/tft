@@ -785,7 +785,11 @@ class LiveCommanderBridge:
             # 1. 上棋（DEPLOY）：依統一保留價值 + 先驗挑最強非重複棋上場
             # A level or merge can open another slot after the old two-drag limit.
             deploy_limit = max(2, safe_level) if search else 2
-            if occupied < safe_level and open_space and used.count("BENCH") < deploy_limit:
+            # Moving a bench unit onto an empty board tile does not require a
+            # free bench slot.  `has_space()` is only the board population hint
+            # and can be absent for a frame, while the destination check below
+            # already proves that the board tile is usable.
+            if occupied < safe_level and used.count("BENCH") < deploy_limit:
                 unique_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
                 unknown_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
                 dup_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
@@ -982,7 +986,7 @@ class LiveCommanderBridge:
             obs_t = torch.as_tensor(obs_np[None], device=self.device)
 
             # 1. 上棋（DEPLOY）：預設禁止上重複 1★ 同名棋，除非場上未滿且備戰席無其他不重複單位
-            if len(board) < safe_level and open_space and used.count("BENCH") < 2:
+            if len(board) < safe_level and used.count("BENCH") < 2:
                 unique_dep: dict[int, tuple[int, int, Optional[str]]] = {}
                 dup_dep: dict[int, tuple[int, int, Optional[str]]] = {}
                 for bi, bu in enumerate(state.bench[:MAX_BENCH]):
@@ -1105,7 +1109,7 @@ class LiveCommanderBridge:
             min_swap_delta=0.65,
         )
 
-        if len(board) < safe_level and open_space and used.count("BENCH") < 2:
+        if len(board) < safe_level and used.count("BENCH") < 2:
             has_non_dup_bench = any(
                 (board_plan.known.get(bx) not in board_known_names)
                 and board_plan.can_fit(board_plan.known.get(bx), safe_level, board)
