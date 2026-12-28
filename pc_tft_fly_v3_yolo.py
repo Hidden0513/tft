@@ -494,6 +494,38 @@ def orb_segment_reaches(route, target, tolerance=12):
     return 42 <= along <= length-42 and abs(x*dy - y*dx) <= tolerance*length
 
 
+class ShopTurns:
+    """One round of scheduling. Never store a shop image, action or click target."""
+
+    def __init__(self):
+        self.pending = False
+        self.checked = False
+        self.replanned = False
+
+    def picked_up(self):
+        if not self.checked:
+            self.pending = True
+
+    def take(self, *, shop_open, home, board, bench, transferring, resumed):
+        if not (self.pending and shop_open and home and board and bench
+                and not transferring and not resumed):
+            return False
+        self.pending = False  # A missed read must not starve later pickups.
+        return True
+
+    def observed(self):
+        self.checked = True
+        self.pending = False
+
+    def replan(self, reason):
+        temporary = reason in {"回合未讀到", "商店未確認", "金幣未讀到"} or (
+            reason.startswith("覆核期間畫面變動(") and "卡圖" not in reason and "牌名" not in reason)
+        if not temporary or self.replanned:
+            return False
+        self.pending = self.replanned = True
+        return True
+
+
 def orb_route(frame, fresh, ball, retry, crossing, *, deferred=None, alternatives=None):
     """只暫存無路時的遮擋狀態。None 表示短暫略過，空路徑表示這次找不到落點。"""
     center = round(ball[0]*1920), round(ball[1]*1057)
@@ -3168,6 +3200,7 @@ def main():
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
         orb_tries = {}
         orb_paths = {}
+        shop_turns = ShopTurns()
         orb_deferred = {}
         orb_ignore = []
         orb_stuck = {}
@@ -3458,6 +3491,7 @@ def main():
                         if playing:
                             orb_tries.clear()
                             orb_paths.clear()
+                            shop_turns = ShopTurns()
                             orb_deferred.clear()
                             board_plan.merge_failed.clear()
                             if live_bridge is not None:
@@ -3834,9 +3868,18 @@ def main():
                             return home and preparation(img) and not board_plan.collapsed(roster(img)[1])
                         loot = []
                         transferring = board_plan.recovery or (recycle and recycle.state not in ("search","stop","done"))
+                        # A successful input restarts the loop. In a busy loot scene
+                        # every new frame used to enter pickup again until combat.
+                        # Only yield a fresh frame, never reuse the pre-move shop.
+                        shop_turn = shop_turns.take(
+                            shop_open=shop_open,
+                            home=home, board=board, bench=bench, transferring=transferring,
+                            resumed=stage == resumed_stage)
                         is_pve_stage = stage.startswith("1-") or stage.endswith("-7")
                         orb_cap = 7 if is_pve_stage else 3
-                        if not transferring and can_collect(frame) and used.count("LOOT_ORB") < orb_cap:
+                        if shop_turn:
+                            print(f"[經濟診斷] {stage} 優先重讀商店 候補={len(bench)} 攔截後重算={shop_turns.replanned}")
+                        elif not transferring and can_collect(frame) and used.count("LOOT_ORB") < orb_cap:
                             loot.extend(("金幣",p,coins) for p in coins(frame) if not any(near(ig, p) for ig in orb_ignore))
                             if orbs:
                                 min_sim = 0.0 if is_pve_stage else 0.62
@@ -3897,6 +3940,8 @@ def main():
                                 orb_paths[key] = route
                             print(f"[{kind}] {stage} 嘗試 ({x},{y}) 相似度={ball[2]:.2f}")
                             used.append("LOOT_ORB")
+                            if live_bridge is not None and live_bridge.think_engine.power_search:
+                                shop_turns.picked_up()
                             time.sleep(.72)
                             if safe():
                                 after = current()
@@ -3926,7 +3971,7 @@ def main():
                                         print(f"[晶球] {stage} 連續多回合未消失，將 ({x},{y}) 加入本場假目標略過名單")
                             break
                         else:
-                            if shop_open and stage!=resumed_stage and home and bench and safe():
+                            if not shop_turn and shop_open and stage!=resumed_stage and home and bench and safe():
                                 level = get_level(frame,ocr_engine)
                                 if board_plan.recovery and board_plan.recovery.state in ("done","stop"):
                                     board_plan.recovery = None
@@ -4312,7 +4357,7 @@ def main():
                                         used.append("INSPECT")
                                         inspect_slot(x,y+48)
                                         continue
-                            elif shop_open and stage!=resumed_stage and home and board and preparation(frame) and not board_plan.collapsed(bench) and scans_done() < scan_cap and safe():
+                            elif not shop_turn and shop_open and stage!=resumed_stage and home and board and preparation(frame) and not board_plan.collapsed(bench) and scans_done() < scan_cap and safe():
                                 target_b = board_plan.next_board_inspection(board, stage)
                                 if target_b:
                                     x,y = target_b
@@ -4512,6 +4557,9 @@ def main():
                     now = time.monotonic()
                     print(f"[買棋覆核] {stage} {code} 目標={shop_names[slot]!r} 金幣={gold} "
                           f"覆核={now-start:.2f}s dt={now-last_hud:.2f}s 結果={reason}")
+                    if (live_bridge is not None and live_bridge.think_engine.power_search
+                            and shop_turns.replan(reason)):
+                        print(f"[經濟診斷] {stage} {code} 暫時攔截 下次新幀重算一次 原因={reason}")
                     return reason == "通過"
 
                 def confirm_purchase_result(source, code, first_delay):
@@ -4773,6 +4821,8 @@ def main():
                                 in_prep=in_prep_now,
                                 board_full_ui=(not has_open_now),
                             )
+                            if in_prep_now and gold is not None and any(shop_names):
+                                shop_turns.observed()
                             print(f"[經濟診斷] {stage} 第{burst_idx+1}拍 金幣={gold} 血量={hp} 等級={cur_lv} "
                                   f"備戰判定={in_prep_now} 上場={len(cur_board)} 候補血條={len(cur_bench)} "
                                   f"記憶格數={board_plan.capacity} 已認名={len(board_plan.known)} "
