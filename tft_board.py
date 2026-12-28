@@ -947,7 +947,7 @@ class BoardPlan:
             self.itemized.add(pos)
         self.equipment_slots[pos] = 3 if name == "竊賊手套" else min(3, used + 1)
 
-    def verify_special_slots(self, target, name, y, before_tile, first, second):
+    def verify_special_slots(self, target, name, y, before_tile, first, second, *, record_item=True):
         """整件穿戴只在原格持續改變、同一目標仍可見時記帳。"""
         if not name or name in COMPONENT_ITEMS.values():
             return
@@ -965,22 +965,50 @@ class BoardPlan:
             if previous is not None and not self.same_tile(previous, [pos]):
                 return
             previous = pos
-        self.record_completed_item(previous, name)
+        if record_item:
+            self.record_completed_item(previous, name)
         return previous
 
-    def verify_emblem_frames(self, target, name, y, before, frames):
-        """原徽章離欄、其餘圖示仍在且同一目標連續可見，才登記一次穿戴。"""
+    @staticmethod
+    def _tray_visible(before, frame, src):
+        # 整欄遮黑也會讓圖示消失。原格左右兩側的欄框必須仍在。
+        sx, sy = src
+        for left in (sx-30, sx+24):
+            edge = np.s_[sy-18:sy+18, left:left+6]
+            if cv2.absdiff(before[edge], frame[edge]).mean() > 12:
+                return False
+        return True
+
+    def verify_emblem_frames(self, target, name, y, before, frames, *, record_item=True):
+        """徽章或成裝離欄、其餘圖示仍在且同一目標連續可見，才登記一次穿戴。"""
         slots = self.special_item_slots(before)
         source = next((sig for row, _, sig in slots if row == y), None)
-        if source is None or self.equipment_full(target):
+        if source is None or (record_item and self.equipment_full(target)):
             return None
         remaining = [sig for row, _, sig in slots if row != y]
+        basic = [kind for kind, _ in self.components(before)]
         tile = before[y-15:y+15, 17:47]
         previous = None
+        unchanged = 0
+        changed = False
         for frame in frames:
             if frame is None:
                 return None
+            if (not self._tray_visible(before, frame, (32,y))
+                    or [kind for kind, _ in self.components(frame)] != basic):
+                changed = True
+                previous = None
+                unchanged = 0
+                continue
             current = self.special_item_slots(frame)
+            board, bench = roster(frame)
+            same = (len(current) == len(slots)
+                    and all(a == b and self.same_special_icon(sig, old)
+                            for (a, _, sig), (b, _, old) in zip(current, slots))
+                    and cv2.absdiff(frame[y-15:y+15, 17:47], tile).mean() <= 8.5)
+            changed |= not same
+            unchanged = unchanged + 1 if (same and bench and not self.collapsed(bench)
+                                          and self.same_tile(target, board)) else 0
             if (len(current) != len(remaining)
                     or cv2.matchTemplate(frame[y-15:y+15, 17:47], tile, cv2.TM_CCOEFF_NORMED)[0, 0] >= .90
                     or any(row == y and self.same_special_icon(sig, source) for row, _, sig in current)
@@ -988,12 +1016,11 @@ class BoardPlan:
                 previous = None
                 continue
             if previous is not None:
-                pos = self.verify_special_slots(target, name, y, tile, previous, frame)
+                pos = self.verify_special_slots(target, name, y, tile, previous, frame, record_item=record_item)
                 if pos is not None:
-                    self.itemized.add(pos)
                     return True
             previous = frame
-        return None
+        return False if unchanged >= 3 and not changed else None
 
     def _is_equip_blacklisted(self, pos):
         return self.equipment_full(pos) or any(
@@ -1020,7 +1047,8 @@ class BoardPlan:
             pos = self.same_tile(pos, avail_board)
             if not pos or self.failed.get(need,0)>=2:
                 return
-            for kind,src in parts:
+            # 同類組件取最後一格，扣件後才不會被下一個相同圖示補位。
+            for kind,src in reversed(parts):
                 if kind==need:
                     return "EQUIP",src,(pos[0],pos[1]+48),(kind,None,sum(k==kind for k,_ in parts),result)
             return
@@ -1064,7 +1092,7 @@ class BoardPlan:
                     if self.targets and champ not in self.targets and self.stats.get(champ, {}).get("cost", 9) <= 2:
                         return 2
                     return 1
-                src = next(src for kind,src in parts if kind==first)
+                src = next(src for kind,src in reversed(parts) if kind==first)
                 key = (first,second,count,result)
                 if fallback is None:
                     x,y = max(sorted(targets),key=lambda p:(self.guide.fit(result,self.roles[p]) if p in self.roles else 0,
@@ -1151,8 +1179,43 @@ class BoardPlan:
         if used.count("EQUIP") < 4:
             return self.equip(frame,board,strict=bool(self.observed_stage))
 
+    def drag_ready(self, plan, before, latest):
+        """送出前只核對原指令，不重選棋子或配裝。"""
+        if latest is None:
+            return "回合或商店未確認"
+        code, (sx, sy), (tx, ty), key = plan
+        old_board, old_bench = roster(before)
+        board, bench = roster(latest)
+        if (not bench or self.collapsed(bench) or len(bench) != len(old_bench)
+                or len(board) != len(old_board) or any(not self.same_tile(p, board) for p in old_board)):
+            return "棋盤或候補變動"
+        if code == "POSITION":
+            source = self.same_tile((sx, sy-48), board)
+            if not source or abs(source[0]-sx) > 8 or abs(source[1]+48-sy) > 8:
+                return "起點已偏移"
+            if any(abs(x-tx) < 70 and abs(y+48-ty) < 55 for x, y in board):
+                return "落點已占用"
+        elif code == "EQUIP":
+            target = self.same_tile((tx, ty-48), board)
+            if not target or abs(target[0]-tx) > 8 or abs(target[1]+48-ty) > 8 or self.equipment_full(target):
+                return "目標偏移或滿裝"
+            kind, need, count, result = key
+            parts = self.components(latest)
+            if (parts != self.components(before) or (kind, (sx, sy)) not in parts
+                    or sum(k == kind for k, _ in parts) != count):
+                return "組件位置或數量改變"
+            if need is None:
+                if not self.pending_pair:
+                    return "無待合裝紀錄"
+                expected, holder, recipe = self.pending_pair
+                if expected != kind or recipe != result or self.same_tile(holder, board) != target:
+                    return "待合裝目標不符"
+        else:
+            return "未知操作"
+        return ""
+
     @staticmethod
-    def _equip_scene_matches(before, frame, original_board, original_bench, board, bench, target, src):
+    def _equip_scene_matches(before, frame, original_board, original_bench, board, bench, target):
         """只用於拖後核對。血條隱藏時檢查原格棋身，不推算候補數或可用空位。"""
         if not original_bench or len(board) != len(original_board):
             return False
@@ -1162,12 +1225,6 @@ class BoardPlan:
         if any(not any(abs(x-u) <= 8 and abs(y-v) <= 8 for u, v in original_bench)
                for x, y in bench):
             return False
-        # 道具欄整片被遮擋時，原格也可能看似清空。兩側欄框必須仍在。
-        sx, sy = src
-        for left in (sx-30, sx+24):
-            edge = np.s_[sy-18:sy+18, left:left+6]
-            if cv2.absdiff(before[edge], frame[edge]).mean() > 12:
-                return False
         # 候補位置及穿裝目標都要有足夠紋理，避開血條及裝備圖示，僅容許小幅待機動畫。
         for x, y in [*original_bench, target]:
             old = before[y+24:y+68, x-24:x+24]
@@ -1190,7 +1247,7 @@ class BoardPlan:
             old_board, old_bench = roster(before)
             old_target = self.same_tile(target, old_board)
             if ((kind_id, src) not in original or sum(k == kind_id for k, _ in original) != count
-                    or old_target is None):
+                    or old_target is None or self.equipment_full(old_target)):
                 print("[裝備覆核] 拖前原格、數量或目標不符")
                 return None
             # 只補驗已送出的第二件。候補消失時不得用此途徑放行下一次拖曳。
@@ -1223,7 +1280,7 @@ class BoardPlan:
             bench_ok = not hidden
             if pos is not None and hidden and check_bodies:
                 bench_ok = self.same_tile(holder, [pos]) is not None and self._equip_scene_matches(
-                    before, frame, old_board, old_bench, board, bench, old_target, src)
+                    before, frame, old_board, old_bench, board, bench, old_target)
             if pos is None or not bench_ok:
                 trace.append("目標不明" if pos is None else f"候補不穩({len(bench)})")
                 consumed = unchanged = 0
@@ -1237,6 +1294,11 @@ class BoardPlan:
                 saw_drop |= dropped
                 tile = frame[roi]
                 change = cv2.absdiff(source, tile).mean()
+                if not self._tray_visible(before, frame, src):
+                    trace.append("欄框遮擋")
+                    consumed = unchanged = 0
+                    previous = None
+                    continue
                 # 原格變暗可能只讓組件分類器漏讀，須排除仍看得到同一圖案的情況。
                 cleared = (src not in slots and change > 8.5
                            and cv2.matchTemplate(tile, source, cv2.TM_CCOEFF_NORMED)[0, 0] < .90)
@@ -1253,8 +1315,11 @@ class BoardPlan:
                     # 僅接受確實清格的扣件，不以補位、原格未動或血條消失判定成功或失敗。
                     dropped = dropped and cleared
                     stayed = False
+            detail = f"欄位不穩({len(slots)}/{count})"
+            if before is not None and not dropped and not stayed:
+                detail += f" 原格差={change:.1f} 同類位置={slots} 其餘組件吻合={sorted(k for k, _ in parts) == expected_kinds}"
             trace.append(("棋身補驗:" if hidden else "") +
-                         ("扣件" if dropped else "原格未動" if stayed else f"欄位不穩({len(slots)}/{count})"))
+                         ("扣件" if dropped else "原格未動" if stayed else detail))
             consumed = consumed + 1 if dropped else 0
             unchanged = unchanged + 1 if stayed else 0
             required = max(3, confirmations) if hidden else confirmations
@@ -1450,10 +1515,14 @@ class BoardPlan:
         def near_target(pos):
             return abs(pos[0] - tx) < 70 and abs(pos[1] + 48 - ty) < 55
 
+        trace = []
+
         def locate(frame):
             if frame is None:
                 return "unknown", None
             board, reserve = roster(frame)
+            trace.append((len(board), len(reserve), self.same_tile(source, board),
+                          [p for p in board if near_target(p)]))
             if not reserve or self.collapsed(reserve) or len(board) not in (len(original), len(original)-1):
                 return "unknown", None
             # 其餘血條須逐一對回原格。只允許旁邊棋子的血條垂直偏移，落點範圍不放寬。
@@ -1497,12 +1566,24 @@ class BoardPlan:
                 stable = bool(pos and previous and (state == "unchanged") == (previous[0] == "unchanged")
                               and self.same_tile(previous[1], [pos]))
                 if stable and state == previous[0] == "placed":
+                    # 原始連拍沒有驗證回合。記憶跟著棋子移動前，再看一次有核對 HUD 的落點。
+                    if current is not None:
+                        checked = current()
+                        if checked is None:
+                            print("[站位覆核] 回合、商店或控制未確認")
+                            return None
+                        latest, bar = locate(checked)
+                        if latest != "placed" or not self.same_tile(pos, [bar]):
+                            print(f"[站位覆核] 末幀位置變動 {pos} → {latest} {bar}")
+                            return None
+                        pos = bar
                     self._move_position_cache(original, source, pos)
                     return True
                 previous = (state, pos) if pos else None
 
             if not stable:
-                print(f"[站位覆核] 第{attempt+1}次 位置不連續 原格={source} 落點={(tx, ty)} 曾見落點={saw_target}")
+                print(f"[站位覆核] 第{attempt+1}次 位置不連續 原格={source} 落點={(tx, ty)} 曾見落點={saw_target} "
+                      f"逐幀(場上數,候補數,原格,目標區)={trace}")
                 return None
             unchanged = state == "unchanged"
             if unchanged and saw_target:

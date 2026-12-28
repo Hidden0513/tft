@@ -711,7 +711,8 @@ def board_hud_matches(reference, sample, stage, engine, *, shop_confirmed=True):
     h, w = sample.shape[:2]
     strip = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
     shop = np.s_[int(.805*h):, int(.145*w):int(.25*w)]
-    if not np.array_equal(reference[strip], sample[strip]) and match_stage(sample, engine) != stage:
+    if not np.array_equal(reference[strip], sample[strip]) and match_stage(
+            sample, getattr(engine, "stage_reader", engine)) != stage:
         return False
     return (shop_confirmed and np.array_equal(reference[shop], sample[shop])) or shop_visible(sample, engine)
 
@@ -721,14 +722,15 @@ def bench_grab_y(bar_y):
     return bar_y + (62 if bar_y < 675 else 48)
 
 
-def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True, *, bench_retry=False, steps=12):
+def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True, *, bench_retry=False, steps=12,
+              check_cursor=False):
     if not guard():
         return False
     user32.SetCursorPos(int(x1), int(y1))
     time.sleep(0.09)
     if not guard():
         return False
-    if bench_retry:
+    if bench_retry or check_cursor:
         cursor = wintypes.POINT()
         if not user32.GetCursorPos(ctypes.byref(cursor)) or (cursor.x, cursor.y) != (x1, y1):
             return False
@@ -741,8 +743,8 @@ def drag_unit(x1: int, y1: int, x2: int, y2: int, guard=lambda: True, *, bench_r
             user32.SetCursorPos(round(x1+(x2-x1)*step/steps), round(y1+(y2-y1)*step/steps))
             time.sleep(.035 if bench_retry else .024)
         time.sleep(.10)
-        if bench_retry and (not guard() or not user32.GetCursorPos(ctypes.byref(cursor))
-                            or (cursor.x, cursor.y) != (x2, y2)):
+        if (bench_retry or check_cursor) and (not guard() or not user32.GetCursorPos(ctypes.byref(cursor))
+                                             or (cursor.x, cursor.y) != (x2, y2)):
             return False
     finally:
         user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
@@ -2835,6 +2837,20 @@ class AugmentReader:
             return [(box, text, score) for text, box, score in rows], None
         return engine
 
+    def board_engine(self, stage, device, safe, deadline):
+        """回合列用小尺寸 CPU OCR，商店維持原尺寸。兩者共用本次覆核期限。"""
+        expires = min(deadline, time.monotonic() + 6.)
+        engine = self.match_engine(stage, device, safe, expires)
+
+        def stage_reader(tile):
+            rows = self._run(_read_isolated_ocr, (tile, True), f"{stage} 棋盤回合", safe, expires, 4.)
+            if rows is None or time.monotonic() >= expires or not safe():
+                raise MatchFrameExpired
+            return [(box, text, score) for text, box, score in rows], None
+
+        engine.stage_reader = stage_reader
+        return engine
+
     def economy_engine(self, stage, action, safe, deadline, *, level_strip=False):
         """共用常駐 CPU OCR。整組最多八秒，單張最多四秒，逾時不能解釋為空格。"""
         expires = min(deadline, time.monotonic() + 8.)
@@ -3298,7 +3314,15 @@ def main():
             return live_bridge.pulse(gold=gold, hp=hp, stage=previous_stage or "")
         return pop.active_fly.activity(resting_pn(last_pn, hp, gold, controlling=ctrl))
 
+    last_neural = [0.] * 24
+
     def emit_flylock(action_code, action_label, neural_24, hp_val, gold_val, *, controlling=False, lobby_buttons=None):
+        nonlocal last_neural
+        if neural_24 is not None:
+            last_neural = list(neural_24)
+        else:
+            # 進度回報沿用上一次讀值。等待輸入或 OCR 時不在主執行緒額外啟動推演。
+            neural_24 = last_neural
         think_payload = (
             live_bridge.last_think_summary
             if (live_bridge is not None and getattr(live_bridge, "think_mode", False))
@@ -3386,6 +3410,7 @@ def main():
     used = []
     bench_retries = set()
     position_retries = []
+    deferred_drag = None
     last_hud = time.monotonic()
     stop_at = float('inf') if session else last_hud + 3600
     started = threading.Event()
@@ -3466,7 +3491,7 @@ def main():
         # OCR and board verification can span several seconds. Keep the UI
         # heartbeat current without sending input or changing a decision.
         augment_reader.heartbeat = lambda label: emit_flylock(
-            "WAIT", label, pulse(True), hp, gold, controlling=playing
+            "WAIT", label, None, hp, gold, controlling=playing
         )
 
         while True:
@@ -3724,6 +3749,7 @@ def main():
                         used.clear()
                         bench_retries.clear()
                         position_retries.clear()
+                        deferred_drag = None
                         carousel_heading = None
                         carousel_zero_streak = 0
                         carousel_fail_since = None
@@ -3913,14 +3939,14 @@ def main():
                             if now - last_action_heartbeat[0] < .8:
                                 return
                             last_action_heartbeat[0] = now
-                            emit_flylock("WAIT", stage + " " + label, pulse(True), hp, gold,
+                            emit_flylock("WAIT", stage + " " + label, None, hp, gold,
                                          controlling=True)
 
                         def verified_board_frame():
                             if not safe():
                                 return None
                             image = current()
-                            check = augment_reader.match_engine(stage, args.device, safe, min(stop_at, last_hud+25))
+                            check = augment_reader.board_engine(stage, args.device, safe, min(stop_at, last_hud+25))
                             try:
                                 if not board_hud_matches(frame, image, stage, check, shop_confirmed=shop_open):
                                     return None
@@ -3938,16 +3964,17 @@ def main():
                                 return None
                             return final if safe() else None
 
-                        def drag_frames(*, bench_drop=False, deploying=False, equipping=False, swapping=False):
+                        def drag_frames(*, bench_drop=False, deploying=False, equipping=False, swapping=False, positioning=False):
                             delays = (.36, .14, .14, .14)
                             if bench_drop or equipping:
                                 delays += (.20, .22)
                             if deploying or equipping:
                                 delays += (.22, .26)
-                            if swapping:
+                            if swapping or positioning:
                                 # Only consumed when the original samples fail to stabilize.
                                 delays += (.22, .26)
                             if equipping:
+                                check = augment_reader.board_engine(stage, args.device, safe, min(stop_at, last_hud+25))
                                 # canonical 畫面的回合區，與 match_stage 的裁切一致。
                                 strip = np.s_[:int(.043*1057), int(.39*1920):int(.465*1920)]
                                 checked = frame[strip]
@@ -3960,7 +3987,13 @@ def main():
                                 sample = current()
                                 if equipping:
                                     if not np.array_equal(checked, sample[strip]):
-                                        if match_stage(sample, ocr_engine) != stage:
+                                        try:
+                                            observed = match_stage(sample, check.stage_reader)
+                                        except MatchFrameExpired:
+                                            print(f"[裝備覆核] {stage} 回合辨識逾時或控制中斷")
+                                            yield None
+                                            return
+                                        if observed != stage:
                                             print(f"[裝備覆核] {stage} 回合已變或無法確認")
                                             yield None
                                             return
@@ -3974,7 +4007,7 @@ def main():
                             return abs(p[0]-q[0]) < .026 and abs(p[1]-q[1]) < .046
 
                         def indicate(code, label):
-                            emit_flylock(code, stage+" "+label, pulse(True), hp, gold, controlling=True)
+                            emit_flylock(code, stage+" "+label, None, hp, gold, controlling=True)
 
                         board, bench = roster(frame)
                         home = board_plan.observe(frame,stage)
@@ -4032,9 +4065,9 @@ def main():
                             # 身分驗證只右鍵一次。面板動畫或小字漏讀時，沿用開啟前的基準圖補讀。
                             delays = (.18, .12, .10) if verify_only else (.18,)
                             name = None
-                            panel_engine = (augment_reader.match_engine(
+                            panel_engine = augment_reader.match_engine(
                                 stage, args.device, safe, min(stop_at, last_hud + 25, time.monotonic()+5.))
-                                if verify_only else ocr_engine)
+                            aborted = False
                             for attempt, delay in enumerate(delays):
                                 time.sleep(delay)
                                 if not safe():
@@ -4048,6 +4081,7 @@ def main():
                                                                    for_sale=verify_only, zoom=attempt == 2)
                                 except MatchFrameExpired:
                                     print(f"[棋名覆核] {stage} 詳情讀取中止 場上={field} x={click_x}")
+                                    aborted = True
                                     break
                                 if name:
                                     break
@@ -4056,6 +4090,8 @@ def main():
                                 closed = move_and_click(*screen(955,235),guard=safe)
                                 if verify_only and not closed:
                                     return
+                            if aborted:
+                                return
                             location = "場上詳情" if field else "候補詳情"
                             panel_diff = float(cv2.absdiff(detail[32:812,1390:],before[32:812,1390:]).mean())
                             print(f"[{location}] {stage} x={click_x} 棋名={name} 右欄差異={panel_diff:.1f}")
@@ -4347,6 +4383,11 @@ def main():
                                             inspect_slot(ux, uy+48, True)
                                             continue
                                 plan = _pick_board_plan(frame)
+                                # 同一筆送出前攔截後讓出一輪，避免一直重讀同一格擋住其他操作。
+                                if deferred_drag is not None:
+                                    if plan == deferred_drag:
+                                        plan = None
+                                    deferred_drag = None
                                 print(f"[備戰] 等級={level} 已上場={len(board)} 候補={len(bench)} 裝備={list(board_plan.items(frame))} 血條={bench}")
                                 if plan and plan[0] == "EQUIP" and board_plan.equipment_full((plan[2][0], plan[2][1] - 48)):
                                     # 外部決策也要核對可用欄位，不自行改派另一隻棋子。
@@ -4388,19 +4429,37 @@ def main():
                                             continue
                                         # 只使用兩格詳情剛確認的棋身，保留原計畫供事後核對。
                                         (x, grab_y), (tx, ty) = swap_drag_points(pair[1], pair[0])
+                                    if code in ("EQUIP", "POSITION"):
+                                        check_start = time.monotonic()
+                                        latest = verified_board_frame()
+                                        reason = board_plan.drag_ready(plan, fresh, latest)
+                                        print(f"[棋盤操作] {stage} {code} 送出前={reason or '通過'} "
+                                              f"覆核耗時={time.monotonic()-check_start:.2f}s")
+                                        if reason or not safe():
+                                            deferred_drag = plan
+                                            if code == "EQUIP" and board_plan.equipment_learner is not None:
+                                                board_plan.equipment_learner.pending = None
+                                            continue
+                                        fresh = latest
                                     label = {"BENCH":"上棋", "POSITION":"調整站位", "EQUIP":"分配裝備", "SWAP":"替換核心上陣"}[code]
                                     indicate({"BENCH":"BENCH", "POSITION":"POSITION", "SWAP":"POSITION"}.get(code, "WAIT"), label)
                                     used.append(code)
+                                    drag_start = time.monotonic()
                                     dragged = drag_unit(*screen(x,grab_y),*screen(tx,ty),guard=safe,
-                                                        bench_retry=code in ("POSITION", "SWAP"))
+                                                        bench_retry=code in ("POSITION", "SWAP"), check_cursor=code=="EQUIP")
+                                    dropped_at = time.monotonic()
                                     if code == "EQUIP":
                                         if not dragged:
                                             if board_plan.equipment_learner is not None:
                                                 board_plan.equipment_learner.pending = None
-                                            print(f"[裝備] {stage} 目標 {plan[2]} 拖曳中斷，未驗證")
+                                            if key[1] is None:
+                                                board_plan.pending_pair = None
+                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=None 原因=拖曳中斷")
                                             continue
                                         ok = board_plan.verify_equip_frames(
                                             plan, drag_frames(equipping=True), before=fresh)
+                                        print(f"[棋盤操作] {stage} EQUIP 拖曳={dropped_at-drag_start:.2f}s "
+                                              f"覆核={time.monotonic()-dropped_at:.2f}s")
                                         if ok is not True and board_plan.equipment_learner is not None:
                                             board_plan.equipment_learner.pending = None
                                         if ok is False:
@@ -4417,7 +4476,7 @@ def main():
                                         if code == "SWAP":
                                             board_plan.remember_unit(pair[0], None, field=True)
                                             board_plan.remember_unit(pair[1], None)
-                                        print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因=拖曳中斷")
+                                        print(f"[棋盤] {stage} {label} {plan} 變化符合=None 原因=拖曳中斷")
                                         continue
                                     if code == "BENCH":
                                         def retry_bench(bar):
@@ -4478,17 +4537,19 @@ def main():
                                             steps = max(12, math.ceil(math.dist((bar[0], bar[1]+62), (tx, ty)) / 30))
                                             if drag_unit(*screen(bar[0], bar[1]+62), *screen(tx, ty),
                                                          guard=safe, bench_retry=True, steps=steps):
-                                                return drag_frames(bench_drop=True, deploying=True)
+                                                return drag_frames(bench_drop=True, deploying=True, positioning=True)
                                             return None
 
                                         ok = board_plan.verify_position_frames(
-                                            plan, fresh, drag_frames(bench_drop=True, deploying=True),
+                                            plan, fresh, drag_frames(bench_drop=True, deploying=True, positioning=True),
                                             inspect_slot=inspect_slot, current=verified_board_frame,
                                             retry_drag=retry_position,
                                         )
+                                        print(f"[棋盤操作] {stage} POSITION 拖曳={dropped_at-drag_start:.2f}s "
+                                              f"覆核={time.monotonic()-dropped_at:.2f}s")
                                         if ok is not True:
                                             reason = "棋子仍在原格" if ok is False else "原格與指定落點無法確認"
-                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因={reason}")
+                                            print(f"[棋盤] {stage} {label} {plan} 變化符合={ok} 原因={reason}")
                                             continue
                                     print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                     continue
@@ -4517,15 +4578,22 @@ def main():
                                             tip_roi = np.s_[max(0, sy - 220):min(1057, sy + 180), 52:640]
                                             tip_crop = tip_frame[tip_roi]
                                             opened = cv2.absdiff(frame[tip_roi], tip_crop).mean() > 5.5
-                                            ocr_rows = read_ocr(ocr_engine, tip_crop) if opened and safe() else []
-                                            sinfo = board_plan.classify_special_tooltip(ocr_rows)
-                                            if (opened and safe() and board_plan.special_scan_limit > 1
-                                                    and sinfo["kind"] in ("unknown", "boost")):
-                                                # 小字徽章可能只讀到屬性。限同次提示補讀，不再移動滑鼠。
-                                                large = cv2.resize(tip_crop, None, fx=1.5, fy=1.5,
-                                                                   interpolation=cv2.INTER_CUBIC)
-                                                retry = board_plan.classify_special_tooltip(read_ocr(ocr_engine, large))
-                                                sinfo = board_plan.resolve_special_retry(sinfo, retry)
+                                            tooltip_engine = augment_reader.match_engine(
+                                                stage, args.device, safe, min(stop_at, last_hud+25, time.monotonic()+6.))
+                                            try:
+                                                ocr_rows = read_ocr(tooltip_engine, tip_crop) if opened and safe() else []
+                                                sinfo = board_plan.classify_special_tooltip(ocr_rows)
+                                                if (opened and safe() and board_plan.special_scan_limit > 1
+                                                        and sinfo["kind"] in ("unknown", "boost")):
+                                                    # 小字徽章可能只讀到屬性。限同次提示補讀，不再移動滑鼠。
+                                                    large = cv2.resize(tip_crop, None, fx=1.5, fy=1.5,
+                                                                       interpolation=cv2.INTER_CUBIC)
+                                                    retry = board_plan.classify_special_tooltip(read_ocr(tooltip_engine, large))
+                                                    sinfo = board_plan.resolve_special_retry(sinfo, retry)
+                                            except MatchFrameExpired:
+                                                print(f"[特殊道具] {stage} 格y={sy} 提示辨識中止，未登記名稱")
+                                                special_acted = True
+                                                break
                                             if safe() and board_plan.special_icon_at(current(), sy, ssig):
                                                 board_plan.remember_special(ssig, sinfo)
                                             print(f"[特殊道具] {stage} 格y={sy} 類型={sinfo['kind']} 名稱={sinfo['name']} 定位={sinfo['role']}")
@@ -4547,65 +4615,31 @@ def main():
                                         if target_u is None:
                                             continue
                                         tx, ty = target_u
-                                        if sinfo.get("emblem"):
-                                            # 先核對回合，再以最新一幀核對原圖示和原決策目標，避免補位後拖錯。
-                                            check = current()
-                                            if (match_stage(check, ocr_engine) != stage or not safe()
-                                                    or not shop_visible(check, ocr_engine) or not safe()):
-                                                board_plan.emblem_unconfirmed.append(ssig.copy())
-                                                print(f"[徽章覆核] {stage} 格y={sy} 回合、商店或控制狀態未確認")
-                                                special_acted = True
-                                                break
-                                            before_sp = current()
-                                            bars, reserves = roster(before_sp)
-                                            hud_changed = any(cv2.absdiff(check[roi], before_sp[roi]).mean() > 2
-                                                              for roi in (np.s_[:45, 748:892], np.s_[850:, 278:480]))
-                                            if (not reserves or board_plan.collapsed(reserves)
-                                                    or hud_changed
-                                                    or board_plan.same_tile(target_u, bars) != target_u
-                                                    or board_plan.equipment_full(target_u)
-                                                    or not board_plan.special_icon_at(before_sp, sy, ssig)
-                                                    or not safe()):
-                                                board_plan.emblem_unconfirmed.append(ssig.copy())
-                                                print(f"[徽章覆核] {stage} 格y={sy} 原格、目標或畫面未確認，取消穿戴")
-                                                special_acted = True
-                                                break
-                                        else:
-                                            before_sp = current()
-                                        before_tile = before_sp[sy - 15:sy + 15, 17:47]
+                                        before_sp = verified_board_frame()
+                                        bars, reserves = roster(before_sp) if before_sp is not None else ([], [])
+                                        wearable = sinfo["kind"] == "equip"
+                                        if (not reserves or board_plan.collapsed(reserves)
+                                                or board_plan.same_tile(target_u, bars) != target_u
+                                                or (wearable and board_plan.equipment_full(target_u))
+                                                or not board_plan.special_icon_at(before_sp, sy, ssig) or not safe()):
+                                            print(f"[特殊道具] {stage} 格y={sy} 回合、原格或目標未確認，取消拖曳")
+                                            special_acted = True
+                                            break
                                         indicate("WAIT", f"穿戴{sinfo['name']}")
                                         used.append("SPECIAL_EQUIP")
-                                        if not drag_unit(*screen(sx, sy_c), *screen(tx, ty + 48), guard=safe):
-                                            if sinfo.get("emblem"):
-                                                board_plan.emblem_unconfirmed.append(ssig.copy())
-                                            special_acted = True
-                                            break
-                                        if sinfo.get("emblem"):
+                                        ok_sp = None
+                                        if drag_unit(*screen(sx, sy_c), *screen(tx, ty + 48), guard=safe, check_cursor=True):
                                             ok_sp = board_plan.verify_emblem_frames(
-                                                target_u, sinfo["name"], sy, before_sp, drag_frames(equipping=True))
-                                            if not ok_sp:
-                                                board_plan.emblem_unconfirmed.append(ssig.copy())
-                                            print(f"[徽章覆核] {stage} 格y={sy} {sinfo['name']} 目標={target_u} "
-                                                  f"穿戴確認={ok_sp} 本回合掃描={used.count('SPECIAL_SCAN')}")
-                                            special_acted = True
-                                            break
-                                        time.sleep(.62)
-                                        ok_sp = False
-                                        if safe():
-                                            after_sp = current()
-                                            after_tile = after_sp[sy - 15:sy + 15, 17:47]
-                                            ok_sp = bool(after_tile.std() < 34 or cv2.absdiff(before_tile, after_tile).mean() > 8.5)
-                                            if ok_sp and sinfo["kind"] == "equip":
-                                                board_plan.itemized.add(target_u)
-                                                # 確認來源變化持續且目標仍在場，才累計跨回合的成裝格數。
-                                                time.sleep(.14)
-                                                if safe():
-                                                    board_plan.verify_special_slots(
-                                                        target_u, sinfo["name"], sy, before_tile, after_sp, current()
-                                                    )
-                                            elif not ok_sp:
-                                                board_plan.special_failed.add((sy, target_u))
-                                        print(f"[特殊道具] {stage} 穿戴 {sinfo['name']}({sinfo['role']}) -> {board_plan.roles.get(target_u, target_u)} 成功={ok_sp}")
+                                                target_u, sinfo["name"], sy, before_sp, drag_frames(equipping=True),
+                                                record_item=wearable)
+                                        if ok_sp is False and not sinfo.get("emblem"):
+                                            board_plan.special_failed.add((sy, target_u))
+                                        elif not ok_sp:
+                                            # 來源可能已消耗。未確認前不能把同圖示立刻再拖一次。
+                                            board_plan.emblem_unconfirmed.append(ssig.copy())
+                                        kind_label = "徽章覆核" if sinfo.get("emblem") else "特殊道具"
+                                        print(f"[{kind_label}] {stage} 格y={sy} {sinfo['name']} 目標={target_u} "
+                                              f"穿戴確認={ok_sp} 本回合掃描={used.count('SPECIAL_SCAN')}")
                                         special_acted = True
                                         break
                                     if special_acted:

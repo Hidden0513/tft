@@ -220,6 +220,74 @@ class EquipVerificationTest(unittest.TestCase):
     def verify(self, frames):
         return self.p.verify_equip_frames(self.plan, frames, before=self.before)
 
+    def test_duplicate_component_uses_last_slot_and_counts_third_item(self):
+        before = self.before.copy()
+        before[315:345, 17:47] = before[262:292, 17:47]
+        self.p.equipment_slots[self.target] = 2
+        plan = self.p.equip(before, self.board)
+        self.assertEqual(plan[1], (32, 330))
+        self.assertEqual(plan[3], (6, None, 2, "振奮盔甲"))
+        self.assertEqual(self.p.drag_ready(plan, before, before), "")
+        self.assertTrue(self.p.drag_ready(plan, before, self.before))
+        self.assertTrue(self.p.verify_equip_frames(plan, [self.before]*2, before=before))
+        self.assertTrue(self.p.equipment_full(self.target))
+        self.assertTrue(self.p.drag_ready(plan, before, before))
+        self.assertIsNone(self.p.equip(before, [self.target]))
+
+    def test_same_kind_recipe_on_two_identical_icons(self):
+        before = self.before.copy()
+        before[315:345, 17:47] = before[262:292, 17:47]
+        self.p.pending_pair = None
+        plan = self.p.equip(before, [self.target])
+        self.assertEqual(plan[1], (32, 330))
+        self.assertEqual(plan[3][:3], (6, 6, 2))
+        self.assertTrue(self.p.verify_equip_frames(plan, [self.before]*2, before=before))
+        second = self.p.equip(self.before, [self.target])
+        self.assertEqual(second[1], (32, 277))
+        self.assertTrue(self.p.verify_equip_frames(second, [self.visible]*2, before=self.before))
+        self.assertEqual(self.p.equipment_slots, {self.target: 1})
+
+    def test_abort_stale_holder_and_missing_stage_before_drag(self):
+        self.assertTrue(self.p.drag_ready(self.plan, self.before, None))
+        self.p.pending_pair = (6, self.board[1], "振奮盔甲")
+        self.assertTrue(self.p.drag_ready(self.plan, self.before, self.before))
+        self.assertTrue(self.p.drag_ready(self.plan, self.before, self.hidden))
+
+    def special_before(self):
+        before = self.visible.copy()
+        before[262:292, 17:47] = np.random.default_rng(8).integers(
+            0, 256, (6,6,3), dtype=np.uint8).repeat(5,0).repeat(5,1)
+        self.assertEqual(len(self.p.special_item_slots(before)), 1)
+        return before
+
+    def test_completed_item_requires_two_frames_and_visible_holder(self):
+        before = self.special_before()
+        def verify(frames):
+            return self.p.verify_emblem_frames(self.target, "無盡之刃", 277, before, frames)
+        for samples in ([self.visible], [self.visible, before], [self.visible, None], [self.hidden]*3):
+            self.assertIsNone(verify(samples))
+        self.assertFalse(verify([before]*4))
+        self.assertFalse(self.p.itemized)
+        self.assertFalse(self.p.equipment_slots)
+        self.assertTrue(verify([self.visible]*2))
+        self.assertEqual(self.p.equipment_slots, {self.target: 1})
+        self.assertIn(self.target, self.p.itemized)
+
+    def test_boost_never_uses_completed_item_slot(self):
+        self.assertTrue(self.p.verify_emblem_frames(
+            self.target, "攻速強化", 277, self.special_before(), [self.visible]*2, record_item=False))
+        self.assertFalse(self.p.equipment_slots)
+        self.assertFalse(self.p.itemized)
+
+    def test_covered_tray_with_bench_visible_is_not_consumption(self):
+        covered = self.visible.copy()
+        covered[230:360, :70] = 0
+        self.assertIsNone(self.verify([covered]*4))
+        self.assertIsNone(self.p.verify_emblem_frames(
+            self.target, "無盡之刃", 277, self.special_before(), [covered]*4))
+        self.assertFalse(self.p.itemized)
+        self.assertFalse(self.p.equipment_slots)
+
     def test_second_part_with_hidden_bars_and_stable_bodies(self):
         self.assertIs(self.verify([self.hidden]*3), True)
         self.assertEqual(self.p.equipment_slots, {self.target: 1})

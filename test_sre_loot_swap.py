@@ -91,6 +91,79 @@ class OrbScaleTests(unittest.TestCase):
         self.assertEqual(result, ())
 
 
+class BoardActionTests(unittest.TestCase):
+    def setUp(self):
+        self.b = BoardPlan(0)
+        self.source = (1238,572)
+        self.dest = (1234,335)
+        self.plan = ("POSITION", (1238,620), (1195,410), 0)
+        self.b.roles[self.source] = "布郎姆"
+        self.b.itemized.add(self.source)
+        self.b.equipment_slots[self.source] = 2
+        self.b.pending_pair = (6,self.source,"振奮盔甲")
+        scenes = {"old":[self.source], "obscured":[], "new":[self.dest],
+                  "occupied":[self.source,self.dest], "shifted":[(1238,585)]}
+        self.enterContext(patch("tft_board.roster",side_effect=lambda f: (scenes[f],[(405,698)])))
+
+    def test_position_preflight_rejects_drift_or_occupied_destination(self):
+        self.assertFalse(self.b.drag_ready(self.plan,"old","old"))
+        self.assertTrue(self.b.drag_ready(self.plan,"old","shifted"))
+        self.assertTrue(self.b.drag_ready(self.plan,"occupied","occupied"))
+
+    def test_late_position_moves_all_caches_with_verified_final_frame(self):
+        retry = Mock()
+        ok = self.b.verify_position_frames(self.plan, "old", ["obscured"]*8+["new"]*2,
+                                           current=lambda:"new", retry_drag=retry)
+        self.assertTrue(ok)
+        retry.assert_not_called()
+        self.assertEqual(self.b.roles, {self.dest:"布郎姆"})
+        self.assertEqual(self.b.itemized, {self.dest})
+        self.assertEqual(self.b.equipment_slots, {self.dest:2})
+        self.assertEqual(self.b.pending_pair[1], self.dest)
+
+    def test_position_changed_stage_or_unstable_target_never_moves_cache(self):
+        retry = Mock()
+        for final in (None, "old", "obscured"):
+            self.assertIsNone(self.b.verify_position_frames(
+                self.plan,"old",["new","new"],current=lambda:final,retry_drag=retry))
+        self.assertIsNone(self.b.verify_position_frames(
+            self.plan,"old",["new","old","old"],current=lambda:"old",retry_drag=retry))
+        self.assertEqual(self.b.roles, {self.source:"布郎姆"})
+        self.assertEqual(self.b.equipment_slots, {self.source:2})
+        retry.assert_not_called()
+
+    def test_board_reader_shared_budget_and_short_stage_strip_only(self):
+        reader = game.AugmentReader()
+        tile = np.zeros((90,280,3),np.uint8)
+        with patch.object(game.time,"monotonic",return_value=10.), \
+                patch.object(reader,"_run",side_effect=[[],[],None]) as run:
+            engine = reader.board_engine("3-2","cpu",lambda:True,25.)
+            engine.stage_reader(tile)
+            engine(tile)
+            with self.assertRaises(game.MatchFrameExpired):
+                engine.stage_reader(tile)
+        first, shop, _ = run.call_args_list
+        self.assertIs(first.args[0],game._read_isolated_ocr)
+        self.assertIs(first.args[1][1],True)
+        self.assertIs(shop.args[0],game._read_match_tile)
+        self.assertEqual(first.args[4],16.)
+        self.assertEqual(shop.args[4],16.)
+
+    def test_equipment_cursor_mismatch_cancels_before_mouse_down(self):
+        with patch.object(game,"user32") as user, patch.object(game.time,"sleep"):
+            user.GetCursorPos.return_value = False
+            self.assertFalse(game.drag_unit(32,436,964,634,check_cursor=True))
+            user.mouse_event.assert_not_called()
+
+    def test_equipment_interrupted_mid_drag_releases_mouse(self):
+        with patch.object(game,"user32") as user, patch.object(game.time,"sleep"):
+            user.GetCursorPos.return_value = True
+            guard = Mock(side_effect=[True, True, True, False])
+            self.assertFalse(game.drag_unit(0,0,964,634,guard=guard,check_cursor=True))
+            self.assertEqual([call.args[0] for call in user.mouse_event.call_args_list],
+                             [game.MOUSEEVENTF_LEFTDOWN, game.MOUSEEVENTF_LEFTUP])
+
+
 class IdentityTests(unittest.TestCase):
     def setUp(self):
         self.b = BoardPlan(0)
