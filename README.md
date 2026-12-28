@@ -6,14 +6,22 @@ Windows 上的獨立版 TFT 畫面辨識與決策專案。YOLO 偵測物件，Ra
 
 這一版的感知、隱藏和決策層各有 8,192、5,760、10,624 個神經元。程式碼、海克斯離線模型與升級偏好模型都在 Git 內。大型 [PPO 權重](https://github.com/Hidden0513/tft/releases/download/ppo-24576-bdce3d42/ppo_best.pt) 放在 [GitHub Release](https://github.com/Hidden0513/tft/releases/tag/ppo-24576-bdce3d42)，單獨執行 git pull 不會更新本機的 ppo_best.pt。
 
-在專案根目錄執行下列 PowerShell 指令即可下載並驗證檔案。若已有訓練成果，先關閉代理並另行保存舊權重。指令會保留已有的同名檔案。
+各版使用獨立標籤，方便在相同環境比較。版本名稱取自檔案 SHA-256 的前八碼。
+
+| 版本 | SHA-256 |
+| --- | --- |
+| [09889e00 獨立快照](https://github.com/Hidden0513/tft/releases/tag/ppo-24576-09889e00) | `09889e00ff38d33b73ec759d6dfb087463b5c43c4cfed3c0c7f982c2a3b86866` |
+| [A6322](https://github.com/Hidden0513/tft/releases/tag/ppo-24576-e9dc70b2) | `e9dc70b24ff5e617c5c3def8e6f6778a1d8a9ea13595006467e54830b7ba5373` |
+
+在專案根目錄執行下列 PowerShell 指令，預設仍下載原範例的 `bdce3d42`。要下載表中的版本，先將 `$expected` 換成該列完整雜湊。若已有訓練成果，先關閉代理並另行保存舊權重。指令會保留已有的同名檔案。
 
 ```powershell
 $expected = 'bdce3d427c2fd38a64f18dfb6fb2d4d9607eadca31725c730c850cf1e74df32d'
 if (Test-Path -LiteralPath './ppo_best.pt') { throw '已有 ppo_best.pt，請先另存現有權重。' }
 $tmp = Join-Path (Get-Location) ([guid]::NewGuid().ToString() + '.tmp')
 try {
-    Invoke-WebRequest -Uri 'https://github.com/Hidden0513/tft/releases/download/ppo-24576-bdce3d42/ppo_best.pt' -OutFile $tmp
+    $tag = 'ppo-24576-' + $expected.Substring(0, 8)
+    Invoke-WebRequest -Uri "https://github.com/Hidden0513/tft/releases/download/$tag/ppo_best.pt" -OutFile $tmp
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash -ne $expected) { throw 'SHA-256 不符，下載中止。' }
     Move-Item -LiteralPath $tmp -Destination './ppo_best.pt' -ErrorAction Stop
 } finally {

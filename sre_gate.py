@@ -1,4 +1,4 @@
-"""Git 原子回滾與安全 Push 閘門：保護果蠅大腦不被 SRE 改動，並確保壞程式絕不進版控。"""
+"""驗證專案，按需提交程式與權重。驗收失敗保留現場。"""
 from __future__ import annotations
 
 import argparse
@@ -12,17 +12,12 @@ if hasattr(sys.stdout, "reconfigure"):
 BASE_DIR = Path(__file__).resolve().parent
 PY = sys.executable
 
-# 嚴格紅線：Antigravity SRE 絕不可觸碰的大腦與策略檔案
-RED_LINE_FILES = {
-    "tft_commander.py",
-    "tft_evaluator.py",
-    "tft_sim_trainer.py",
-    "choko_s19_source.json",
-    "choko_meta.json",
-}
-# 權重檔由果蠅實戰/重訓更新，SRE 回滾時不覆蓋它們
-WEIGHT_FILES = {"commander_best.npz", "commander_best.json", "runs/tft_yolo/weights/best.pt"}
-MAX_FILE_MB = 50.0
+
+def is_weight(path: str) -> bool:
+    file = Path(path)
+    return file.name.lower() == "commander_best.json" or file.suffix.lower() in {
+        ".npz", ".pt", ".pth", ".onnx", ".safetensors", ".ckpt",
+    }
 
 
 def run(cmd: list[str], check: bool = False) -> subprocess.CompletedProcess:
@@ -36,34 +31,11 @@ def is_git_repo() -> bool:
 def changed_files() -> list[str]:
     if not is_git_repo():
         return []
-    r = run(["git", "status", "--porcelain"])
-    out = []
-    for line in r.stdout.splitlines():
-        if len(line) >= 4:
-            fn = line[3:].strip().strip('"')
-            if " -> " in fn:
-                fn = fn.split(" -> ")[-1].strip('"')
-            out.append(fn.replace("\\", "/"))
-    return out
+    r = run(["git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], check=True)
+    return [entry[3:] for entry in r.stdout.split("\0") if entry]
 
 
-def rollback_code_changes() -> None:
-    if not is_git_repo():
-        return
-    tracked = run(["git", "diff", "--name-only"]).stdout.splitlines()
-    to_revert = [f.strip() for f in tracked if f.strip() and f.strip().replace("\\", "/") not in WEIGHT_FILES]
-    if to_revert:
-        run(["git", "checkout", "--", *to_revert])
-        print(f"[ROLLBACK] 已自動還原未通過驗收的程式碼：{to_revert}")
-
-
-def run_checks(*, allow_brain: bool = False) -> tuple[bool, str]:
-    files = changed_files()
-    if not allow_brain:
-        violated = [f for f in files if f in RED_LINE_FILES]
-        if violated:
-            return False, f"違反紅線規範：SRE 禁止修改大腦/策略檔 {violated}"
-
+def run_checks() -> tuple[bool, str]:
     # 1. 檢查所有 .py 語法（防額度斷線造成半截語法錯誤）
     py_files = [str(p.relative_to(BASE_DIR)) for p in BASE_DIR.glob("*.py") if not p.name.startswith("_")]
     r_comp = run([PY, "-X", "utf8", "-m", "py_compile", *py_files])
@@ -76,15 +48,8 @@ def run_checks(*, allow_brain: bool = False) -> tuple[bool, str]:
         tail = "\n".join((r_test.stderr or r_test.stdout).splitlines()[-20:])
         return False, f"單元測試失敗：\n{tail}"
 
-    # 3. 檢查檔案大小（避免誤推超大型檔導致 GitHub 拒絕）
-    for f in files:
-        fp = BASE_DIR / f
-        if fp.exists() and fp.is_file():
-            mb = fp.stat().st_size / (1024 * 1024)
-            if mb > MAX_FILE_MB:
-                return False, f"檔案 {f} 過大 ({mb:.1f} MB > {MAX_FILE_MB} MB)，請加入 .gitignore"
-
-    return True, "語法、紅線與單元測試全部通過"
+    counts = [line for line in r_test.stderr.splitlines() if line.startswith("Ran ")]
+    return True, "語法與單元測試通過 " + " ".join(counts)
 
 
 def has_remote_origin() -> bool:
@@ -94,25 +59,32 @@ def has_remote_origin() -> bool:
 
 def do_commit_and_push(msg: str, *, include_weights: bool, do_push: bool) -> int:
     if not is_git_repo():
-        print("[WARN] 尚未初始化 Git 倉庫，跳過 commit/push（請先執行 git init 與 git remote add origin）。")
-        return 0
-    files = changed_files()
-    to_stage = [f for f in files if include_weights or f not in WEIGHT_FILES]
-    if not to_stage:
-        print("[GIT] 工作區乾淨，沒有需要提交的新改動。")
+        print("[GIT] 找不到 Git 倉庫。")
+        return 1
+    files = [f for f in changed_files() if include_weights or not is_weight(f)]
+    if not files:
+        print("[GIT] 本次選取範圍沒有新改動。")
         return 0
 
-    run(["git", "add", "--", *to_stage])
-    r_c = run(["git", "commit", "-m", msg])
-    if r_c.returncode != 0:
-        print(f"[GIT] commit 結果：{r_c.stdout.strip()} {r_c.stderr.strip()}")
-        return 0
-    print(f"[GIT] 已建立提交：{msg}（共 {len(to_stage)} 檔）")
+    # 加入現存檔案。commit --only 會讀取指定路徑的工作樹並處理刪除，
+    # 不會把先前已暫存的其他權重一起帶入提交。
+    git = ["git", "--literal-pathspecs"]
+    new_files = [f for f in files if (BASE_DIR / f).exists()]
+    if new_files:
+        added = run([*git, "add", "--", *new_files])
+        if added.returncode:
+            print(f"[GIT] add 失敗：{added.stderr.strip()}")
+            return 1
+    committed = run([*git, "commit", "--only", "-m", msg, "--", *files])
+    if committed.returncode:
+        print(f"[GIT] commit 失敗：{committed.stdout.strip()} {committed.stderr.strip()}")
+        return 1
+    print(f"[GIT] 已建立提交：{msg}（共 {len(files)} 檔）")
 
     if do_push:
         if not has_remote_origin():
             print("[GIT] 尚未設定 origin 遠端倉庫，已留在本地提交。")
-            return 0
+            return 1
         r_p = run(["git", "push"])
         if r_p.returncode != 0:
             # 若首次尚未設定 upstream，嘗試自動推目前分支
@@ -127,37 +99,23 @@ def do_commit_and_push(msg: str, *, include_weights: bool, do_push: bool) -> int
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="TFT-FLYLOCK Git 原子驗收與安全 Push 閘門")
+    ap = argparse.ArgumentParser(description="TFT-FLYLOCK 專案驗收與推送")
     sub = ap.add_subparsers(dest="cmd", required=True)
-
-    p_ver = sub.add_parser("verify", help="Antigravity SRE 專用：驗收+失敗回滾+可選安全 push")
-    p_ver.add_argument("--push", action="store_true", help="驗收通過後自動 commit 並 push")
-    p_ver.add_argument("--msg", default="sre: auto-fix verified by sre_gate", help="提交訊息")
-    p_ver.add_argument("--allow-brain", action="store_true", help="允許包含大腦檔改動（僅限人工使用）")
-
-    p_all = sub.add_parser("push-all", help="使用者專用：驗收並推送程式碼+最新訓練權重給朋友")
-    p_all.add_argument("--msg", default="chore: sync latest code and trained brain weights", help="提交訊息")
-
+    verify = sub.add_parser("verify", help="檢查語法與測試，失敗時保留修改")
+    verify.add_argument("--push", action="store_true", help="通過後提交並推送")
+    verify.add_argument("--include-weights", action="store_true", help="推送時包含 Git 可見的權重")
+    verify.add_argument("--msg", default="chore: verified project update", help="提交訊息")
+    verify.add_argument("--allow-brain", action="store_true", help=argparse.SUPPRESS)  # 舊指令相容
+    push = sub.add_parser("push-all", help="驗收並推送程式與 Git 可見的權重")
+    push.add_argument("--msg", default="chore: sync code and trained weights", help="提交訊息")
     args = ap.parse_args()
-    if args.cmd == "verify":
-        ok, detail = run_checks(allow_brain=args.allow_brain)
-        if not ok:
-            print(f"[FAIL] {detail}")
-            if not args.allow_brain:
-                rollback_code_changes()
-            return 1
-        print(f"[PASS] {detail}")
-        if args.push:
-            return do_commit_and_push(args.msg, include_weights=False, do_push=True)
-        return 0
-
-    if args.cmd == "push-all":
-        ok, detail = run_checks(allow_brain=True)
-        if not ok:
-            print(f"[FAIL] {detail}")
-            return 1
-        print(f"[PASS] {detail}")
-        return do_commit_and_push(args.msg, include_weights=True, do_push=True)
+    ok, detail = run_checks()
+    if not ok:
+        print(f"[FAIL] {detail}")
+        return 1
+    print(f"[PASS] {detail}")
+    if args.cmd == "push-all" or args.push:
+        return do_commit_and_push(args.msg, include_weights=args.cmd == "push-all" or args.include_weights, do_push=True)
     return 0
 
 

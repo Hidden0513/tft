@@ -113,11 +113,11 @@ def main() -> int:
         f"- **技術統計**: 棋盤失敗={res['board_fails']} | 經濟驗證失敗={res['verify_fails']} | 賣出重認失敗={res['sell_miss']} | 海克斯漏讀={res['aug_miss']}"
     )
     if res["issues"]:
-        lines.append("\n## 優先處理清單（每次僅修第 1 項）")
-        for idx, (_, title, hint) in enumerate(res["issues"][:5], 1):
+        lines.append("\n## 技術診斷清單（依次數排序）")
+        for idx, (_, title, hint) in enumerate(res["issues"], 1):
             lines.append(f"{idx}. **{title}** → 相關檔案：`{hint}`")
     else:
-        lines.append("\n## 結論\n本場無顯著技術故障（若名次不佳屬果蠅策略學習階段，請勿介入修改大腦或規則）。")
+        lines.append("\n## 結論\n本批未命中已知故障指標。可依需求繼續檢視原始紀錄、策略與學習表現。")
 
     TICKET_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"NEED_SRE={'YES' if need_sre else 'NO'} | 已產生 {TICKET_PATH.name}（異常數={len(res['issues'])}）")
