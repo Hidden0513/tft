@@ -3082,6 +3082,8 @@ def main():
             if (live_bridge is not None and getattr(live_bridge, "think_mode", False))
             else None
         )
+        if think_payload is not None and getattr(live_bridge, "unlocks", None) is not None:
+            think_payload = dict(think_payload, unlocks=live_bridge.unlocks.summary())
         activity = (getattr(pop.active_fly,"last_activity",None) if len(neural_24)==24
                     else meter.measurement if meter else None)
         if activity:
@@ -3226,6 +3228,9 @@ def main():
             ok, balance, changed = verify_reroll_frames(before, frames(), ocr_engine, stage, shop_names, gold)
             if ok and live_bridge is not None:
                 live_bridge.failed_shop_slots.clear()
+                if getattr(live_bridge, "unlocks", None) is not None:
+                    if live_bridge.unlocks.reroll(stage):
+                        print(f"[解鎖追蹤] {stage} 早期重抽覆核達標，瑟菈紛待商店確認")
             print(f"[驗證] D_REROLL 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity} 穩定換牌={changed}")
             return ok
 

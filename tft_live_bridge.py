@@ -237,6 +237,10 @@ class LiveCommanderBridge:
             autonomous=self.autonomous,
         )
         self.last_think_summary: dict = self.think_engine.build_ui_summary()
+        self.unlocks = None
+        if self.active_brain == "ppo" and self.ppo_brain.total_neurons == 24576:
+            from tft_unlocks import UnlockTracker
+            self.unlocks = UnlockTracker(self.catalog)
         self.position_model = {}
         if self.think_mode and self.think_engine.power_search:
             try:
@@ -345,6 +349,8 @@ class LiveCommanderBridge:
             self.ppo_learner.restore_snapshot()
 
     def reset_match(self) -> None:
+        if getattr(self, "unlocks", None) is not None:
+            self.unlocks = type(self.unlocks)(self.catalog)
         if self.active_brain == "ppo" and self.ppo_learner is not None:
             if not self._match_settled:
                 # 若上一場未讀到結算名次，安全丟棄未結算軌跡並回滾快照
@@ -376,6 +382,8 @@ class LiveCommanderBridge:
 
     def on_stage_change(self, stage: str, hp: Optional[int]) -> None:
         if stage and stage != self.last_stage:
+            if getattr(self, "unlocks", None) is not None:
+                self.unlocks.stage_transition(self.last_stage, stage, hp)
             if (
                 self.last_stage
                 and not self.last_stage.startswith("1-")
@@ -1095,6 +1103,23 @@ class LiveCommanderBridge:
             return board_plan.equip(frame, board, strict=bool(board_plan.observed_stage))
         return None
 
+    def observe_unlocks(self, state, shop_names, level, equipment=None):
+        """Telemetry only. Never filter the real shop or change the policy."""
+        tracker = getattr(self, "unlocks", None)
+        if tracker is None:
+            return
+        prior = tracker.observed.copy()
+        tracker.observed_shop(shop_names)
+        new = set()
+        if level is not None and 1 <= level <= 10 and state.board:
+            tracker.prep = (state.stage, int(level), state.hp)
+            # BoardPlan knows occupied bars, not exact equipment counts or stars.
+            front = sum(u.slot_key[1] < 475 for u in state.board) if (
+                len(state.board) == level and all(u.slot_key for u in state.board)) else None
+            new = tracker.board(state.board, int(level), partial=True, front=front, equipment=equipment)
+        if new or tracker.observed != prior:
+            print(f"[解鎖追蹤] {state.stage} 推定新增={sorted(new)} 商店複讀新增={sorted(tracker.observed-prior)}")
+
     def decide_economy(
         self,
         board_plan,
@@ -1139,6 +1164,8 @@ class LiveCommanderBridge:
             core_names=core_names,
             catalog=self.catalog,
         )
+        if in_prep:
+            self.observe_unlocks(state, shop_names, level, getattr(board_plan, "equipment_slots", None))
         live_xp = int(getattr(self, "live_xp", 0))
         if live_xp > 0 and state.xp == 0:
             state = replace(state, xp=live_xp)

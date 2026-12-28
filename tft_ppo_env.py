@@ -1,7 +1,7 @@
 """TFT S19 端到端 PPO 環境與統一狀態觀測編碼器（原子動作版）。
 
-規則（收入、野怪、選秀、商店機率、對手曲線、PvP 結算、名次）完全比照
-tft_sim_trainer.simulate_match，但每一步由 PPO 大腦直接選擇原子動作，
+基於 tft_sim_trainer.simulate_match，另依 S19 解鎖進度限定個人卡池和交易價格。
+每一步由 PPO 大腦直接選擇原子動作，
 推論時不經過 UnifiedEvaluator / StrategyWeights。紅線檔案只被 import，不被修改。
 
 同時提供 Shared.encode_obs() 與 Shared.build_mask()，讓離線模擬環境與實戰橋接器
@@ -21,6 +21,7 @@ try:
 except Exception:
     pass
 import numpy as np
+from tft_unlocks import UnlockTracker
 
 from tft_evaluator import (
     COPY_EQUIV,
@@ -46,7 +47,6 @@ from tft_sim_trainer import (
     _bot_power_at,
     _grant_item,
     _owned_counter,
-    _roll_shop,
     _stage_base_damage,
     calibrate_bot_curve,
     load_meta_comps,
@@ -187,6 +187,7 @@ class Shared:
         alive_bots: Optional[int] = None,
         avg_bot_hp: Optional[float] = None,
         hide_guide: bool = False,
+        prices: Optional[dict[str, int]] = None,
     ) -> np.ndarray:
         """將盤面完整內在戰棋特徵（對子、升星、羈絆斷點邊際、利息、戰力差）編碼為定長向量。"""
         cat = self.catalog
@@ -318,7 +319,7 @@ class Shared:
                 c_idx = self.champ_idx.get(cname)
                 if c_idx is not None:
                     o[off + c_idx] = 1.0
-                cost = info.cost
+                cost = prices.get(cname, info.cost) if prices else info.cost
                 can_buy = safe_gold >= cost
                 keep_int = can_buy and (min((safe_gold - cost) // 10, 5) >= cur_interest)
                 s1 = star1_cnt.get(cname, 0)
@@ -352,6 +353,8 @@ class Shared:
                 if c_idx is not None:
                     o[slot_off + c_idx] = 1.0
             cost = info.cost if info else 1
+            if prices and info:
+                cost = prices.get(info.name, cost)
             star = max(1, min(3, u.star))
             refund = sell_value(cost, star)
             bumps_int = (safe_gold < 50) and ((safe_gold + refund) // 10 > (safe_gold // 10))
@@ -411,6 +414,7 @@ class Shared:
         just_bought_names: frozenset[str] | set[str] = frozenset(),
         allow_sell_board: bool = True,
         allow_return: bool = True,
+        prices: Optional[dict[str, int]] = None,
     ) -> np.ndarray:
         m = np.zeros(N_ACTIONS, dtype=bool)
         m[A_END] = True
@@ -429,7 +433,7 @@ class Shared:
         for i in range(min(5, len(shop))):
             name = shop[i]
             info = cat.get(name) if name else None
-            if info and safe_gold >= info.cost:
+            if info and safe_gold >= (prices.get(info.name, info.cost) if prices else info.cost):
                 if nb < MAX_BENCH or simulate_add_unit(board, bench, UnitState(name=info.name), MAX_BENCH) is not None:
                     m[A_BUY + i] = True
 
@@ -504,7 +508,8 @@ class TFTEnv:
         self.hp, self.gold, self.level, self.xp = 100, 3, 2, 0
         self.streak = 0
         self.wins, self.pvp = 0, 0
-        one = self.cat.by_cost.get(1) or next(v for v in self.cat.by_cost.values() if v)
+        self.unlocks = UnlockTracker(self.cat)
+        one = tuple(c for c in self.cat.by_cost[1] if self.unlocks.allowed(c.name))
         self.one_costs = one
         self.board: tuple[UnitState, ...] = (UnitState(name=rng.choice(one).name, star=1),)
         self.bench: tuple[UnitState, ...] = ()
@@ -581,7 +586,8 @@ class TFTEnv:
             if minor in (4, 7):
                 self.board = _grant_item(self.board, core, self.cat)
         elif self.is_carousel:
-            pool = self.cat.by_cost.get(min(5, max(1, major - 1))) or self.one_costs
+            tier = self.cat.by_cost.get(min(5, max(1, major - 1))) or self.one_costs
+            pool = tuple(c for c in tier if self.unlocks.allowed(c.name)) or self.one_costs
             if use_lock:
                 pref = [c for c in pool if c.name in (use_lock.core | use_lock.flex)]
                 pick = rng.choice(pref or pool).name
@@ -589,7 +595,7 @@ class TFTEnv:
                 pick = rng.choice(pool).name
             self._add(pick)
             self.board = _grant_item(self.board, core, self.cat)
-        self.shop = _roll_shop(self.level, self.cat, _owned_counter(self.board, self.bench), rng)
+        self.shop = self.unlocks.shop(self.level, _owned_counter(self.board, self.bench), rng)
         self._update_lock(self.shop)
         if (
             self._low_hp_drill_active
@@ -639,6 +645,7 @@ class TFTEnv:
             board_moves_streak=self.board_moves_streak,
             sells_this_round=self.sells_this_round,
             just_bought_names=self.just_bought_names,
+            prices=self.unlocks.prices,
         )
 
     # ------------------------------------------------------------------
@@ -654,7 +661,8 @@ class TFTEnv:
         elif a == A_REROLL:
             self.gold -= 2
             self.rolls_this_round += 1
-            self.shop = _roll_shop(self.level, cat, _owned_counter(self.board, self.bench), self.rng)
+            self.unlocks.reroll(STAGES[self.s_idx])
+            self.shop = self.unlocks.shop(self.level, _owned_counter(self.board, self.bench), self.rng)
             self._update_lock(self.shop)
             self.board_moves_streak = 0
         elif a == A_LEVEL:
@@ -666,7 +674,7 @@ class TFTEnv:
             i = a - A_BUY
             info = cat.get(self.shop[i])
             if info and self._add(info.name):
-                self.gold -= info.cost
+                self.gold -= self.unlocks.prices.get(info.name, info.cost)
                 s = list(self.shop)
                 s[i] = None
                 self.shop = tuple(s)
@@ -675,14 +683,14 @@ class TFTEnv:
         elif a < A_SELL_BOARD:
             i = a - A_SELL_BENCH
             u = self.bench[i]
-            self.gold += sell_value(unit_cost(u, cat), u.star)
+            self.gold += sell_value(self.unlocks.prices.get(u.name, unit_cost(u, cat)), u.star)
             self.bench = self.bench[:i] + self.bench[i + 1:]
             self.sells_this_round += 1
             self.board_moves_streak = 0
         elif a < A_DEPLOY:
             i = a - A_SELL_BOARD
             u = self.board[i]
-            self.gold += sell_value(unit_cost(u, cat), u.star)
+            self.gold += sell_value(self.unlocks.prices.get(u.name, unit_cost(u, cat)), u.star)
             self.board = self.board[:i] + self.board[i + 1:]
             self.sells_this_round += 1
             self.board_moves_streak = 0
@@ -750,6 +758,11 @@ class TFTEnv:
         rng = self.rng
         reward = 0.0
         self._auto_fill()
+        if not self.is_carousel:
+            self.unlocks.board(self.board, self.level, combat=True)
+        xayah = any(c and c.key == "Xayah" for c in (self.cat.get(u.name) for u in self.board))
+        if self.is_pve:
+            self.unlocks.event(self.s_idx, self.level, gold=self.gold)
         my_power = objective_combat_power(self.board, self.cat)
         ref = self.S.base_curve[min(self.s_idx, len(self.S.base_curve) - 1)]
         reward += 0.03 * float(np.tanh(my_power / max(1.0, ref) - 1.0))
@@ -766,6 +779,7 @@ class TFTEnv:
                 opp_roll = powers[opp]
                 self.pvp += 1
                 base = _stage_base_damage(self.major)
+                before_hp = self.bot_hps[opp]
                 if my_roll >= opp_roll:
                     self.wins += 1
                     self.gold += 1
@@ -779,6 +793,9 @@ class TFTEnv:
                     dmg = base + min(8, max(1, int(round(1 + margin * 10))))
                     self.hp -= dmg
                     reward -= 0.0025 * dmg
+                self.unlocks.event(self.s_idx, self.level, pvp=True, won=my_roll >= opp_roll,
+                                   gold=self.gold, xayah=xayah,
+                                   xayah_player_damage=before_hp-self.bot_hps[opp])
                 others = [i for i in living if i != opp]
                 rng.shuffle(others)
                 for k in range(0, len(others) - 1, 2):
@@ -799,6 +816,9 @@ class TFTEnv:
         if self.s_idx + 1 >= len(STAGES):
             higher = sum(1 for h in self.bot_hps if h > self.hp)
             return reward + self._finish(max(1, min(8, higher + 1)), True)
+        if xayah and int(STAGES[self.s_idx + 1][0]) >= 2 and not self.is_carousel:
+            self.unlocks.event(("interest", self.s_idx), self.level, xayah=True,
+                               xayah_interest=min(5, self.gold // 10))
         self._begin_next_stage()
         return reward
 
@@ -832,4 +852,5 @@ class TFTEnv:
             alive_bots=alive,
             avg_bot_hp=avg_bhp,
             hide_guide=hg,
+            prices=self.unlocks.prices,
         )
