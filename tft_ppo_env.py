@@ -483,8 +483,11 @@ class TFTEnv:
         hide_guide: bool = False,
         opponent_scale_range: tuple[float, float] = (1.0, 1.0),
         low_hp_drill_prob: float = 0.0,
+        simulate_unlock_events: bool = False,
     ):
         self.S = shared
+        self.simulate_unlock_events = simulate_unlock_events
+        self._event_seed = int(seed or 0)
         self.cat = shared.catalog
         self.hide_guide = bool(hide_guide)
         lo, hi = float(opponent_scale_range[0]), float(opponent_scale_range[1])
@@ -509,6 +512,11 @@ class TFTEnv:
         self.streak = 0
         self.wins, self.pvp = 0, 0
         self.unlocks = UnlockTracker(self.cat)
+        self.event_sim = None
+        if self.simulate_unlock_events:
+            from tft_unlock_events import EventSimulation
+            self._event_seed = int(seed) if seed is not None else self._event_seed + 1
+            self.event_sim = EventSimulation(self.cat, self._event_seed ^ 0x1902)
         one = tuple(c for c in self.cat.by_cost[1] if self.unlocks.allowed(c.name))
         self.one_costs = one
         self.board: tuple[UnitState, ...] = (UnitState(name=rng.choice(one).name, star=1),)
@@ -560,6 +568,18 @@ class TFTEnv:
             self.xp -= self.cat.xp_needed(self.level)
             self.level += 1
 
+    def _equipment_drop(self, core):
+        before = self.board
+        self.board = _grant_item(before, core, self.cat)
+        if self.event_sim:
+            self.event_sim.on_item(before, self.board)
+
+    def _refresh(self):
+        self.shop = self.unlocks.shop(self.level, _owned_counter(self.board, self.bench), self.rng)
+        if self.event_sim:
+            self.event_sim.on_refresh(self.board)
+        self._update_lock(self.shop)
+
     def _begin_next_stage(self) -> None:
         self.s_idx += 1
         stage = STAGES[self.s_idx]
@@ -584,7 +604,7 @@ class TFTEnv:
             if major == 1 and minor in (2, 3):
                 self._add(rng.choice(self.one_costs).name)
             if minor in (4, 7):
-                self.board = _grant_item(self.board, core, self.cat)
+                self._equipment_drop(core)
         elif self.is_carousel:
             tier = self.cat.by_cost.get(min(5, max(1, major - 1))) or self.one_costs
             pool = tuple(c for c in tier if self.unlocks.allowed(c.name)) or self.one_costs
@@ -594,9 +614,8 @@ class TFTEnv:
             else:
                 pick = rng.choice(pool).name
             self._add(pick)
-            self.board = _grant_item(self.board, core, self.cat)
-        self.shop = self.unlocks.shop(self.level, _owned_counter(self.board, self.bench), rng)
-        self._update_lock(self.shop)
+            self._equipment_drop(core)
+        self._refresh()
         if (
             self._low_hp_drill_active
             and not self._low_hp_drill_applied
@@ -662,8 +681,7 @@ class TFTEnv:
             self.gold -= 2
             self.rolls_this_round += 1
             self.unlocks.reroll(STAGES[self.s_idx])
-            self.shop = self.unlocks.shop(self.level, _owned_counter(self.board, self.bench), self.rng)
-            self._update_lock(self.shop)
+            self._refresh()
             self.board_moves_streak = 0
         elif a == A_LEVEL:
             self.gold -= 4
@@ -754,15 +772,28 @@ class TFTEnv:
             self.board = self.board + tuple(self.bench[i] for i in moved)
             self.bench = tuple(u for k, u in enumerate(self.bench) if k not in moved)
 
+    def _unlock_combat(self, won, damage=0):
+        xayah = any(c and c.key == "Xayah" for c in (self.cat.get(u.name) for u in self.board))
+        if self.event_sim:
+            units, instruments, spans, kills = self.event_sim.forecast(self.board, self.level, won)
+            self.event_sim.apply(self.unlocks, self.s_idx, self.level, units, pvp=not self.is_pve,
+                                 won=won, gold=self.gold, instruments=instruments,
+                                 spans=spans, kills=kills, player_damage=damage)
+        elif self.is_pve:
+            self.unlocks.event(self.s_idx, self.level, gold=self.gold)
+        else:
+            self.unlocks.event(self.s_idx, self.level, pvp=True, won=won,
+                               gold=self.gold, xayah=xayah, xayah_player_damage=damage)
+
     def _end_round(self) -> float:
         rng = self.rng
         reward = 0.0
         self._auto_fill()
-        if not self.is_carousel:
+        if not self.is_carousel and not self.event_sim:
             self.unlocks.board(self.board, self.level, combat=True)
         xayah = any(c and c.key == "Xayah" for c in (self.cat.get(u.name) for u in self.board))
         if self.is_pve:
-            self.unlocks.event(self.s_idx, self.level, gold=self.gold)
+            self._unlock_combat(True)
         my_power = objective_combat_power(self.board, self.cat)
         ref = self.S.base_curve[min(self.s_idx, len(self.S.base_curve) - 1)]
         reward += 0.03 * float(np.tanh(my_power / max(1.0, ref) - 1.0))
@@ -793,9 +824,7 @@ class TFTEnv:
                     dmg = base + min(8, max(1, int(round(1 + margin * 10))))
                     self.hp -= dmg
                     reward -= 0.0025 * dmg
-                self.unlocks.event(self.s_idx, self.level, pvp=True, won=my_roll >= opp_roll,
-                                   gold=self.gold, xayah=xayah,
-                                   xayah_player_damage=before_hp-self.bot_hps[opp])
+                self._unlock_combat(my_roll >= opp_roll, before_hp-self.bot_hps[opp])
                 others = [i for i in living if i != opp]
                 rng.shuffle(others)
                 for k in range(0, len(others) - 1, 2):

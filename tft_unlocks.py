@@ -1,7 +1,7 @@
-"""S19 unlock progress. Independent of action choice, PPO weights and rewards.
+"""S19 unlock progress. Independent of PPO action choice, weights and rewards.
 
 SeeMeta zh/tft/set-19/unlocks, TFT Desk en/unlocks (19.2b), Riot 19.1.
-No game action is a training label. Combat-only counters require measured events.
+Live events require observations. Only explicit offline drills use estimates.
 """
 from __future__ import annotations
 
@@ -143,7 +143,7 @@ class UnlockTracker:
         return set()
 
     def board(self, units, level, *, partial=False, combat=False, front=None,
-              beach_costs=None, vest_on_caster_or_marksman=None, equipment=None):
+              beach_costs=None, vest_on_caster_or_marksman=None, equipment=None, collab=None):
         """Use fielded units only. Partial OCR has neither stars nor item counts."""
         counts, stars, traits = Counter(), {}, {}
         rows = []
@@ -155,10 +155,14 @@ class UnlockTracker:
             rows.append((unit, info))
             if key not in traits:
                 traits[key] = set(info.traits)
+                if collab is not None and key in collab:
+                    traits[key].add("Collab")
                 counts.update(traits[key])
             if not partial:
                 stars[key] = max(stars.get(key, 0), unit.star)
         put = lambda k, n: self._record(k, level, n)
+        if not partial:
+            counts["KDA"] = sum(stars[c] for c,t in traits.items() if "KDA" in t)
         for k, ts in UNIQUE.items():
             put(k, sum(bool(t & ts) for t in traits.values()))
         put("Smeech", sum(counts[t] >= n for t, n in self.bps.items()))
