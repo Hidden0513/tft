@@ -1,0 +1,150 @@
+"""離線測試，不擷取桌面、不送出鍵鼠。"""
+import math
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+import pc_tft_fly_v3_yolo as game
+from sre_digest import analyze_agent_log
+from tft_board import BoardPlan
+
+
+class LiveReviewTests(unittest.TestCase):
+    def pair(self, cost, visible=(True, True)):
+        frame = np.zeros((64, 64, 3), np.uint8)
+        order = []
+        now = [100.]
+        def capture():
+            order.append("capture")
+            return frame
+        def sleep(dt):
+            now[0] += dt
+        def predict(images):
+            self.assertEqual(len(images), 2)
+            order.append("predict")
+            sleep(cost)
+            return [[(.5,.529,.9)], [(.502,.529,.9)]]
+        with patch.object(game, "time") as clock, patch.object(game, "carousel_visible", side_effect=visible), \
+                patch.object(game, "ring_units", side_effect=lambda r, _: r):
+            clock.monotonic.side_effect = lambda: now[0]
+            clock.sleep.side_effect = sleep
+            result = game.carousel_pair(capture, predict, lambda: True, None)
+        return result, order
+
+    def test_take_both_frames_before_inference(self):
+        pair, order = self.pair(.20)
+        self.assertEqual(order, ["capture", "capture", "predict"])
+        self.assertAlmostEqual(pair[3], .16)
+        self.assertIsNotNone(pair[7])
+
+    def test_slow_inference_never_uses_expired_target(self):
+        pair, _ = self.pair(1.73)
+        self.assertAlmostEqual(pair[3], .16)
+        self.assertIsNone(pair[7])
+
+    def test_transition_cancels_before_inference(self):
+        pair, order = self.pair(.1, (True, False))
+        self.assertIsNone(pair)
+        self.assertNotIn("predict", order)
+
+    def test_contact_requires_recent_target_and_surviving_detections(self):
+        track = (7., math.pi/2)
+        outside = (.5,.7)
+        others = [(.61,.397,.9)]
+        self.assertTrue(game.carousel_contact_result(track, outside, others, 8.2))
+        for player, units, stamp in [(None, others, 8.2), (outside, [], 8.2),
+                                     (outside, others, 10.), (outside, others, 7.3),
+                                     (outside, [(.5,.529,.9)], 8.2), ((.5,.5), others, 8.2)]:
+            self.assertFalse(game.carousel_contact_result(track, player, units, stamp))
+        self.assertIn("未確認", game.carousel_wait(["PICK_ABORT"]))
+        self.assertNotIn("已完成", game.carousel_wait(["PICK_ABORT"]))
+        self.assertEqual(game.carousel_wait(["CAROUSEL"]), "")
+
+    def test_economy_stall_aborts_instead_of_returning_empty_ocr(self):
+        reader = game.AugmentReader()
+        reader.pool = Mock()
+        pool = reader.pool
+        job = pool.apply_async.return_value
+        job.ready.return_value = False
+        image = np.zeros((30,90,3), np.uint8)
+        for remaining in (25., .35):
+            reader.pool = pool
+            now = [100.]
+            with patch.object(game, "time") as clock:
+                clock.monotonic.side_effect = lambda: now[0]
+                job.wait.side_effect = lambda dt: now.__setitem__(0, now[0] + dt)
+                engine = reader.economy_engine("4-3", "F_LEVEL", lambda: True, now[0]+remaining)
+                with self.assertRaises(game.MatchFrameExpired):
+                    game.read_ocr(engine, image)
+            self.assertAlmostEqual(now[0], 100. + min(remaining,4.))
+            self.assertIsNone(reader.pool)
+            self.assertFalse(job.get.called)
+
+    def test_economy_preserves_ocr_boxes_and_checks_control(self):
+        reader = game.AugmentReader()
+        box = np.array([[1,2],[5,8]])
+        image = np.zeros((30,90,3), np.uint8)
+        with patch.object(reader, "_run", return_value=[("42", box, .99)]):
+            for safe in (True, False):
+                engine = reader.economy_engine("3-2", "SHOP_3", lambda: safe, game.time.monotonic()+25)
+                if not safe:
+                    with self.assertRaises(game.MatchFrameExpired):
+                        game.read_ocr(engine, image)
+                    continue
+                text, points, conf = game.read_ocr(engine, image)[0]
+                self.assertEqual((text, conf), ("42", .99))
+                np.testing.assert_array_equal(points, box)
+
+    def test_level_strip_never_changes_subsequent_button_or_title_scale(self):
+        engine = Mock()
+        detector = engine.text_det
+        detector.limit_type = "min"
+        detector.limit_side_len = 736
+        def read(ocr, image):
+            self.assertIs(ocr, engine)
+            self.assertEqual(detector.limit_side_len, 224)
+            raise RuntimeError("OCR error")
+        with patch.object(game, "_augment_cpu_engine", return_value=engine), \
+                patch.object(game, "read_ocr", side_effect=read):
+            with self.assertRaises(RuntimeError):
+                game._read_level_tile(None)
+        self.assertEqual(detector.limit_side_len, 736)
+
+    def test_population_must_be_stable_and_account_for_double_slots(self):
+        plan = BoardPlan(0)
+        board = [(600,441), (720,441)]
+        def gap(check):
+            return game.verified_population_gap(plan, 3, board, check, [(408,690)])
+        self.assertTrue(gap([(598,441), (721,441)]))
+        self.assertFalse(gap([(600,441), (915,441)]))
+        self.assertFalse(gap(board[:1]))
+        plan.capacity = 9
+        self.assertFalse(gap(board))
+        plan.capacity = 1
+        plan.stats = {"double": {"slots":2}}
+        plan.roles = {board[0]: "double"}
+        self.assertFalse(gap(board))
+
+    def test_unconfirmed_orb_only_yields_after_retry_or_full_bench(self):
+        for confirmed, attempts, blocked, pending in (
+                (False,1,False,False), (True,1,False,True),
+                (False,2,False,True), (False,1,True,True)):
+            turns = game.ShopTurns()
+            turns.picked_up("晶球", confirmed, attempts, blocked)
+            self.assertEqual(turns.pending, pending)
+
+    def test_digest_separates_clicks_from_candidate_pairs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"sample.txt"
+            sample = ("[選秀] 2-4 追蹤候選=4/3 間隔=1.17s\n"*2
+                      + "[升等覆核] 3-6 結果=畫面已過期\n[海克斯覆核] 2-1 結果=通過\n")
+            path.write_text(sample, encoding="utf8")
+            res = analyze_agent_log(path)
+            self.assertEqual(res["carousel"]["間隔超限"], 2)
+            self.assertIn("無右鍵", res["issues"][0][1])
+            self.assertEqual(res["checks"], {"升等覆核 畫面已過期":1})
+            path.write_text(sample+"[選秀] 2-4 執行=CAROUSEL 右鍵=(480,501)\n", encoding="utf8")
+            self.assertFalse(analyze_agent_log(path)["issues"])

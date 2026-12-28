@@ -27,12 +27,28 @@ def analyze_agent_log(path: Path) -> dict:
     verify_fails = Counter()
     sell_miss = 0
     skip_reasons = Counter()
+    checks = Counter()
+    carousel = Counter()
     aug_miss = 0
     unrec_after_end = 0
     after_end = False
     requeued = 0
 
     for i, line in enumerate(lines):
+        if line.startswith(("[海克斯覆核]", "[買棋覆核]", "[升等覆核]")) and "結果=" in line:
+            reason = line.rsplit("結果=", 1)[1].strip()
+            if reason and reason != "通過":
+                checks[line.split("]", 1)[0][1:] + " " + reason] += 1
+        if line.startswith("[選秀]"):
+            pair = re.search(r"追蹤候選=(\d+)/(\d+) 間隔=([\d.]+)s", line)
+            if pair and int(pair[1]) and int(pair[2]):
+                carousel["有候選幀對"] += 1
+                if not .045 <= float(pair[3]) <= .85:
+                    carousel["間隔超限"] += 1
+            if "執行=CAROUSEL 右鍵=" in line:
+                carousel["右鍵送出"] += 1
+            if "追蹤中斷" in line or "自動停手：入圈追蹤" in line or "自動停手：候選連續" in line:
+                carousel["追蹤中斷"] += 1
         if "Traceback (most recent call last):" in line:
             snippet = " | ".join(l.strip() for l in lines[i : min(len(lines), i + 6)])
             tracebacks.append(snippet[:220])
@@ -65,7 +81,9 @@ def analyze_agent_log(path: Path) -> dict:
         issues.append((100, "程式崩潰 Traceback", f"pc_tft_fly_v3_yolo.py（{len(tracebacks)} 次）：{tracebacks[0]}"))
     if after_end and unrec_after_end >= 12:
         issues.append((90, "完賽後未自動續排", f"tft_auto_queue.py / pc_tft_fly_v3_yolo.py（完賽後連續未辨識 {unrec_after_end} 次）"))
-    for k, v in skip_reasons.items():
+    if carousel["有候選幀對"] >= 2 and not carousel["右鍵送出"]:
+        issues.append((85, "選秀有候選但整批無右鍵紀錄", "pc_tft_fly_v3_yolo.py（核對取幀、推論和控制狀態）"))
+    for k, v in skip_reasons.most_common():
         if v >= 2:
             issues.append((80, f"送出檢查攔截 {k} ({v} 次)", "pc_tft_fly_v3_yolo.py（檢查 stable/dt/fg 條件）"))
     for k, v in board_fails.items():
@@ -86,6 +104,8 @@ def analyze_agent_log(path: Path) -> dict:
         "matches": matches,
         "requeued": requeued,
         "issues": issues,
+        "checks": dict(checks.most_common()),
+        "carousel": dict(carousel),
         "board_fails": dict(board_fails),
         "verify_fails": dict(verify_fails),
         "sell_miss": sell_miss,
@@ -112,8 +132,12 @@ def main() -> int:
     lines.append(
         f"- **技術統計**: 棋盤失敗={res['board_fails']} | 經濟驗證失敗={res['verify_fails']} | 賣出重認失敗={res['sell_miss']} | 海克斯漏讀={res['aug_miss']}"
     )
+    if res["carousel"]:
+        lines.append(f"- **選秀** {res['carousel']}（送出不代表拿牌）")
+    if res["checks"]:
+        lines.append(f"- **未通過覆核** {res['checks']}（含正常安全攔截）")
     if res["issues"]:
-        lines.append("\n## 技術診斷清單（依次數排序）")
+        lines.append("\n## 技術診斷清單（依優先度排序）")
         for idx, (_, title, hint) in enumerate(res["issues"], 1):
             lines.append(f"{idx}. **{title}** → 相關檔案：`{hint}`")
     else:
