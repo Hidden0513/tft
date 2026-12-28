@@ -91,12 +91,15 @@ CLASS_COLORS = {
 
 state_lock = threading.Lock()
 last_view = 0.
+# OCR and board verification can take several seconds on a cold path.
+# Keep the dashboard connected during that work instead of showing a false wait.
+AGENT_STALE_SECONDS = 15.0
 
 
 def panel_idle():
     # 捷徑啟動的本機面板會跨場保留。沒有瀏覽器或代理時，不持續擷取桌面與跑預覽。
     return (HOST == "127.0.0.1" and time.monotonic() - last_view > 15
-            and time.time() - LIVE_STATE["last_agent_push"] >= 8)
+            and time.time() - LIVE_STATE["last_agent_push"] >= AGENT_STALE_SECONDS)
 
 
 start_time = time.time()
@@ -283,7 +286,7 @@ class RankedSession:
                     label = LIVE_STATE["action_label"]
                 if not event or last < self.started:
                     return "starting", "等待連戰程序回報"
-                if time.time() - last > 8:
+                if time.time() - last > AGENT_STALE_SECONDS:
                     return "waiting", "程序仍在，等待最新狀態"
                 if ctypes.windll.user32.GetForegroundWindow() != hwnd:
                     return "paused", "請切回 TFT 視窗以繼續"
@@ -372,7 +375,7 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
                     time.sleep(.3)
                     continue
                 with state_lock:
-                    live_active = (t0 - LIVE_STATE["last_agent_push"]) < 8.0
+                    live_active = (t0 - LIVE_STATE["last_agent_push"]) < AGENT_STALE_SECONDS
                     agent_region = LIVE_STATE["capture_region"] if live_active else None
                     agent_boxes = list(LIVE_STATE["boxes"]) if live_active else None
                     scan_orbs = (live_active and LIVE_STATE["controlling"]
@@ -446,7 +449,11 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
                     cv2.putText(disp, tag, (x1 + 4, max(14, y1 - 5)),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.48, (10, 12, 16), 1, cv2.LINE_AA)
 
-                ok, buf = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+                # During a live match the game process and the agent share the same
+                # CPU.  The agent already supplies detection boxes, so the dashboard
+                # only needs a light preview and must not compete with OCR/input.
+                jpeg_quality = 60 if live_active else 72
+                ok, buf = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
                 if ok:
                     with state_lock:
                         latest_jpeg = buf.tobytes()
@@ -469,7 +476,11 @@ def capture_and_yolo_loop(image_path=None, device="cuda:0", load_yolo=True):
                 continue
 
             dt = time.time() - t0
-            time.sleep(max(0.01, 0.066 - dt))  # ~15 FPS
+            # A five FPS preview is sufficient while the agent is controlling the
+            # game and avoids capture/encode contention.  Keep the smoother preview
+            # for observation mode where no live OCR is running.
+            target_interval = 0.20 if live_active else 0.066
+            time.sleep(max(0.01, target_interval - dt))
     finally:
         if sct is not None:
             try:
@@ -509,7 +520,7 @@ def demo_brain_loop():
             continue
         now = time.time()
         # 若 ppo_best.pt 存在或更新，DEMO 模式直接由真實 PPOBrain.activity_ui() 驅動點雲
-        if (now - LIVE_STATE.get("last_agent_push", 0.0)) >= 8.0 and ppo_file.exists():
+        if (now - LIVE_STATE.get("last_agent_push", 0.0)) >= AGENT_STALE_SECONDS and ppo_file.exists():
             try:
                 mt = ppo_file.stat().st_mtime
                 if ppo_demo is None or mt != ppo_mtime:
@@ -530,7 +541,7 @@ def demo_brain_loop():
 
         with state_lock:
             LIVE_STATE["t"] = round(now - start_time, 2)
-            live_active = (now - LIVE_STATE["last_agent_push"]) < 8.0
+            live_active = (now - LIVE_STATE["last_agent_push"]) < AGENT_STALE_SECONDS
             manual_active = now < LIVE_STATE["manual_until"]
 
             if not live_active:
@@ -1926,7 +1937,7 @@ class FlylockHandler(BaseHTTPRequestHandler):
         if self.path == "/api/update":
             with state_lock:
                 seq = data.get("sent_ns",0)
-                if type(seq) is int and 0 < seq < LIVE_STATE["received_seq"] and now-LIVE_STATE["last_agent_push"] < 8:
+                if type(seq) is int and 0 < seq < LIVE_STATE["received_seq"] and now-LIVE_STATE["last_agent_push"] < AGENT_STALE_SECONDS:
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -2007,7 +2018,7 @@ class FlylockHandler(BaseHTTPRequestHandler):
                     LIVE_STATE["burst_seq"] = int(LIVE_STATE.get("burst_seq", 0)) + 1
         elif self.path == "/api/test_action":
             with state_lock:
-                if now-LIVE_STATE["last_agent_push"] < 8:
+                if now-LIVE_STATE["last_agent_push"] < AGENT_STALE_SECONDS:
                     self.send_response(204)
                     self.end_headers()
                     return

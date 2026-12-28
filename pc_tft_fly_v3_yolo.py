@@ -2611,11 +2611,22 @@ class AugmentReader:
 
     def __init__(self):
         self.pool = None
+        # The live loop supplies a lightweight progress callback. It only
+        # refreshes the dashboard while isolated OCR is running.
+        self.heartbeat = None
 
     def close(self):
         if self.pool is not None:
             self.pool.terminate()
             self.pool = None
+
+    def _heartbeat(self, label):
+        callback = self.heartbeat
+        if callback is not None:
+            try:
+                callback(label)
+            except Exception:
+                pass
 
     def read(self, crop, rows, known, original, label, safe, deadline):
         return self._run(_read_isolated_card, (crop, rows, known, original, label),
@@ -2685,6 +2696,7 @@ class AugmentReader:
     def _run(self, fn, args, label, safe, deadline, limit):
         start = time.monotonic()
         expires = min(deadline, start + limit)
+        last_heartbeat = start - 1.0
         try:
             if start >= expires or not safe():
                 return None
@@ -2693,6 +2705,10 @@ class AugmentReader:
             job = self.pool.apply_async(fn, args)
             while True:
                 remaining = expires - time.monotonic()
+                now = time.monotonic()
+                if now - last_heartbeat >= .8:
+                    self._heartbeat(f"{label}（辨識中，剩餘 {max(0, remaining):.1f}s）")
+                    last_heartbeat = now
                 if remaining <= 0 or not safe():
                     reason = "逾時" if remaining <= 0 else "控制狀態改變"
                     break
@@ -3246,6 +3262,12 @@ def main():
             print(f"[驗證] D_REROLL 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity} 穩定換牌={changed}")
             return ok
 
+        # OCR and board verification can span several seconds. Keep the UI
+        # heartbeat current without sending input or changing a decision.
+        augment_reader.heartbeat = lambda label: emit_flylock(
+            "WAIT", label, pulse(True), hp, gold, controlling=playing
+        )
+
         while True:
             t0 = time.time()
             if session:
@@ -3674,6 +3696,16 @@ def main():
                         def current():
                             return canonical(cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR))
 
+                        last_action_heartbeat = [0.0]
+                        def action_heartbeat(label):
+                            """Keep the dashboard live during multi-frame board verification."""
+                            now = time.monotonic()
+                            if now - last_action_heartbeat[0] < .8:
+                                return
+                            last_action_heartbeat[0] = now
+                            emit_flylock("WAIT", stage + " " + label, pulse(True), hp, gold,
+                                         controlling=True)
+
                         def drag_frames(*, bench_drop=False, deploying=False, equipping=False, swapping=False):
                             delays = (.36, .14, .14, .14)
                             if bench_drop or equipping:
@@ -3692,6 +3724,7 @@ def main():
                                 if not safe():
                                     yield None
                                     return
+                                action_heartbeat("棋盤覆核中")
                                 sample = current()
                                 if equipping:
                                     if not np.array_equal(checked, sample[strip]):
@@ -4102,6 +4135,7 @@ def main():
                                             return current() if safe() else None
 
                                         swap_start = time.monotonic()
+                                        action_heartbeat("交換前置覆核")
                                         pair, reason = board_plan.confirm_swap_pair(plan, fresh, inspect_slot, swap_frame)
                                         print(f"[交換覆核] {stage} 送出前{'通過' if pair else '取消'} "
                                               f"耗時={time.monotonic()-swap_start:.2f}s 配對={key} 結果={reason}")
@@ -4985,7 +5019,9 @@ def main():
                                 afford_f = max(1, (gold - res_f) // 4)
                                 # Follow the evaluated XP spend, including a single pre-level tap.
                                 planned_f = live_decision.level_clicks or afford_f
-                                n_f = min(want_f, planned_f, gold // 4, 10)
+                                # Send verified chunks instead of a ten-key burst.
+                                # This avoids flooding the game input queue.
+                                n_f = min(want_f, planned_f, gold // 4, 4)
                                 if n_f <= 0:
                                     break
                                 print(f"[指揮官][速射x{n_f}] {stage} {live_decision.summary}")
@@ -5000,7 +5036,7 @@ def main():
                                         break
                                     f_sent += 1
                                     if _fi + 1 < n_f:
-                                        time.sleep(.06)
+                                        time.sleep(.18)
                                 if f_sent <= 0:
                                     break
                                 ok_b, spent_f, bal_after = confirm_level_result(
