@@ -64,8 +64,8 @@ class Position:
         if any(row.get(k) is None for k in ("board","bench","shop","core","bought",
                                               "sells","streak","actions")):
             return
-        board = [UnitState(*u) for u in row["board"]]
-        bench = [UnitState(*u) for u in row["bench"]]
+        board = [u if isinstance(u,UnitState) else UnitState(*u) for u in row["board"]]
+        bench = [u if isinstance(u,UnitState) else UnitState(*u) for u in row["bench"]]
         self.valid = bool(board) and all(row.get(k) is not None for k in
             ("hp","gold","level","stage","xp","opponent")) and all(
             u.name and cat.get(u.name) for u in board+bench)
@@ -236,9 +236,8 @@ def passive_estimate(state, cat, titles, stage, hp, gold, opponent):
     cards = [canonical(t) for t in titles]
     if not cards or None in cards or not state.board:
         return None
-    def units(roster):
-        return [[u.name, u.star, u.items] for u in roster]
-    pos = Position(dict(board=units(state.board), bench=units(state.bench), shop=[],
+    # Keep confirmed gear, position and provenance through the passive model.
+    pos = Position(dict(board=state.board, bench=state.bench, shop=[],
                         core=state.core_targets, bought=[], sells=0, actions=0,
                         streak=state.streak, stage=stage, hp=hp, gold=gold, level=state.level,
                         xp=state.xp, opponent=opponent), cat)

@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -123,8 +123,13 @@ def objective_combat_power(board: Sequence[UnitState], catalog: Catalog) -> floa
     """純客觀戰鬥強度（不依賴任何策略權重，杜絕刷分作弊）。"""
     if not board:
         return 0.0
-    return _board_combat_power(board, catalog) + 1.35 * total_trait_score(
-        [u.name for u in board], catalog
+    power = _board_combat_power(board, catalog)
+    context = getattr(catalog,"combat_context",None)
+    if catalog.combat_v2 and context and context.cards:
+        from tft_combat_augments import quick_multiplier
+        power *= quick_multiplier(board,catalog,context)
+    return power + 1.35 * total_trait_score(
+        [u.name for u in board], catalog, board=board if catalog.combat_v2 else None
     )
 
 
@@ -176,6 +181,7 @@ def _grant_item(
     board: tuple[UnitState, ...],
     core_targets: frozenset[str],
     catalog: Catalog,
+    item_name: str | None = None,
 ) -> tuple[UnitState, ...]:
     if not board:
         return board
@@ -193,7 +199,11 @@ def _grant_item(
         ),
     )
     u = board[best_i]
-    updated = UnitState(name=u.name, star=u.star, items=min(3, u.items + 1), slot_key=u.slot_key)
+    if item_name:
+        updated = replace(u, items=u.items+1, item_names=(*u.item_names, item_name),
+                          gear_source="simulated")
+    else:
+        updated = replace(u, items=u.items+1)
     return board[:best_i] + (updated,) + board[best_i + 1:]
 
 

@@ -529,7 +529,7 @@ def training_ranges(args, neurons, hard_envs=0):
     return [(HARD_SCALE, HARD_SCALE)] * hard_envs + [mixed] * (args.envs - hard_envs)
 
 
-def train(args, *, continuation=None, hard_envs=0):
+def train(args, *, continuation=None, hard_envs=0, environment=TFTEnv, validation=None):
     """Pass hard_envs=8 with 32 environments for a quarter of steps at 1.35x."""
     if hard_envs and continuation is None:
         raise ValueError("Hard slots require an isolated continuation checkpoint")
@@ -636,7 +636,7 @@ def train(args, *, continuation=None, hard_envs=0):
         )
     rng_env = np.random.default_rng(args.seed + 77)
     envs = [
-        TFTEnv(
+        environment(
             shared,
             args.seed * 100000 + i,
             hide_guide=bool(rng_env.random() < args.autonomous_prob),
@@ -752,6 +752,19 @@ def train(args, *, continuation=None, hard_envs=0):
         )
 
         if upd % args.eval_every == 0 or upd == args.updates:
+            if validation is not None:
+                if continuation is None or args.eval_every != args.updates:
+                    raise ValueError("Isolated final checkpoint required")
+                stats = validation(model,shared,device,envs)
+                if not all(math.isfinite(x) for x in stats) or not 1 <= stats[0] <= 8:
+                    raise ValueError("Invalid isolated validation")
+                best_key = (stats[0], -stats[1])
+                log.append(dict(upd=upd))
+                save_brain(model, out, {**lineage, "stage":"ppo", "seed":args.seed,
+                                        "upd":upd, "auto_rank":stats[0], "auto_top4":stats[1],
+                                        "environment":environment.__name__,
+                                        "parent":continuation.previous["sha256"]})
+                continue
             er, top4, win1, fit, mhp = eval_ppo(model, shared, args.eval_games, device)
             er_auto, top4_auto, win1_auto, fit_auto, mhp_auto = eval_ppo(
                 model, shared, args.eval_games, device, hide_guide=True

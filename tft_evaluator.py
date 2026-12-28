@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+import tft_combat as combat
 import json
 import math
 from pathlib import Path
@@ -130,6 +131,8 @@ class Catalog:
         shop_odds: Mapping[int, tuple[float, float, float, float, float]] | None = None,
         pool_sizes: Mapping[int, int] | None = None,
     ):
+        self.combat_v2 = False
+        self.combat_context = None
         self.champs: dict[str, ChampInfo] = dict(champs)
         self._clean_lookup: dict[str, str] = {clean_name(k): k for k in self.champs}
         self.trait_breakpoints: dict[str, tuple[int, ...]] = {
@@ -160,6 +163,10 @@ class Catalog:
     def get(self, name: Optional[str]) -> Optional[ChampInfo]:
         resolved = self.resolve(name)
         return self.champs.get(resolved) if resolved else None
+
+    def profile(self, name):
+        info = self.get(name)
+        return combat.PROFILES.get(info.key) if info else None
 
     def odds_for(self, level: int) -> tuple[float, float, float, float, float]:
         lv = max(1, min(MAX_LEVEL, int(level)))
@@ -330,6 +337,23 @@ class UnitState:
     items: int = 0               # 已穿裝備數（實戰可用 itemized 旗標設為 1）
     slot_key: object = None      # 實戰座標（bench 的 x 或 board 的 (x, y)）
 
+    item_names: tuple[str, ...] = ()
+    star_source: str = field(default="provided", compare=False)
+    star_time: float = field(default=0, compare=False)
+    gear_source: str = field(default="", compare=False)
+    gear_time: float = field(default=0, compare=False)
+    component: str | None = None
+
+    @property
+    def verified_live_star(self) -> bool:
+        return self.star_source in ("merge","badge","purchase","panel") and self.star in (1,2,3)
+
+    @property
+    def verified_completed_slots(self) -> int:
+        if self.gear_source not in ("verified","merge","component"):
+            return 0
+        return 3 if "竊賊手套" in self.item_names else min(3,len(self.item_names))
+
     @property
     def known(self) -> bool:
         return bool(self.name)
@@ -376,23 +400,34 @@ class GameState:
         itemized: set = getattr(board_plan, "itemized", set()) or set()
         raw_targets: set = getattr(board_plan, "targets", set()) or set()
 
+        def live_unit(name, pos, on_field, used=0):
+            memory = getattr(board_plan, "memory", None)
+            if memory is None:
+                return UnitState(name, 1, used, pos)
+            record = memory.lookup(pos, on_field, name)
+            return UnitState(name, record.star or 1, max(record.slots, used), pos,
+                             record.gear, record.source, record.observed,
+                             record.gear_source, record.equipped, record.part)
+
         board_units: list[UnitState] = []
         for pos in board_positions:
             bx, by = pos
-            matched_pos = next(
-                (p for p in roles if abs(p[0] - bx) < 30 and abs(p[1] - by) < 32),
-                None,
-            )
+            matches = [p for p in roles if abs(p[0]-bx) < 30 and abs(p[1]-by) < 32]
+            matched_pos = matches[0] if len(matches) == 1 else None
             name = roles.get(matched_pos) if matched_pos is not None else None
             has_item = any(abs(p[0] - bx) < 30 and abs(p[1] - by) < 32 for p in itemized)
-            board_units.append(UnitState(name=name, star=1, items=1 if has_item else 0, slot_key=pos))
+            slots = [n for (x,y),n in getattr(board_plan, "equipment_slots", {}).items()
+                     if abs(x-bx)<30 and abs(y-by)<32]
+            used = slots[0] if len(slots)==1 else 0
+            board_units.append(live_unit(name, pos, True, max(used, int(has_item))))
 
         bench_units: list[UnitState] = []
         for pos in bench_positions:
             kx = pos[0]
-            matched_x = next((x for x in known if abs(x - kx) < 22), None)
+            matches = [x for x in known if abs(x - kx) < 22]
+            matched_x = matches[0] if len(matches) == 1 else None
             name = known.get(matched_x) if matched_x is not None else None
-            bench_units.append(UnitState(name=name, star=1, items=0, slot_key=pos))
+            bench_units.append(live_unit(name, pos, False))
 
         def _norm_set(names: Iterable[str]) -> frozenset[str]:
             if not names:
@@ -484,6 +519,16 @@ def unit_base_power(unit: UnitState, catalog: Catalog) -> float:
     cost = info.cost if info else 1
     star = max(1, min(3, unit.star))
     base = COST_BASE_POWER.get(cost, 3.0) if info else 3.2
+    if info and catalog.combat_v2:
+        profile = combat.PROFILES.get(info.key)
+        if profile and min(profile["hp"]) > 0:
+            pos = unit.slot_key
+            back = None
+            if isinstance(pos, tuple) and len(pos)==2 and pos[1] is not None and (
+                    0 <= pos[1] < 4 or 350 <= pos[1] <= 655):
+                back = combat.tile(unit, 0, profile["reach"])[1] >= 2
+            return combat.power(info.key, star, tuple(unit.item_names), unit.items,
+                                base * STAR_POWER_MULT[star], back, unit.component)
     item_bonus = 2.0 * max(0, unit.items)
     return base * STAR_POWER_MULT.get(star, 1.0) + item_bonus
 
@@ -535,8 +580,21 @@ def trait_tier_score(count: int, breakpoints: Sequence[int]) -> float:
     return score
 
 
-def total_trait_score(board_names: Iterable[Optional[str]], catalog: Catalog) -> float:
-    counts = trait_counts(board_names, catalog)
+def combat_traits(board, catalog):
+    counts = trait_counts((u.name for u in board), catalog)
+    # K/DA tiers use the best star per distinct member (see UnlockTracker.board).
+    if "KDA" in counts:
+        members = {}
+        for u in board:
+            info = catalog.get(u.name)
+            if info and "KDA" in info.traits:
+                members[info.key] = max(members.get(info.key, 0), u.star)
+        counts["KDA"] = sum(members.values())
+    return counts
+
+
+def total_trait_score(board_names: Iterable[Optional[str]], catalog: Catalog, *, board=None) -> float:
+    counts = combat_traits(board, catalog) if board is not None else trait_counts(board_names, catalog)
     total = 0.0
     for key, cnt in counts.items():
         bps = catalog.trait_breakpoints.get(key)
@@ -568,7 +626,7 @@ def simulate_add_unit(
         changed = False
         groups: dict[tuple[str, int], list[int]] = {}
         for idx, (loc, u) in enumerate(tagged):
-            if u.name and u.star < 3:
+            if u.name and u.star < 3 and u.star_source != "unknown":
                 groups.setdefault((u.name, u.star), []).append(idx)
         for (gname, star), idxs in groups.items():
             if gname != new_unit.name or len(idxs) < 3:
@@ -586,14 +644,18 @@ def simulate_add_unit(
             keep_idx = ranked[0]
             drop_idxs = sorted(ranked[1:3], reverse=True)
             keep_loc, keep_u = tagged[keep_idx]
-            merged_items = min(3, sum(tagged[i][1].items for i in ranked[:3]))
+            merged_items = sum(tagged[i][1].items for i in ranked[:3])
+            parts = [tagged[i][1].component for i in ranked[:3] if tagged[i][1].component]
             tagged[keep_idx] = (
                 keep_loc,
                 UnitState(
                     name=keep_u.name,
                     star=star + 1,
-                    items=merged_items,
+                    items=min(3, merged_items),
                     slot_key=keep_u.slot_key,
+                    item_names=tuple(g for i in ranked[:3] for g in tagged[i][1].item_names)[:3],
+                    star_source="simulated", gear_source="simulated",
+                    component=parts[0] if len(parts)==1 and merged_items<=3 else None,
                 ),
             )
             for di in drop_idxs:

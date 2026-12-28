@@ -144,7 +144,7 @@ class UnlockTracker:
 
     def board(self, units, level, *, partial=False, combat=False, front=None,
               beach_costs=None, vest_on_caster_or_marksman=None, equipment=None, collab=None):
-        """Use fielded units only. Partial OCR has neither stars nor item counts."""
+        """Use fielded units only. Verify each live star and item on the same holder."""
         counts, stars, traits = Counter(), {}, {}
         rows = []
         for unit in units:
@@ -158,17 +158,36 @@ class UnlockTracker:
                 if collab is not None and key in collab:
                     traits[key].add("Collab")
                 counts.update(traits[key])
-            if not partial:
+            if not partial or unit.verified_live_star:
                 stars[key] = max(stars.get(key, 0), unit.star)
         put = lambda k, n: self._record(k, level, n)
-        if not partial:
-            counts["KDA"] = sum(stars[c] for c,t in traits.items() if "KDA" in t)
+        counts["KDA"] = sum(stars.get(c,1) for c,t in traits.items() if "KDA" in t)
         for k, ts in UNIQUE.items():
             put(k, sum(bool(t & ts) for t in traits.values()))
         put("Smeech", sum(counts[t] >= n for t, n in self.bps.items()))
         if partial:
             self.lower_bounds.update(UNIQUE)
             self.lower_bounds.add("Smeech")
+            equipment = dict(equipment or {})
+            for unit,info in rows:
+                if unit.slot_key is not None and unit.verified_completed_slots:
+                    equipment[unit.slot_key] = max(equipment.get(unit.slot_key,0),
+                                                   unit.verified_completed_slots)
+            for k,ts in STARS.items():
+                known = [stars[c] for c,t in traits.items() if c in stars and t & ts]
+                if known:
+                    put(k,sum(known))
+                    self.lower_bounds.add(k)
+            for k,target in (("Kobuko","Ziggs"),("Tibbers","Annie")):
+                known = [(min(2,u.star),max(u.verified_completed_slots,equipment.get(u.slot_key,0)))
+                         for u,c in rows if c.key==target and u.verified_live_star]
+                if known:
+                    self._record(k,level,*max(known))
+                    self.lower_bounds.add(k)
+            lunar = [stars[n] for n in ("Alune","Yone") if n in stars]
+            if lunar:
+                put("Aphelios",max(lunar))
+                self.lower_bounds.add("Aphelios")
             if equipment:
                 for k, ts in ITEMS.items():
                     verified = [equipment[u.slot_key] for u, c in rows

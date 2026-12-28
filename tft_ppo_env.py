@@ -11,6 +11,9 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from tft_combat_augments import Context
+import tft_augment_events as aug_events
 import math
 from pathlib import Path
 import random
@@ -261,6 +264,8 @@ class Shared:
             total_t_val += cs
 
         my_power = (_board_combat_power(board, cat) + 1.35 * total_t_val) if board else 0.0
+        if getattr(cat, "tactical_obs", False):
+            my_power = objective_combat_power(board,cat)
         clamped_s_idx = max(0, min(s_idx, len(self.base_curve) - 1))
         ref_power = self.base_curve[clamped_s_idx] if self.base_curve else 10.0
 
@@ -484,11 +489,22 @@ class TFTEnv:
         opponent_scale_range: tuple[float, float] = (1.0, 1.0),
         low_hp_drill_prob: float = 0.0,
         simulate_unlock_events: bool = False,
+        combat_v2: bool = False,
+        combat_context: Context = Context(),
+        enemy_context: Context = Context(),
+        opponent_board=None,  # callback(stage_index, opponent_index) -> roster or None
     ):
         self.S = shared
         self.simulate_unlock_events = simulate_unlock_events
         self._event_seed = int(seed or 0)
-        self.cat = shared.catalog
+        from copy import copy
+        self.cat = copy(shared.catalog)
+        self.initial_context = combat_context
+        self.enemy_context = enemy_context
+        if combat_v2 or opponent_board or combat_context.cards:
+            self.cat.combat_v2 = True
+        self.start_combat_v2 = self.cat.combat_v2
+        self.opponent_board = opponent_board
         self.hide_guide = bool(hide_guide)
         lo, hi = float(opponent_scale_range[0]), float(opponent_scale_range[1])
         if lo > hi:
@@ -511,6 +527,15 @@ class TFTEnv:
         self.hp, self.gold, self.level, self.xp = 100, 3, 2, 0
         self.streak = 0
         self.wins, self.pvp = 0, 0
+        self.cat.combat_v2 = self.start_combat_v2
+        self.cat.combat_context = self.initial_context
+        self.free_rolls = 0
+        self.pending_components = 0
+        self.augment_inventory = []
+        self.augment_picks = {}
+        self.pending_units = []
+        self.last_battle = None
+        self._gear_rng = random.Random(self._event_seed if seed is None else seed)
         self.unlocks = UnlockTracker(self.cat)
         self.event_sim = None
         if self.simulate_unlock_events:
@@ -563,14 +588,35 @@ class TFTEnv:
         self.board, self.bench, _ = res
         return True
 
+    def acquire_augment(self,title):
+        """Apply a new verified/specified pick once, never to the shared catalog."""
+        return aug_events.acquire(self,title)
+
+    def equip_augment_reward(self, index, item):
+        return aug_events.equip_reward(self,index,item)
+
     def _level_up(self) -> None:
         while self.level < MAX_LEVEL and self.xp >= self.cat.xp_needed(self.level):
             self.xp -= self.cat.xp_needed(self.level)
             self.level += 1
+            names = self.cat.combat_context.names
+            if "向上流動" in names:
+                self.hp += 2
+                self.free_rolls += 2
+            if self.level==8 and "史詩重抽" in names:
+                self.free_rolls += 20
+            if self.level==9 and "專打後期" in names:
+                self.gold += 27
+            if "生日禮物" in names:
+                self.gold += 1
 
     def _equipment_drop(self, core):
         before = self.board
-        self.board = _grant_item(before, core, self.cat)
+        item = None
+        if self.cat.combat_v2:
+            from tft_combat import ITEMS
+            item = self._gear_rng.choice([g for g,key in ITEMS.items() if key!="ThiefsGloves"])
+        self.board = _grant_item(before, core, self.cat, item)
         if self.event_sim:
             self.event_sim.on_item(before, self.board)
 
@@ -591,11 +637,12 @@ class TFTEnv:
         if self.s_idx >= 1 and self.level < MAX_LEVEL:
             self.xp += 2
             self._level_up()
+        interest = aug_events.new_round(self,major,minor)
         if major == 1:
             inc = {2: 2, 3: 3, 4: 4}.get(minor, 4)
         else:
             a = abs(self.streak)
-            inc = 5 + min(5, self.gold // 10) + (3 if a >= 5 else 2 if a >= 4 else 1 if a >= 2 else 0)
+            inc = 5 + interest + (3 if a >= 5 else 2 if a >= 4 else 1 if a >= 2 else 0)
         self.gold += inc
         use_lock = None if self.hide_guide else self.locked
         core = use_lock.core if use_lock else frozenset()
@@ -653,7 +700,7 @@ class TFTEnv:
 
     # ------------------------------------------------------------------
     def mask(self) -> np.ndarray:
-        return self.S.build_mask(
+        mask = self.S.build_mask(
             done=self.done,
             gold=self.gold,
             level=self.level,
@@ -666,6 +713,12 @@ class TFTEnv:
             just_bought_names=self.just_bought_names,
             prices=self.unlocks.prices,
         )
+        if not self.done:
+            if self.free_rolls and self.rolls_this_round<MAX_ROLLS_PER_ROUND:
+                mask[A_REROLL] = True
+            if self.level<MAX_LEVEL and self.gold>=3 and "向上流動" in self.cat.combat_context.names:
+                mask[A_LEVEL] = True
+        return mask
 
     # ------------------------------------------------------------------
     def step(self, a: int) -> tuple[np.ndarray, float, bool, dict]:
@@ -678,14 +731,20 @@ class TFTEnv:
         if a == A_END:
             pass
         elif a == A_REROLL:
-            self.gold -= 2
+            if self.free_rolls:
+                self.free_rolls -= 1
+            else:
+                self.gold -= 2
+            if "稜鏡票券" in cat.combat_context.names and self._gear_rng.random()<.45:
+                self.free_rolls += 1
             self.rolls_this_round += 1
             self.unlocks.reroll(STAGES[self.s_idx])
             self._refresh()
             self.board_moves_streak = 0
         elif a == A_LEVEL:
-            self.gold -= 4
-            self.xp += 4
+            names = cat.combat_context.names
+            self.gold -= 3 if "向上流動" in names else 4
+            self.xp += 6 if "升級！" in names else 4
             self._level_up()
             self.board_moves_streak = 0
         elif a < A_SELL_BENCH:
@@ -701,6 +760,10 @@ class TFTEnv:
         elif a < A_SELL_BOARD:
             i = a - A_SELL_BENCH
             u = self.bench[i]
+            if getattr(self.cat, "tactical_obs", False):
+                self.augment_inventory.extend(u.item_names)
+                if u.component:
+                    self.augment_inventory.append(u.component)
             self.gold += sell_value(self.unlocks.prices.get(u.name, unit_cost(u, cat)), u.star)
             self.bench = self.bench[:i] + self.bench[i + 1:]
             self.sells_this_round += 1
@@ -708,6 +771,10 @@ class TFTEnv:
         elif a < A_DEPLOY:
             i = a - A_SELL_BOARD
             u = self.board[i]
+            if getattr(self.cat, "tactical_obs", False):
+                self.augment_inventory.extend(u.item_names)
+                if u.component:
+                    self.augment_inventory.append(u.component)
             self.gold += sell_value(self.unlocks.prices.get(u.name, unit_cost(u, cat)), u.star)
             self.board = self.board[:i] + self.board[i + 1:]
             self.sells_this_round += 1
@@ -794,10 +861,20 @@ class TFTEnv:
         xayah = any(c and c.key == "Xayah" for c in (self.cat.get(u.name) for u in self.board))
         if self.is_pve:
             self._unlock_combat(True)
-        my_power = objective_combat_power(self.board, self.cat)
+        self.last_battle = None
+        ctx = self.cat.combat_context
+        if ctx.cards:
+            ctx = self.cat.combat_context = replace(ctx, level=self.level, hp=self.hp)
+        fielded = self.board[:1] if ctx.solo else self.board
+        my_power = objective_combat_power(fielded, self.cat)
         ref = self.S.base_curve[min(self.s_idx, len(self.S.base_curve) - 1)]
         reward += 0.03 * float(np.tanh(my_power / max(1.0, ref) - 1.0))
         if not (self.is_pve or self.is_carousel):
+            if "私房錢" in ctx.names:
+                self.gold += 3
+            if "大器晚成" in ctx.names:
+                self.xp += 2
+                self._level_up()
             living = [i for i, h in enumerate(self.bot_hps) if h > 0]
             if living:
                 powers = {
@@ -808,23 +885,46 @@ class TFTEnv:
                 opp = rng.choice(living)
                 my_roll = my_power * rng.uniform(0.94, 1.06)
                 opp_roll = powers[opp]
+                # Power-curve bots have no real units. Only resolve a fight for a supplied board.
+                roster = self.opponent_board(self.s_idx, opp) if self.opponent_board else None
+                if roster is not None:
+                    from tft_combat import fight, unit_damage as calibrated_damage
+                    self.last_battle = fight(fielded, roster, self.cat,
+                                             left_context=ctx,right_context=self.enemy_context)
+                    battle = self.last_battle
+                    survivors = battle.left if battle.winner > 0 else battle.right
+                    fraction = sum(r.hp > 0 for r in survivors)/max(1,len(survivors))
+                    unit_damage = calibrated_damage(self.major, fraction)
+                else:
+                    margin = abs(my_roll-opp_roll)/max(4.0, my_roll, opp_roll)
+                    unit_damage = min(8, max(1, int(round(1 + margin*10))))
+                    if self.cat.combat_v2:
+                        from tft_combat import unit_damage as calibrated_damage
+                        unit_damage = calibrated_damage(self.major,(1+margin*10)/8)
                 self.pvp += 1
+                if ctx.cards:
+                    self.cat.combat_context = replace(ctx, rounds=ctx.rounds+1)
                 base = _stage_base_damage(self.major)
                 before_hp = self.bot_hps[opp]
-                if my_roll >= opp_roll:
+                won = self.last_battle.winner > 0 if self.last_battle else my_roll >= opp_roll
+                if self.last_battle and not self.last_battle.winner:
+                    self.streak = 0
+                    self.hp -= base+1
+                    self.bot_hps[opp] -= base+1
+                    reward -= .0025*(base+1)
+                elif won:
                     self.wins += 1
                     self.gold += 1
                     self.streak = self.streak + 1 if self.streak >= 0 else 1
-                    margin = (my_roll - opp_roll) / max(4.0, my_roll)
-                    self.bot_hps[opp] -= base + min(8, max(1, int(round(1 + margin * 10))))
+                    self.bot_hps[opp] -= base + unit_damage
                     reward += 0.025
                 else:
                     self.streak = self.streak - 1 if self.streak <= 0 else -1
-                    margin = (opp_roll - my_roll) / max(4.0, opp_roll)
-                    dmg = base + min(8, max(1, int(round(1 + margin * 10))))
+                    dmg = (base + unit_damage)*(2 if "詛咒之冠" in ctx.names else 1)
                     self.hp -= dmg
                     reward -= 0.0025 * dmg
-                self._unlock_combat(my_roll >= opp_roll, before_hp-self.bot_hps[opp])
+                self._unlock_combat(won, before_hp-self.bot_hps[opp])
+                aug_events.after_pvp(self,won)
                 others = [i for i in living if i != opp]
                 rng.shuffle(others)
                 for k in range(0, len(others) - 1, 2):
@@ -845,6 +945,13 @@ class TFTEnv:
         if self.s_idx + 1 >= len(STAGES):
             higher = sum(1 for h in self.bot_hps if h > self.hp)
             return reward + self._finish(max(1, min(8, higher + 1)), True)
+        if ctx.solo and not self.is_carousel:
+            if self.last_battle:
+                self.xp += sum(f.hp<=0 for f in self.last_battle.right)
+                self._level_up()
+            self.cat.combat_context = replace(self.cat.combat_context,solo_combats=ctx.solo_combats+1)
+            if ctx.solo_combats==4:
+                self.pending_components += 2
         if xayah and int(STAGES[self.s_idx + 1][0]) >= 2 and not self.is_carousel:
             self.unlocks.event(("interest", self.s_idx), self.level, xayah=True,
                                xayah_interest=min(5, self.gold // 10))

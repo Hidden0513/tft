@@ -1326,7 +1326,7 @@ async function pollState() {
     const routesWrap = document.getElementById("think-routes");
     routesWrap.innerHTML = "";
     const topRoutes = Array.isArray(th.top_routes) ? th.top_routes : [];
-    if (th.autonomous) {
+    if (th.autonomous && topRoutes.length === 0) {
       const d = document.createElement("div");
       d.className = "route-name";
       d.style.color = "#38bdf8";

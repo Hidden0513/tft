@@ -123,8 +123,10 @@ class UnlockModels:
     def conservative_swap(self, key, cat, state, actions):
         """For additive features, unchanged units cancel. Bound both unknown holders."""
         def bounds(u):
+            stars = (u.star,) if u.verified_live_star else (1, 2, 3)
+            items = range(u.verified_completed_slots,4) if key=="Teemo" else (0,)
             rows = [board_features(key, cat, [replace(u, star=s, items=n)], None)
-                    for s in (1, 2, 3) for n in (range(4) if key == "Teemo" else (0,))]
+                    for s in stars for n in items]
             scores = np.asarray(rows, dtype=np.float32) @ self.multi[key]
             return min(scores), max(scores)
         board = [bounds(u) for u in state.board]
@@ -138,7 +140,7 @@ class UnlockModels:
         return best
 
     def live(self, state, tracker, shared, rolls, *, gold_known):
-        """Partial OCR has no verified stars, item counts, group, grid or market."""
+        """Use verified stars and item lower bounds. Never infer the group, grid or market."""
         cat = tracker.cat
         seen = tracker.opened | tracker.observed
         hints = []

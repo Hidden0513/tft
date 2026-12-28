@@ -2979,7 +2979,8 @@ def main():
     parser.add_argument("--wait-opening", action="store_true", help="僅等待手動進入第一階段，限一場")
     parser.add_argument("--image", type=Path, help="離線單張截圖測試（不操作、不學習）")
     parser.add_argument("--baseline", action="store_true", help="忽略攻略，使用純基準族群")
-    parser.add_argument("--autonomous", action="store_true", help="PPO 大腦忽略靜態攻略表，完全依即時進牌與羈絆斷點自主組陣")
+    parser.add_argument("--autonomous", action="store_true", help="PPO 自主推演，24576 預設使用五套過渡攻略")
+    parser.add_argument("--no-five-routes", action="store_true", help="停用五選一攻略，保留原有戰力推演")
     parser.add_argument("--think-mode", dest="think_mode", action="store_true", default=True, help="啟用攻略動態 Top-3 參考＋多步推演思考大腦（預設開啟）")
     parser.add_argument("--no-think-mode", dest="think_mode", action="store_false", help="停用多步推演思考引擎，退回單步反射模式")
     parser.add_argument("--brain", choices=("ppo", "commander", "auto"), default="ppo", help="決策大腦引擎（預設 ppo 端到端大腦，缺權重時自動退回 commander）")
@@ -3062,7 +3063,16 @@ def main():
         )
         if args.baseline:
             live_bridge.think_engine.power_search = False
+            live_bridge.think_engine.catalog.combat_v2 = False
             live_bridge.position_model = {}
+        elif (args.autonomous and not args.no_five_routes and live_bridge.think_mode
+              and live_bridge.think_engine.power_search):
+            try:
+                live_bridge.think_engine.enable_five_routes()
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                print(f"[五套營運] 資料載入失敗，沿用原本戰力推演 {exc}")
+            else:
+                print(f"[五套營運] {live_bridge.think_engine.five.patch} 按進牌、裝備及血量動態選陣")
 
     meter = None
     if live_bridge is not None:
@@ -3228,6 +3238,8 @@ def main():
             ok, balance, changed = verify_reroll_frames(before, frames(), ocr_engine, stage, shop_names, gold)
             if ok and live_bridge is not None:
                 live_bridge.failed_shop_slots.clear()
+                if live_bridge.think_engine.power_search:
+                    live_bridge.just_bought_this_stage.clear()
                 if getattr(live_bridge, "unlocks", None) is not None:
                     if live_bridge.unlocks.reroll(stage):
                         print(f"[解鎖追蹤] {stage} 早期重抽覆核達標，瑟菈紛待商店確認")
@@ -3786,13 +3798,14 @@ def main():
                                     if confirmed_bar is None or not safe():
                                         return
                                     return name
-                                board_plan.remember_unit(matched_bar, name, field=field)
+                                board_plan.remember_panel(matched_bar, name, field=field)
                                 if not field:
                                     if recycle and recycle.state=="search":
                                         from tft_recycle import inspect_component
                                         component=inspect_component(board_plan,detail)
                                         if component:
                                             board_plan.held[name]=component
+                                            board_plan.record_component(matched_bar, component[0], False)
                                             print(f"[候補裝備] {name} 組件={component[0]}")
                                         else:
                                             board_plan.held.pop(name,None)
@@ -4574,6 +4587,8 @@ def main():
                         source, slot, gold, stage, ocr_engine, capture_shop, buy_guard, first_delay)
                     if ok:
                         board_plan.bought(canonical(source), canonical(after), shop_names[slot])
+                        if live_bridge is not None:
+                            live_bridge.confirmed_purchase(shop_names[slot])
                         if last_shop_hits[slot] > 0.5 or shop_names[slot] in board_plan.targets:
                             pop.active_fly.guide_hits += 1
                     elif ok is False:
@@ -4819,6 +4834,23 @@ def main():
                                 and safe()
                                 and (not recycle or recycle.state in ("stop", "done", "search"))
                             )
+                            # Normal inspection shares a tight budget with items and field OCR.
+                            # A full bench can otherwise have no identifiable sale target at all.
+                            if (live_bridge.think_mode and live_bridge.think_engine.power_search
+                                    and allow_sell and not board_plan.recovery and not has_open_now
+                                    and used.count("SELL") < 2 and burst_idx + 1 < MAX_ECON_BURST
+                                    and buy_guard() and time.monotonic() + 1.5 < buy_deadline):
+                                probe = board_plan.pressure_inspection(
+                                    cur_bench, stage, used, live_bridge.just_bought_this_stage,
+                                    live_bridge.sell_failed_slots)
+                                if probe:
+                                    used.append("FULL_INSPECT")
+                                    x, y = probe
+                                    inspect_slot(x, y + 48)
+                                    print(f"[滿席補認] {stage} 第{bench_slot(x)+1}格 "
+                                          f"棋名={board_plan.known.get(x)} 已認名={len(board_plan.known)}/9 重讀商店")
+                                    # The details overlay invalidates the old shop and gold.
+                                    continue
                             live_decision = live_bridge.decide_economy(
                                 board_plan, canon_now, shop_names, gold, cur_lv, used,
                                 board_positions=cur_board, bench_positions=cur_bench,
@@ -4903,9 +4935,9 @@ def main():
                                                 print(f"[賣出] 裝備欄新增候選格={changes}")
                                             board_plan.blocked = False
                                             board_plan.blocked_reason = ""
+                                            live_bridge.confirmed_sale(sname)
                                             bslot_freed = bench_slot(tx_s)
-                                            for old_k in [k for k in board_plan.known if bench_slot(k) == bslot_freed]:
-                                                board_plan.known.pop(old_k, None)
+                                            board_plan.remember_unit((tx_s, None), None)
                                             if blocked_orb:
                                                 orb_tries.clear()
                                                 orb_deferred.clear()
@@ -5044,9 +5076,7 @@ def main():
                                 continue
                             if not verified_name or verified_name != name:
                                 if verified_name:
-                                    for old_x in [k for k in board_plan.known if bench_slot(k) == bench_slot(x)]:
-                                        board_plan.known.pop(old_x, None)
-                                    board_plan.known[x] = verified_name
+                                    board_plan.remember_unit((x, None), verified_name)
                                 used.append("SELL")
                                 print(f"[賣出] 本格身分無法重認，取消 x={x} 預期={name!r} 實讀={verified_name!r}")
                                 continue
@@ -5080,7 +5110,7 @@ def main():
                                             print(f"[賣出] 裝備欄新增候選格={changes}")
                                         board_plan.blocked = False
                                         board_plan.blocked_reason = ""
-                                        board_plan.known.pop(x,None)
+                                        board_plan.remember_unit((x, None), None)
                                         if blocked_orb:
                                             orb_tries.clear()
                                             orb_deferred.clear()
@@ -5180,7 +5210,10 @@ def main():
                                 print(f"[海克斯] 選擇後回合未確認 原={stage} 新={after_stage!r} 第{aug_idx+1}格")
                             if after_stage == stage:
                                 if act_code=="AUGMENT":
-                                    print(f"[海克斯] 選擇後商店恢復={shop_visible(after,ocr_engine)}")
+                                    recovered = shop_visible(after,ocr_engine)
+                                    print(f"[海克斯] 選擇後商店恢復={recovered}")
+                                    if recovered and live_bridge is not None and 0 <= aug_idx < len(labels):
+                                        live_bridge.confirm_augment(labels[aug_idx])
                                 elif shop_visible(after,ocr_engine):
                                     _,_,balance = parse_shop_and_hud(after,ocr_engine,None,None)
                                     ok = balance is not None and gold is not None and balance<gold

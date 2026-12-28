@@ -176,6 +176,9 @@ class EventSimulation:
         for u, c in known:
             preferred = [s for s in seats if (s[0]<2) == (c.attack_range<=2)]
             cell = rng.choice(preferred or seats)
+            if getattr(self, "use_layout", False):
+                x, y = u.slot_key
+                cell = (y,x)
             seats.remove(cell)
             alive = seconds if won and cell[0]>=2 else rng.randint(5, seconds)
             speed, start, mana = CAST.get(c.key, (.72, 0, 65))
@@ -187,6 +190,11 @@ class EventSimulation:
             assists = sum(rng.random()<min(.9, .25+alive/45) for _ in range(kills))
             vest = int(self.vests.get(id(u)) is u and u.items > 0)
             items = ("ChainVest",)*vest + ("Other",)*(u.items-vest)
+            if getattr(self, "use_layout", False):
+                from tft_combat import ITEMS
+                items = tuple(ITEMS[name] for name in u.item_names)
+                if u.component=="鎖子甲":
+                    items+=("ChainVest",)
             fighters.append(Combatant(c.key, cell, u.star, items, damage, attacks+taken,
                                       casts, assists, alive))
             if "Classical" in c.traits:

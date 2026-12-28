@@ -38,6 +38,7 @@ from tft_evaluator import (
     UnifiedEvaluator,
     UnitState,
     simulate_add_unit,
+    unit_slots,
 )
 from tft_ppo_brain import PPOBrain, PPOOnlineLearner, load_brain, load_brain_checkpoint, save_brain
 from tft_ppo_env import (
@@ -185,7 +186,7 @@ class LiveCommanderBridge:
                     print(
                         f"[PPO大腦] 已啟用 {self.ppo_brain.total_neurons} 神經元端到端自主決策大腦 "
                         f"({ppo_file.name if ppo_file.exists() else 'in-memory'}, device={self.device}, "
-                        f"零攻略自主={self.autonomous})"
+                        f"PPO 隱藏攻略輸入={self.autonomous})"
                     )
             except Exception as exc:
                 print(f"[PPO大腦] 載入失敗（{exc}），自動退回 CommanderFly")
@@ -236,6 +237,8 @@ class LiveCommanderBridge:
             device=self.device,
             autonomous=self.autonomous,
         )
+        if self.think_mode and self.think_engine.power_search:
+            self.catalog = self.think_engine.catalog
         self.last_think_summary: dict = self.think_engine.build_ui_summary()
         self.unlocks = None
         self.unlock_models = None
@@ -390,6 +393,7 @@ class LiveCommanderBridge:
         self._match_settled = False
         if self.commander is not None and hasattr(self.commander, "reset_memory"):
             self.commander.reset_memory()
+        self.catalog.combat_context = None
         self.think_engine.reset_match()
         self.last_think_summary = self.think_engine.build_ui_summary()
 
@@ -613,7 +617,7 @@ class LiveCommanderBridge:
         """計算以備戰席 bi (bn) 替換場上 fj (fn) 的客觀戰力＋目標契合淨增益（hysteresis 門檻用）。"""
         cur_p = objective_combat_power(state.board, self.catalog)
         bu = state.bench[bi]
-        replaced_u = UnitState(name=bn, star=max(1, bu.star), items=bu.items, slot_key=state.board[fj].slot_key)
+        replaced_u = replace(bu, name=bn, slot_key=state.board[fj].slot_key)
         new_board = state.board[:fj] + (replaced_u,) + state.board[fj + 1:]
         new_p = objective_combat_power(new_board, self.catalog)
         target_bonus = 0.0
@@ -722,6 +726,8 @@ class LiveCommanderBridge:
             catalog=self.catalog,
         )
 
+        search = self.think_mode and self.think_engine.power_search
+        occupied = sum(unit_slots(u, self.catalog) for u in state.board)
         front = [p for p in board if p[1] < 475]
         back = [p for p in board if p[1] >= 475]
 
@@ -735,7 +741,7 @@ class LiveCommanderBridge:
 
         board_known_names = {
             (self.catalog.resolve(n) or n)
-            for n in list(board_plan.roles.values()) + [u.name for u in state.board]
+            for n in [u.name for u in state.board] + ([] if search else list(board_plan.roles.values()))
             if n
         }
 
@@ -745,7 +751,13 @@ class LiveCommanderBridge:
             else []
         )
         if self.think_mode:
+            state = self._with_equipment(state, board_plan)
+            if self.think_engine.power_search:
+                self.think_engine.shop_tracker = getattr(self,"unlocks",None)
             routes = self.think_engine.update_comp_routes(state, component_ids=comp_ids)
+            if self.think_engine.five:
+                self.think_engine.five.bind(board_plan)
+                board_plan.targets = set().union(*self.think_engine.dynamic_target_sets())
             c_set, f_set = self.think_engine.dynamic_target_sets()
             if not self.autonomous:
                 state = replace(state, core_targets=c_set, flex_targets=f_set)
@@ -771,7 +783,9 @@ class LiveCommanderBridge:
                 obs_t = torch.as_tensor(obs_np[None], device=self.device)
 
             # 1. 上棋（DEPLOY）：依統一保留價值 + 先驗挑最強非重複棋上場
-            if len(board) < safe_level and open_space and used.count("BENCH") < 2:
+            # A level or merge can open another slot after the old two-drag limit.
+            deploy_limit = max(2, safe_level) if search else 2
+            if occupied < safe_level and open_space and used.count("BENCH") < deploy_limit:
                 unique_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
                 unknown_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
                 dup_dep: dict[int, tuple[int, int, Optional[str], int]] = {}
@@ -785,7 +799,7 @@ class LiveCommanderBridge:
                     ):
                         continue
                     name = board_plan.known.get(bx) or bu.name
-                    if not board_plan.can_fit(name, safe_level, board):
+                    if occupied + unit_slots(bu, self.catalog) > safe_level or not board_plan.can_fit(name, safe_level, board):
                         continue
                     resolved_n = (self.catalog.resolve(name) or name) if name else None
                     if resolved_n is None:
@@ -817,12 +831,14 @@ class LiveCommanderBridge:
                     if self.think_engine.power_search:
                         for ak, (_, _, _, idx) in valid_dep_slots.items():
                             deploy_power[ak] = objective_combat_power(state.board + (state.bench[idx],), self.catalog)
+                            if self.think_engine.five:
+                                deploy_power[ak] += self.think_engine.five.strong.get(state.bench[idx].name,0.)
+                                deploy_power[ak] += self.think_engine.five.bonus.get(state.bench[idx].name,0.)
                     best_a = max(
                         valid_dep_slots.keys(),
                         key=lambda ak: (
-                            (bench_vals[valid_dep_slots[ak][3]].score if valid_dep_slots[ak][3] < len(bench_vals) else 0.0)
-                            + deploy_power.get(ak, 0.)
-                            + 0.45 * max(-3.0, float(lp_dep[ak]))
+                            deploy_power.get(ak, 0.),
+                            bench_vals[valid_dep_slots[ak][3]].score + 0.45 * max(-3.0, float(lp_dep[ak]))
                         ),
                     )
                     bx, by, name, _ = valid_dep_slots[best_a]
@@ -835,10 +851,11 @@ class LiveCommanderBridge:
                         return "BENCH", (bx, by + 47), place_dest, len(board)
 
             # 2. Both directions use the same verified empty-tile drag path.
+            move = None
             if self.position_model:
                 from tft_position_learning import correction
                 move = correction(self.position_model, board_plan, board, used)
-                if move:
+                if move and not search:
                     return move
             melee_back = [
                 p for p in back if board_plan.stats.get(board_plan.roles.get(p), {}).get("range", 4) <= 2
@@ -848,7 +865,9 @@ class LiveCommanderBridge:
                 return "POSITION", (x, y + 48), front_dest, len(front)
 
             # 3. 滿人口替換（SWAP）：統一價值 + 淨戰力提升門檻 + 2 回合冷卻 + 禁重複 1★
-            if len(board) == safe_level and not getattr(board_plan, "pending_pair", None) and used.count("SWAP") < 1:
+            pending = getattr(board_plan, "pending_pair", None)
+            if (occupied == safe_level and (not pending or search)
+                    and used.count("SWAP") < (2 if search else 1)):
                 sw_mask = np.zeros(N_ACTIONS, dtype=bool)
                 sw_mask[A_END] = True
                 swap_meta: dict[int, tuple[int, int, int, int, str, str, float]] = {}
@@ -856,6 +875,10 @@ class LiveCommanderBridge:
                     if bu.slot_key is None:
                         continue
                     bx, by = bu.slot_key
+                    slot = _bench_slot_index(bx)
+                    if search and (slot in getattr(board_plan, "ghost_bench_slots", ())
+                                   or slot in getattr(board_plan, "bench_failed_slots", ())):
+                        continue
                     bn = board_plan.known.get(bx) or bu.name
                     if not bn or board_plan.stats.get(bn, {}).get("slots", 1) != 1:
                         continue
@@ -865,7 +888,15 @@ class LiveCommanderBridge:
                             continue
                         fx, fy = fu.slot_key
                         fn = board_plan.roles.get((fx, fy)) or fu.name
-                        if not fn or fn == bn or (fx, fy) in board_plan.itemized or fu.items > 0:
+                        if pending and abs(pending[1][0] - fx) < 30 and abs(pending[1][1] - fy) < 32:
+                            continue
+                        if not fn or fn==bn:
+                            continue
+                        equipped=(fx,fy) in board_plan.itemized or fu.items>0
+                        if equipped and not (search and self.think_engine.five and self.think_engine.five.learning
+                                and fu.items==1 and fu.item_names and fu.verified_completed_slots==1
+                                and fu.verified_live_star and bu.verified_live_star and fu.star==1 and bu.star>=2
+                                and fn not in self.think_engine.five.primary["core"]):
                             continue
                         if board_plan.stats.get(fn, {}).get("slots", 1) != 1:
                             continue
@@ -874,23 +905,38 @@ class LiveCommanderBridge:
                             (self.catalog.resolve(u.name) or u.name)
                             for k_j, u in enumerate(state.board[:MAX_BOARD])
                             if k_j != fj and u.name
-                        } | {
-                            (self.catalog.resolve(rn) or rn)
-                            for rp, rn in board_plan.roles.items()
-                            if rp != (fx, fy) and rn
                         }
+                        if not search:
+                            other_board_names.update(self.catalog.resolve(rn) or rn
+                                                     for rp, rn in board_plan.roles.items()
+                                                     if rp != (fx, fy) and rn)
+                        if res_bn == res_fn:
+                            continue
                         if (bu.star <= 1 or self.think_engine.power_search) and res_bn in other_board_names:
                             continue
                         if self.is_swap_on_cooldown(res_bn, res_fn, stage):
                             continue
                         net_gain = self._swap_net_gain(state, bi, fj, res_bn, res_fn)
+                        if equipped and net_gain<2.:
+                            continue
                         val_diff = (
                             (bench_vals[bi].score if bi < len(bench_vals) else 0.0)
                             - (board_vals[fj].score if fj < len(board_vals) else 0.0)
                         )
                         combined_gain = net_gain + 0.12 * val_diff
                         replaces_duplicate = self.think_engine.power_search and res_fn in other_board_names
-                        if net_gain < MIN_SWAP_HYSTERESIS and not (replaces_duplicate and net_gain >= 0):
+                        if search:
+                            if (not (self.think_engine.five and self.think_engine.five.learning)
+                                    and not self.think_engine.swap_worthwhile(net_gain, replaces_duplicate)):
+                                continue
+                            # Use the same bounded transition score as the offline planner.
+                            combined_gain = net_gain + (0.75 if replaces_duplicate else 0.)
+                            if self.think_engine.five:
+                                combined_gain = self.think_engine.five.swap_score(
+                                    res_bn,res_fn,net_gain,replaces_duplicate)
+                                if combined_gain is None:
+                                    continue
+                        elif net_gain < MIN_SWAP_HYSTERESIS:
                             continue
                         pair_key = (_bench_slot_index(bx), round(fx / 40), round(fy / 40))
                         if pair_key in board_plan.swap_failed:
@@ -913,12 +959,15 @@ class LiveCommanderBridge:
 
                     best_a = max(
                         swap_meta.keys(),
-                        key=lambda ak: swap_meta[ak][6] + 0.35 * max(-3.0, float(lp_sw[ak])),
+                        key=lambda ak: swap_meta[ak][6] + (0.08 if search else 0.35) * max(-3.0, float(lp_sw[ak])),
                     )
                     bx, by, fx, fy, bn, fn, _ = swap_meta[best_a]
                     if obs_np is not None and logits_1d is not None:
                         self._record_ppo_action(stage, len(used), obs_np, sw_mask, best_a, logits_1d, val_s)
                     return "SWAP", (bx, by + 47), (fx, fy + 48), ((fx, fy), bx, bn, fn)
+
+            if move:
+                return move
 
             # 4. 裝備合成與穿戴：strict=False 優先合給當前最強過渡打工仔／主C，不苦等未抽到的高費卡
             if allow_equip and frame is not None and used.count("EQUIP") < 4:
@@ -1143,8 +1192,45 @@ class LiveCommanderBridge:
         except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
             print(f"[海克斯模型] 跳過估計 {exc}")
 
+    def _with_equipment(self, state, plan):
+        ctx = getattr(getattr(self,"catalog",None),"combat_context",None)
+        if ctx:
+            self.catalog.combat_context = replace(ctx, level=state.level,
+                                                  hp=state.hp if state.hp is not None else ctx.hp)
+        slots = getattr(plan,"equipment_slots",{})
+        if not self.think_engine.five or not slots:
+            return state
+        def count(u):
+            if u.slot_key is None:
+                return u
+            key = plan.same_tile(u.slot_key, slots)
+            return replace(u,items=max(u.items,slots.get(key,0)))
+        return replace(state,board=tuple(count(u) for u in state.board))
+
+    def confirm_augment(self, title):
+        """Only call after the click and same-stage shop recovery."""
+        from tft_combat_augments import Context, resolve, category
+        uid = resolve(title)
+        if not self.catalog.combat_v2 or uid is None:
+            return False
+        ctx = self.catalog.combat_context or Context()
+        self.catalog.combat_context = replace(ctx, cards=(*ctx.cards,uid))
+        print(f"[海克斯戰力] {title} ID={uid} 模式={category(uid)}")
+        return True
+
+    def confirmed_purchase(self, name):
+        if self.think_mode and self.think_engine.power_search and name:
+            name = self.catalog.resolve(name) or name
+            self.just_bought_this_stage.add(name)
+            if self.think_engine.five:
+                self.think_engine.five.bought(name)
+
+    def confirmed_sale(self, name):
+        if self.think_engine.five:
+            self.think_engine.five.sold(self.catalog.resolve(name) or name)
+
     def observe_unlocks(self, state, shop_names, level, equipment=None):
-        """Telemetry only. Never filter the real shop or change the policy."""
+        """Track evidence for the next draw. Never hide a visible shop offer."""
         tracker = getattr(self, "unlocks", None)
         if tracker is None:
             return
@@ -1153,7 +1239,7 @@ class LiveCommanderBridge:
         new = set()
         if level is not None and 1 <= level <= 10 and state.board:
             tracker.prep = (state.stage, int(level), state.hp)
-            # BoardPlan knows occupied bars, not exact equipment counts or stars.
+            # The live roster can still have unconfirmed stars and equipment.
             front = sum(u.slot_key[1] < 475 for u in state.board) if (
                 len(state.board) == level and all(u.slot_key for u in state.board)) else None
             new = tracker.board(state.board, int(level), partial=True, front=front, equipment=equipment)
@@ -1245,7 +1331,9 @@ class LiveCommanderBridge:
         # 模式 T：ThinkEngine 多步推演＋動態 Top-3 攻略參考＋工作記憶止血
         # ==============================================================
         if self.think_mode:
-            self.think_engine.update_comp_routes(state, component_ids=comp_ids)
+            state = self._with_equipment(state, board_plan)
+            if not self.think_engine.five:
+                self.think_engine.update_comp_routes(state, component_ids=comp_ids)
             c_set, f_set = self.think_engine.dynamic_target_sets()
             if not self.autonomous:
                 state = replace(state, core_targets=c_set, flex_targets=f_set)
@@ -1275,15 +1363,22 @@ class LiveCommanderBridge:
 
             buy_trace = []
             shop_notes: dict[int, tuple[str, str]] = {}
+            shop_after_sale = set()
+            search = self.think_engine.power_search
+            if search:
+                self.think_engine.shop_tracker = getattr(self, 'unlocks', None)
+            buy_limit = 10 if search else 6
             for si in range(min(5, len(state.shop))):
                 prefix = f"{si+1}.{state.shop[si] or '?'}="
-                if si in bought_slots or si in self.failed_shop_slots or total_buys >= 6:
+                if si in bought_slots or si in self.failed_shop_slots or total_buys >= buy_limit:
                     buy_trace.append(prefix + ("已買" if si in bought_slots else
                                                "該格失敗" if si in self.failed_shop_slots else "本輪買滿"))
                     continue
                 cname = state.shop[si]
                 info = self.catalog.get(cname) if cname else None
-                if not info or gold < info.cost:
+                if info and info.name not in getattr(board_plan, "merge_failed", set()):
+                    shop_after_sale.add(si)
+                if not info or gold < self.think_engine.shop_price(info):
                     buy_trace.append(prefix + ("未辨識或空" if not info else "金幣不足"))
                     continue
                 res = simulate_add_unit(state.board, state.bench, UnitState(name=info.name, star=1), state.max_bench)
@@ -1309,6 +1404,13 @@ class LiveCommanderBridge:
                         sale_trace.append(f"{bi}.身分或座標缺失")
                         continue
                     bx, by = bu.slot_key
+                    if search and (bu.items or bu.star >= 2):
+                        sale_trace.append(f"{bi}.保護{bu.star}星/{bu.items}裝")
+                        continue
+                    if search and (_bench_slot_index(bx) in getattr(board_plan, "ghost_bench_slots", ())
+                                   or bu.name in getattr(board_plan, "held", {})):
+                        sale_trace.append(f"{bi}.疑似空格或持裝")
+                        continue
                     if _bench_slot_index(bx) in self.sell_failed_slots:
                         sale_trace.append(f"{bi}.覆核曾失敗")
                         continue
@@ -1321,7 +1423,8 @@ class LiveCommanderBridge:
 
             if gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
                 m[A_LEVEL] = True
-            if gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND):
+            if (gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND)
+                    and (not search or total_buys < buy_limit)):
                 m[A_REROLL] = True
 
             if blocked_orb and bench_full and can_sell and sell_meta:
@@ -1335,12 +1438,24 @@ class LiveCommanderBridge:
                 m,
                 component_ids=comp_ids,
                 blocked_orb=blocked_orb,
+                shop_after_sale=shop_after_sale,
             )
+            if self.think_engine.five:
+                self.think_engine.five.bind(board_plan)
+                board_plan.targets = set().union(*self.think_engine.dynamic_target_sets())
             sale_gate = ("未允許賣出" if not allow_sell else "本輪賣出上限" if sells_done >= sell_limit
                          else "重認失敗上限" if sell_misses >= 2 else "開放")
             roll_gate = ("開放" if m[A_REROLL] else "晶球騰位" if blocked_orb and bench_full and sell_meta
-                         else "金幣不足" if gold < 2 else "本輪刷新上限")
+                         else "金幣不足" if gold < 2 else "本輪買滿" if total_buys >= buy_limit else "本輪刷新上限")
+            details = []
+            for label, group in (("場",state.board),("備",state.bench)):
+                for i,u in enumerate(group):
+                    rank = "?" if u.star_source=="unknown" else str(u.star)
+                    worn = ",".join((*u.item_names, *((u.component,) if u.component else ())))
+                    details.append(f"{label}{i}{u.name or '?'}{rank}★({u.star_source})"
+                                   + (f"{u.items}格[{worn or '?'}]" if u.items else ""))
             self.economy_trace = (
+                f"棋盤={' '.join(details)} "
                 f"推演席位={len(state.bench)}/{state.max_bench} 判滿={bench_full} "
                 f"買格=[{','.join(buy_trace)}] 賣出={sale_gate} 可賣={len(sell_meta)} "
                 f"候補索引=[{','.join(sale_trace)}] 刷新={roll_gate} 升等可用={bool(m[A_LEVEL])} "
@@ -1369,7 +1484,8 @@ class LiveCommanderBridge:
             if rec.act_code.startswith("SHOP_") and rec.shop_slot is not None and rec.shop_slot in shop_notes:
                 si = rec.shop_slot
                 uname, note = shop_notes[si]
-                self.just_bought_this_stage.add(uname)
+                if not search:
+                    self.just_bought_this_stage.add(uname)
                 cand = ActionCandidate(
                     kind="BUY",
                     score=rec.beam_score,
@@ -1416,7 +1532,8 @@ class LiveCommanderBridge:
                     level_clicks=max(1, (gold - rec.expected_gold) // 4),
                 )
             if rec.act_code == "D_REROLL" and m[A_REROLL]:
-                self.just_bought_this_stage.clear()
+                if not search:
+                    self.just_bought_this_stage.clear()
                 cand = ActionCandidate(kind="D_REROLL", score=rec.beam_score, delta=rec.beam_score, note="think_reroll")
                 return LiveDecision(
                     act_code="D_REROLL",

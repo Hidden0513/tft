@@ -1,5 +1,8 @@
 """獨立 TFT 備戰期。所有座標以本場 1920 x 1057 內容區為基準。"""
 import json
+from dataclasses import replace
+from time import monotonic
+from tft_unit_memory import Evidence, UnitMemory, badge
 from tft_strategy import Guide, merged_stars
 import re
 from pathlib import Path
@@ -163,10 +166,15 @@ def roster(frame):
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 5), np.uint8))
     board, bench = [], bench_bars(mask[24:],hsv[24:])
     for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:]:
-        if not (55 <= w <= 69 and 3 <= h <= 8 and n >= .83*w*h):
+        if not (55 <= w <= 69 and 3 <= h <= 9):
             continue
         x, y = int(x+340+w//2), int(y+296+h//2)
         if 300 <= y <= 627 and 490 <= x <= 1440:
+            # JPEG/scale artifacts inflate the green bounding box. Require a matching
+            # rank badge before accepting a less dense bar.
+            if h > 8 or n < .83*w*h:
+                if w < 59 or h < 5 or n < .62*w*h or not badge(frame[y-10:y+12,x-56:x-33]):
+                    continue
             board.append((x,y))
     return sorted(board, key=lambda p:p[1]), sorted(bench)
 
@@ -294,6 +302,7 @@ class BoardPlan:
         self.inspected = {}
         self.board_inspected = {}
         self.itemized = set()
+        self.memory = UnitMemory(bench_slot)
         self.equipment_slots = {}  # 血條座標 -> 已確認成裝佔用的格數，不按棋名共用
         self.swap_failed = set()
         self.special_cache = []
@@ -352,6 +361,8 @@ class BoardPlan:
     def inspect_name(self, before, after, engine, *, for_sale=False, zoom=False):
         """只在新出現的詳情面板中找攻略庫已知棋名。"""
         from tft_strategy import clean
+        self.panel_star = None
+        ranks = set()
         lookup = {clean(k):k for k in self.stats}
         left,top,right,bottom = 1390,32,1920,812
         img = after[top:bottom,left:right]
@@ -368,7 +379,13 @@ class BoardPlan:
             label = normalize(raw)
             if p>=.80 and len(label)<=7 and any(t in label for t in ("射手","坦克","法師","鬥士","專家","刺客")):
                 labels.add(label)
+            # Only trust explicit stars attached to an exact name in the changed box.
+            marked = re.fullmatch(r"(★{1,3})([^★]+)|([^★]+)(★{1,3})", label)
+            if marked:
+                label = marked[2] or marked[3]
             name = lookup.get(clean(label))
+            if marked and not name:
+                continue
             if not name and not for_sale:
                 name = self._match_champ_name(label)
             if not name or p<.80:
@@ -379,7 +396,11 @@ class BoardPlan:
             if y2-y1<11 or x2-x1<16 or cv2.absdiff(img[y1:y2,x1:x2],old[y1:y2,x1:x2]).mean()<18:
                 continue
             names.add(name)
+            if marked and p>=.93:
+                ranks.add((name,len(marked[1] or marked[4])))
         if len(names)==1:
+            if len(ranks)==1:
+                self.panel_star = ranks.pop()
             name=names.pop()
             if not for_sale and len(labels)==1:
                 self.labels[name]=labels.pop()
@@ -389,11 +410,11 @@ class BoardPlan:
         # 開戰時候補血條可能不同時隱藏，不能把殘留的一兩條當作可用空位。
         return len(bench)<self.capacity-2
 
-    def observe(self, frame, stage=None):
+    def observe(self, frame, stage=None, *, confirmed_merge=False):
         board,bench = roster(frame)
-        if not board or (not bench and not has_space(frame)):
+        if not board or (not confirmed_merge and not bench and not has_space(frame)):
             return False
-        if self.collapsed(bench) and (not stage or stage==self.observed_stage or len(bench)<3):
+        if not confirmed_merge and self.collapsed(bench) and (not stage or stage==self.observed_stage or len(bench)<3):
             return False
         prev_stage = self.observed_stage
         if stage:
@@ -443,6 +464,7 @@ class BoardPlan:
             old = self.same_tile(pos, prior)
             if old is not None and self.same_tile(old, board) == pos:
                 self.roles[pos] = prior[old]
+        self.memory.sync(self, frame, board, bench)
         tiles = {(round(x/40),round(y/40)) for x,y in board}
         for cache in (self.board_unknown_misses, self.board_inspected):
             for tile in set(cache) - tiles:
@@ -458,6 +480,14 @@ class BoardPlan:
     def remember_unit(self, pos, name, *, field=False):
         """Replace all keys for one verified slot. None invalidates it for reinspection."""
         x, y = pos
+        prior = self.memory.lookup(pos, field, name)
+        if field and (not name or any(n != name for p,n in self.roles.items()
+                                      if self.same_tile(pos, [p]))):
+            self.equipment_slots.pop(self.same_tile(pos, self.equipment_slots), None)
+            self.itemized = {p for p in self.itemized if not self.same_tile(pos, [p])}
+            if self.pending_pair and self.same_tile(pos, [self.pending_pair[1]]):
+                self.pending_pair = None
+        self.memory.put(pos, field, prior if name else None)
         if field:
             for old in list(self.roles):
                 if self.same_tile(pos, [old]):
@@ -478,14 +508,70 @@ class BoardPlan:
                 self.ghost_bench_slots.discard(slot)
                 self.known[x] = name
 
+    def remember_panel(self, pos, name, *, field=False):
+        self.remember_unit(pos, name, field=field)
+        reading, self.panel_star = getattr(self, "panel_star", None), None
+        if reading and reading[0] == name:
+            old = self.memory.lookup(pos, field, name)
+            self.memory.put(pos, field, replace(old, star=reading[1], candidate=0,
+                                                observed=monotonic(), source="panel"))
+
+    def record_component(self, pos, kind_id, field):
+        name = self.roles.get(self.same_tile(pos, self.roles)) if field else self.known.get(pos[0])
+        old = self.memory.lookup(pos, field, name)
+        if kind_id in COMPONENT_ITEMS and old.slots < 3:
+            self.memory.put(pos, field, replace(old, part=COMPONENT_ITEMS[kind_id],
+                                                equipped=monotonic(), gear_source="component"))
+
+    def _restore_unit(self, pos, field, record):
+        self.remember_unit(pos, record.name, field=field)
+        self.memory.put(pos, field, record)
+        if field and record.slots:
+            if record.gear:
+                self.equipment_slots[pos] = record.completed
+            self.itemized.add(pos)
+
     def bought(self, before, after, name):
-        if name not in self.stats or not preparation(after):
+        if name not in self.stats:
             return
-        old,new = roster(before)[1],roster(after)[1]
-        added = [x for x,_ in new if all(abs(x-u)>45 for u,_ in old)]
-        self.observe(after)
-        if len(added)==1 and len(new)==len(old)+1 and preparation(before):
-            self.remember_unit((added[0], None), name)
+        field_before, old = roster(before)
+        field_after, new = roster(after)
+        old_slots = {bench_slot(x) for x, _ in old}
+        new_slots = {bench_slot(x) for x, _ in new}
+        # A full board with an empty bench has no blue vacancy marker.
+        # For that first confirmed buy, require an unchanged, unambiguous field.
+        first = (not old and not self.capacity and not self.known and field_before
+                 and len(field_before) == len(field_after)
+                 and all(self.same_tile(pos, field_after) for pos in field_before)
+                 and all(self.same_tile(pos, field_before) for pos in field_after))
+        merged = None
+        if len(field_after)+len(new) < len(field_before)+len(old) and preparation(before):
+            merged = self.memory.merge(self, name, (field_before, old), (field_after, new))
+        if not merged and not preparation(after):
+            return
+        if not self.observe(after, confirmed_merge=bool(merged)):
+            return
+        if (len(old_slots) == len(old) and len(new_slots) == len(new) == len(old)+1
+                and old_slots < new_slots and (first or preparation(before))):
+            added = next(pos for pos in new if bench_slot(pos[0]) not in old_slots)
+            self._restore_unit(added, False, Evidence(name, 1, "purchase", monotonic()))
+        elif merged:
+            self._restore_unit(*merged)
+
+    def pressure_inspection(self, bench, stage, used, protected=(), failed=()):
+        """Spend at most two extra reads when a full bench has too few sale candidates."""
+        if len(bench) != 9 or used.count("FULL_INSPECT") >= 2 or used.count("SELL_MISS") >= 2:
+            return None
+        occupied = {bench_slot(x) for x, _ in bench}
+        if len(occupied) != 9:
+            return None
+        blocked = set(failed) | self.ghost_bench_slots
+        choices = [(x, y) for x, y in bench if bench_slot(x) not in blocked]
+        available = {self.known[x] for x, _ in choices
+                     if self.known.get(x) and self.known[x] not in protected and self.known[x] not in self.held}
+        if len(available) >= 2:
+            return None
+        return self.next_inspection(choices, stage)
 
     def next_inspection(self,bench,stage):
         # 空格換棋及辨識失敗都可在下一回合重新查詢，先查沒看過的格子。
@@ -853,6 +939,12 @@ class BoardPlan:
         """只記錄已驗證的成裝。竊賊手套會佔用全部三格。"""
         old = self.same_tile(pos, self.equipment_slots)
         used = self.equipment_slots.pop(old, 0)
+        if used < 3:
+            record = self.memory.lookup(pos, True, self.roles.get(self.same_tile(pos, self.roles)))
+            gear = (name,) if name == "竊賊手套" else (*record.gear, name)
+            self.memory.put(pos, True, replace(record, gear=gear[:3], part=None, equipped=monotonic(),
+                                               gear_source="verified"))
+            self.itemized.add(pos)
         self.equipment_slots[pos] = 3 if name == "竊賊手套" else min(3, used + 1)
 
     def verify_special_slots(self, target, name, y, before_tile, first, second):
@@ -1171,6 +1263,8 @@ class BoardPlan:
                     print(f"[裝備覆核] 目標={pos} 逐幀={trace}")
                 self.itemized.add(pos)
                 completed = False
+                if need and confirmations >= 2:
+                    self.record_component(pos, kind_id, True)
                 if need is None and self.pending_pair and confirmations >= 2:
                     expected, holder, recipe = self.pending_pair
                     if expected == kind_id and recipe == result and self.same_tile(holder, [pos]):
@@ -1243,7 +1337,10 @@ class BoardPlan:
         def same_source(a, b):
             return a == b if a is None or b is None else self.same_tile(a, [b]) is not None
 
+        outgoing = self.memory.lookup((sx, None), False, name)
+
         def replace_source(replacement):
+            self.memory.put((sx, None), False, None)
             for k in keys:
                 self.known.pop(k, None)
             if replacement:
@@ -1253,7 +1350,7 @@ class BoardPlan:
             self.equipment_slots.pop(self.same_tile(pos, self.equipment_slots), None)
             replace_source(replacement)
             if name:
-                self.remember_unit(pos, name, field=True)
+                self._restore_unit(pos, True, outgoing)
             self.bench_failed_slots.discard(slot)
             self.capacity = len(remaining) + int(replacement is not None)
             return True
@@ -1443,6 +1540,9 @@ class BoardPlan:
             names.add(self.roles.pop(p))
         if len(names) == 1 and all(names):
             self.roles[dest] = names.pop()
+        old = self.memory.key(source, True)
+        if old is not None:
+            self.memory.put(dest, True, self.memory.field.pop(old))
         self.itemized = {dest if moved(p) else p for p in self.itemized}
         self.equipment_slots = {dest if moved(p) else p: used for p, used in self.equipment_slots.items()}
         if self.pending_pair:
@@ -1526,9 +1626,11 @@ class BoardPlan:
             print(f"[交換覆核] 無連續穩定配對 取樣={seen} 可定位={located}")
 
         # 先清除兩格的舊座標，避免血條漂移留下重複棋名，或未確認時沿用舊身分。
+        benched = self.memory.lookup((bench_x, None), False, bench_name)
+        deployed = self.memory.lookup(board_pos, True, board_name)
+        old_slots = self.equipment_slots.pop(self.same_tile(board_pos, self.equipment_slots), None)
         self.remember_unit((bench_x, None), None)
         self.remember_unit(board_pos, None, field=True)
-        old_slots = self.equipment_slots.pop(self.same_tile(board_pos, self.equipment_slots), None)
 
         if not bench_name or not board_name or bench_name == board_name:
             return None
@@ -1557,8 +1659,8 @@ class BoardPlan:
 
             pos, reserve = latest
             if (bench_read, field_read) == (board_name, bench_name):
-                self.remember_unit(pos, field_read, field=True)
-                self.remember_unit(reserve, bench_read)
+                self._restore_unit(pos, True, benched)
+                self._restore_unit(reserve, False, deployed)
                 return True
             if (bench_read, field_read) != (bench_name, board_name):
                 print(f"[交換覆核] 第{attempt+1}次 配對不符 候補={bench_read} 場上={field_read}")
@@ -1569,8 +1671,8 @@ class BoardPlan:
                     return None
                 continue
             self.swap_failed.add((slot, *tile))
-            self.remember_unit(pos, field_read, field=True)
-            self.remember_unit(reserve, bench_read)
+            self._restore_unit(pos, True, deployed)
+            self._restore_unit(reserve, False, benched)
             if old_slots is not None:
                 self.equipment_slots[pos] = old_slots
             return False

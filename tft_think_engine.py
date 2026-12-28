@@ -244,7 +244,10 @@ class ThinkEngine:
         meta_path: Path | None = None,
         device: str = "cpu",
         autonomous: bool = False,
+        align_ppo_power: bool = True,
+        require_route_evidence: bool = False,
     ):
+        self.require_route_evidence = require_route_evidence
         self.catalog = catalog
         self.ppo_brain = ppo_brain
         self.activity_size = ppo_brain.total_neurons if ppo_brain is not None else 96
@@ -252,10 +255,24 @@ class ThinkEngine:
         self.device = device
         self.autonomous = bool(autonomous)
         self.power_search = self.autonomous and getattr(ppo_brain, "total_neurons", None) == 24576
+        if self.power_search:
+            from copy import copy
+            self.catalog = copy(catalog)
+            self.catalog.combat_v2 = True
+            # Use the same item, star, formation and augment state for search
+            # and PPO. Keep the caller's encoder and other matches isolated.
+            if align_ppo_power and self.ppo_shared is not None:
+                self.ppo_shared = copy(self.ppo_shared)
+                self.ppo_shared.catalog = self.catalog
+                self.catalog.tactical_obs = True
         self.comps: list[CompDef] = [] if self.autonomous else load_meta_comps(catalog, meta_path)
         self.comp_profiles: dict[str, str] = {c.name: self._infer_comp_item_profile(c) for c in self.comps}
         self.memory = WorkingMemory()
         self.top_routes: list[CompRoute] = []
+        self.five = None
+        self.route_purchases = True
+        self.shop_tracker = None
+        self.last_roll_chance = 0.
         self._last_bg_ts: float = 0.0
         self._last_bg_neural: list[float] = [0.05] * self.activity_size
         self._last_state: Optional[GameState] = None
@@ -276,8 +293,19 @@ class ThinkEngine:
             return "ap"
         return "balanced"
 
+    def enable_five_routes(self):
+        from tft_five_routes import FiveCoach
+        if not self.power_search:
+            raise ValueError("需要 24576 自主推演")
+        self.five = FiveCoach(self.catalog)
+        self.top_routes = []
+
     def reset_match(self) -> None:
         self.memory.reset()
+        self.shop_tracker = None
+        self.last_roll_chance = 0.
+        if self.five:
+            self.five.reset()
         self.top_routes = []
         self._last_state = None
         self._last_components = ()
@@ -295,6 +323,22 @@ class ThinkEngine:
     ) -> list[CompRoute]:
         self._last_state = state
         self._last_components = tuple(int(c) for c in component_ids)
+        if self.five:
+            coach = self.five
+            coach.tracker = self.shop_tracker
+            ranked = coach.rank(state, component_ids)
+            self.top_routes = []
+            for score,r in ranked[:3]:
+                core = frozenset(r["core"])
+                flex = frozenset(n for n,p in coach.profiles[r["name"],state.level].items()
+                                 if p >= .28 and n not in core)
+                self.top_routes.append(CompRoute(
+                    r["name"],r["tier"],coach.weights[r["name"]],score,core,flex,
+                    tuple(n for n in r["core"] if coach.copies[n]),
+                    sum(coach.copies[n] >= 3 for n in core)))
+            if not self.memory.primary_route_history or self.memory.primary_route_history[-1] != coach.primary["name"]:
+                self.memory.record_primary_route(coach.primary["name"], state.stage)
+            return self.top_routes
         if self.autonomous or not self.comps:
             self.top_routes = []
             return []
@@ -409,6 +453,12 @@ class ThinkEngine:
 
     def unit_route_weight(self, name: Optional[str]) -> tuple[float, bool]:
         """回傳該英雄在當前 Top-3 路線中的綜合權重 (0..1) 與是否為任一 Top-2 核心。"""
+        if self.five:
+            # Ranking a provisional route must not protect reserves or
+            # create apparent board value before we own evidence for it.
+            if not self.route_purchases or (self.require_route_evidence and not self.five.committed):
+                return 0., False
+            return self.five.unit_weight(name)
         if not name or not self.top_routes:
             return 0.0, False
         rname = self.catalog.resolve(name) or name
@@ -425,6 +475,8 @@ class ThinkEngine:
 
     def dynamic_target_sets(self) -> tuple[frozenset[str], frozenset[str]]:
         """匯出動態 Top-3 參考目標集合供 PPO 觀測與棋盤過渡使用（不鎖死單陣）。"""
+        if self.five and self.top_routes:
+            return self.top_routes[0].core, self.top_routes[0].flex
         if self.autonomous or not self.top_routes:
             return frozenset(), frozenset()
         primary = self.top_routes[0]
@@ -468,6 +520,9 @@ class ThinkEngine:
             res = min(res, 20)
             tag = f"4階7等拉升/搜牌(Urg={u:.2f}, 保底{res}金)"
 
+        if self.five and self.five.primary:
+            res = self.five.budget(state,res)
+            tag = f"{self.five.plan} 預留{res}金"
         self.memory.reserve_gold = res
         return res, tag
 
@@ -595,6 +650,13 @@ class ThinkEngine:
                 role_fit = 4.5 if rng <= 2 else -2.0
             elif role in ("ad", "ap", "carry"):
                 role_fit = 3.5 if rng >= 3 else 1.0
+            profile = self.catalog.profile(bv.name) if self.catalog.combat_v2 else None
+            if profile:
+                kind = profile["role"]
+                if role == "front" and "Tank" in kind:
+                    role_fit += 2
+                elif role in ("ap", "ad"):
+                    role_fit += 2 if (role == "ap") == kind.startswith("Magic") else -2
             scored.append((bv.score + role_fit, bv.index))
         scored.sort(reverse=True)
         return [idx for _, idx in scored]
@@ -638,6 +700,7 @@ class ThinkEngine:
             core_targets=c_t,
             flex_targets=f_t,
             hide_guide=self.autonomous,
+            prices=self.shop_tracker.prices if self.shop_tracker is not None else None,
         )
         obs_t = torch.as_tensor(obs_np[None], device=self.device)
         mask_t = torch.as_tensor(legal_mask[None], device=self.device)
@@ -652,7 +715,14 @@ class ThinkEngine:
         self._last_bg_neural = activity_vec
         return log_probs, v_pred, activity_vec
 
-    def _simulate_best_board_fill(self, board: tuple[UnitState, ...], bench: tuple[UnitState, ...], level: int):
+    @staticmethod
+    def swap_worthwhile(gain: float, replaces_duplicate: bool) -> bool:
+        # Confirmed swaps have a pair cooldown. Allow a neutral trade to restore
+        # distinct traits, but never trade away an objectively stronger unit.
+        return gain >= (0.0 if replaces_duplicate else 0.5)
+
+    def _simulate_best_board_fill(self, board: tuple[UnitState, ...], bench: tuple[UnitState, ...],
+                                  level: int, *, allow_swap: bool = True):
         """在推演分支內部模擬買牌或升等後的最佳自動上陣／強換弱結果（推演第 2~3 步）。"""
         cat = self.catalog
         sim_b = list(board)
@@ -677,7 +747,9 @@ class ThinkEngine:
                     continue
                 dup_pen = -4.0 if (rn and rn in b_names and u.star <= 1) else 0.0
                 rw, _ = self.unit_route_weight(rn)
-                cand_p = objective_combat_power(sim_b + [u], cat) - cur_p + 2.5 * rw + dup_pen
+                cand_p = objective_combat_power(sim_b + [u], cat) - cur_p + (1. if self.five else 2.5)*rw + dup_pen
+                if self.five and self.five.learning:
+                    cand_p += self.five.bonus.get(rn,0.)
                 if cand_p > best_gain:
                     best_gain = cand_p
                     best_k = k
@@ -690,27 +762,41 @@ class ThinkEngine:
                 b_names.add(cat.resolve(chosen.name) or chosen.name)
 
         # Step B: 若備戰有明顯更強的 2★/高費核心可替換場上無裝 1★ 弱棋
-        if sim_b and sim_bn:
+        if allow_swap and sim_b and sim_bn:
             cur_p = objective_combat_power(sim_b, cat)
             best_pair = None
-            best_delta = 1.25
+            best_delta = -math.inf if self.power_search else 1.25
             for k, bu in enumerate(sim_bn):
                 if unit_slots(bu, cat) != 1 or not bu.name:
                     continue
                 rbn = cat.resolve(bu.name) or bu.name
                 rw_in, _ = self.unit_route_weight(rbn)
                 for j, fu in enumerate(sim_b):
-                    if fu.items > 0 or unit_slots(fu, cat) != 1:
+                    if unit_slots(fu,cat)!=1 or (fu.items and not (
+                            self.five and self.five.learning and fu.items==1 and fu.item_names
+                            and fu.star==1 and bu.star>=2 and fu.name not in self.five.primary["core"])):
                         continue
                     rfn = (cat.resolve(fu.name) or fu.name) if fu.name else None
-                    if rbn == rfn:
+                    if rbn == rfn or (self.power_search and not rfn):
                         continue
                     others = {(cat.resolve(x.name) or x.name) for idx_x, x in enumerate(sim_b) if idx_x != j and x.name}
                     if (bu.star <= 1 or self.power_search) and rbn in others:
                         continue
                     rw_out, _ = self.unit_route_weight(rfn)
                     trial_b = sim_b[:j] + [bu] + sim_b[j + 1:]
-                    gain = (objective_combat_power(trial_b, cat) - cur_p) + 2.2 * (rw_in - rw_out)
+                    raw = objective_combat_power(trial_b, cat) - cur_p
+                    if fu.items and raw<2.:
+                        continue
+                    gain = raw + 2.2 * (rw_in - rw_out)
+                    if self.five:
+                        gain = self.five.swap_score(rbn, rfn, raw, rfn in others)
+                        if gain is None:
+                            continue
+                    elif self.power_search:
+                        duplicate = rfn in others
+                        if not self.swap_worthwhile(gain, duplicate):
+                            continue
+                        gain += 0.75 if duplicate else 0.
                     if gain > best_delta:
                         best_delta = gain
                         best_pair = (k, j)
@@ -782,6 +868,21 @@ class ThinkEngine:
         congestion = 1.6 if len(bench) >= MAX_BENCH else (0.6 if len(bench) == MAX_BENCH - 1 else 0.0)
 
         combat_mult = 1.05 + 1.45 * urgency
+        if self.power_search:
+            # A speculative pair should not outweigh a playable early upgrade.
+            # A small board loses a larger fraction of its power per weak slot.
+            combat_mult += 1.4 / max(1, level)
+            pair_pot *= 0.45
+            if self.five:
+                # Owned composition affinity is a tie-breaker, not free board power.
+                route_pot *= .28
+                if self.five.learning:
+                    on={u.name for u in board}
+                    reserves={u.name for u in bench}-on
+                    route_pot+=sum(self.five.bonus.get(n,0.) for n in on)
+                    route_pot+=.48*sum(self.five.bonus.get(n,0.) for n in reserves)
+            if len(bench) >= MAX_BENCH:
+                congestion += 1.5
         return (
             combat_mult * combat_p
             + pair_pot
@@ -792,7 +893,38 @@ class ThinkEngine:
             - congestion
         )
 
-    def _roll_power_gain(self, state, board, bench, gold_after_roll, urgency):
+    def shop_price(self, info):
+        tracker = self.shop_tracker
+        return tracker.prices.get(info.name,info.cost) if tracker is not None else info.cost
+
+    def shop_odds(self, state):
+        """Approximate one draw from each tier's eligible remaining copies.
+        Live OCR evidence only expands predicted eligibility. Never use this
+        forecast to veto a visible offer or assume an unverified forced slot.
+        """
+        from tft_sim_trainer import _owned_counter
+        owned = _owned_counter(state.board,state.bench)
+        tracker = self.shop_tracker
+        possible = set(owned) | set(state.shop)
+        weights = {}
+        for cost, chance in enumerate(self.catalog.odds_for(state.level),1):
+            if chance <= 0:
+                continue
+            size = self.catalog.pool_sizes[cost]
+            pool = {}
+            for c in self.catalog.by_cost.get(cost,()):
+                if (tracker is not None and c.name not in possible and not tracker.allowed(c.name)
+                        and tracker.lookup.get(c.name) not in tracker.observed):
+                    continue
+                left = size-owned[c.name]
+                if left>0:
+                    pool[c.name] = left
+            total = sum(pool.values())
+            for name,count in pool.items():
+                weights[name] = chance*count/total
+        return weights
+
+    def _roll_power_gain(self, state, board, bench, gold_after_roll, urgency, *, allow_swap=True, odds=None):
         """Expected best *affordable* board improvement in five independent shop slots.
 
         Use the same combat and economic utility as BUY. Zero is the option
@@ -804,23 +936,24 @@ class ThinkEngine:
             return self._score_lookahead_state(b, bn, g, state.level, state.xp, state.stage, urgency)
         base = score(board, bench, gold_after_roll)
         outcomes = []
-        for cost, chance in enumerate(cat.odds_for(state.level), 1):
-            pool = cat.by_cost.get(cost, ())
-            if chance <= 0 or cost > gold_after_roll or not pool:
-                continue
-            for champ in pool:
+        if odds is None:
+            odds = self.shop_odds(state)
+        for name, probability in odds.items():
+            champ = cat.get(name)
+            cost = self.shop_price(champ)
+            if cost <= gold_after_roll:
                 # Start on the same observed board as the visible BUY branch.
                 # Starting after the baseline's simulated swap would grant a second free swap.
                 merged = simulate_add_unit(state.board, state.bench, UnitState(name=champ.name), state.max_bench)
                 if merged is None:
                     continue
                 b, bn, _ = merged
-                b, bn = self._simulate_best_board_fill(b, bn, state.level)
+                b, bn = self._simulate_best_board_fill(b, bn, state.level, allow_swap=allow_swap)
                 if objective_combat_power(b, cat) <= initial:
                     continue
                 gain = score(b, bn, gold_after_roll - cost) - base
                 if gain > 0:
-                    outcomes.append((gain, chance / len(pool)))
+                    outcomes.append((gain, probability))
         # Probability that no higher-valued slot occurs, minus probability
         # that neither a higher nor this outcome occurs.
         remaining, ev = 1., 0.
@@ -828,7 +961,17 @@ class ThinkEngine:
             after = max(0., remaining - probability)
             ev += gain * (remaining**5 - after**5)
             remaining = after
+        self.last_roll_chance = 1.-remaining**5
         return ev
+
+    @staticmethod
+    def _roll_risk(log_probs, prior_weight, chance):
+        """Price a miss when PPO prefers waiting. Recover the relative gap
+        hidden by independently clipped priors, bounded by the same cap.
+        This only applies to discretionary rolls without a committed route.
+        """
+        gap = float(log_probs[A_END]-log_probs[A_REROLL])
+        return prior_weight * (1.-chance) * min(4.,max(0.,gap))
 
     def _roll_ev_lookahead(self, state: GameState, gold_after_roll: int, urgency: float) -> float:
         """推演按一次 D_REROLL (-2金) 後下一步買到對子升 2★ 或主線核心的期望盤面增益。"""
@@ -888,6 +1031,7 @@ class ThinkEngine:
         *,
         component_ids: Sequence[int] = (),
         blocked_orb: bool = False,
+        shop_after_sale: Optional[set[int]] = None,
     ) -> tuple[PlanRecommendation, list[float]]:
         """執行 2~3 步前瞻 Beam Search + 神經元直覺，回傳最佳經濟動作與 神經活性。"""
         self.update_comp_routes(state, component_ids=component_ids)
@@ -897,10 +1041,22 @@ class ThinkEngine:
 
         gold = max(0, int(state.gold or 0))
         cat = self.catalog
-        clearance = self.get_clearance_queue(state)
+        allow_swap = not self.power_search or used.count("SWAP") < 2
+        def fill(board, bench, level):
+            return self._simulate_best_board_fill(board, bench, level, allow_swap=allow_swap)
+
+        if self.power_search:
+            # Apply execution exclusions BEFORE shortlisting. Otherwise a few
+            # protected cards can hide the only legal low-value reserve.
+            _, values = self.valuate_units(state)
+            clearance = [v for v in values if v.replaceable_junk and legal_mask[A_SELL_BENCH + v.index]]
+        else:
+            clearance = self.get_clearance_queue(state)
         clearance_map = {v.index: v for v in clearance}
         # Record only branches already evaluated. Never replay inference for diagnostics.
         self.economy_trace = f"保留金={reserve_floor} 急迫度={urgency:.2f} 清倉名單={len(clearance)}"
+        if self.five:
+            self.economy_trace += f" 五選一=[{self.five.summary}] {self.format_routes_brief()}"
         roll_trace = "未開放"
         sell_skips = []
 
@@ -927,12 +1083,20 @@ class ThinkEngine:
                 )
 
         # 基準分支 0：WAIT（結束本拍保留利息，模擬場上最佳整隊後戰力；高急迫度時降低保守先驗權重）
-        sim_b0, sim_bn0 = self._simulate_best_board_fill(state.board, state.bench, state.level)
+        sim_b0, sim_bn0 = fill(state.board, state.bench, state.level)
         base_score = self._score_lookahead_state(
             sim_b0, sim_bn0, gold, state.level, state.xp, state.stage, urgency
         )
         base_power = objective_combat_power(sim_b0, cat)
-        ppo_prior_w = 0.42 * (1.0 - 0.50 * urgency)
+        ppo_prior_w = (0.20 if self.power_search else 0.42) * (1.0 - 0.50 * urgency)
+        def slots(units):
+            return sum(unit_slots(u, cat) for u in units)
+
+        filled_slots = slots(sim_b0)
+        open_slot = self.power_search and filled_slots < state.level
+        fills = []
+        distinct_fills = []
+        visible_gain = 0.
 
         ideal_lv_now = target_tempo_level(state.stage)
         hoard_pen = 0.0
@@ -965,13 +1129,13 @@ class ThinkEngine:
                 continue
             cname = state.shop[si]
             info = cat.get(cname) if cname else None
-            if not info or gold < info.cost:
+            if not info or gold < self.shop_price(info):
                 continue
             merged = simulate_add_unit(state.board, state.bench, UnitState(name=info.name, star=1), state.max_bench)
             if merged is None:
                 continue
             nb1, nbn1, merges1 = merged
-            g1 = gold - info.cost
+            g1 = gold - self.shop_price(info)
 
             # 若非升星、非核心/對子、且買完跌破保底利息又塞滿備戰席，跳過垃圾牌
             rw, is_core = self.unit_route_weight(info.name)
@@ -997,17 +1161,47 @@ class ThinkEngine:
                 if sj == si or not legal_mask[A_BUY + sj]:
                     continue
                 other = cat.get(state.shop[sj]) if state.shop[sj] else None
-                if other and other.name == info.name and g2 >= other.cost:
+                if self.five and is_core and not self.five.need(info.name, 1 + (g1-g2)//self.shop_price(info)):
+                    break
+                if other and other.name == info.name and g2 >= self.shop_price(other):
                     m2 = simulate_add_unit(nb2, nbn2, UnitState(name=other.name, star=1), state.max_bench)
                     if m2 is not None:
                         nb2, nbn2, dm = m2
-                        g2 -= other.cost
+                        g2 -= self.shop_price(other)
                         merges2 += dm
 
             # 第 3 步前瞻：最佳上陣與換棋
-            nb3, nbn3 = self._simulate_best_board_fill(nb2, nbn2, state.level)
+            nb3, nbn3 = fill(nb2, nbn2, state.level)
             sc = self._score_lookahead_state(nb3, nbn3, g2, state.level, state.xp, state.stage, urgency)
-            if merges2 > 0:
+            power_after = objective_combat_power(nb3, cat)
+            if self.power_search:
+                # A bench-only purchase must provide a real pair or upgrade.
+                # Don't fill the last slot with a speculative pair.
+                planned = bool(self.five and self.route_purchases
+                               and (self.five.committed or not self.require_route_evidence)
+                               and self.five.need(info.name))
+                if self.five and self.five.learning and not owns_copy and self.five.bonus.get(info.name,0.)>=2.:
+                    planned=True
+                if self.five and is_core and not planned and power_after <= base_power:
+                    continue
+                if power_after <= base_power and not merges2 and (
+                        (len(nbn2) >= state.max_bench and not planned)
+                        or not (planned or owns_copy or g2 < g1)):
+                    continue
+                # Preserve established route scoring unless testing the evidence-only variant.
+                if planned and not self.require_route_evidence and (not self.five.learning or not any(self.five.bonus.values())):
+                    if self.five.committed:
+                        sc += 1.25 if self.five.copies[info.name] % 3 != 2 else 2.5
+                    elif len(nbn2) < state.max_bench - 1 and g2 >= 10:
+                        sc += .55
+                if open_slot and slots(nb3) > filled_slots and power_after > base_power:
+                    fills.append(a_idx)
+                    if not any(u.name and (cat.resolve(u.name) or u.name) == info.name for u in sim_b0):
+                        distinct_fills.append(a_idx)
+                visible_gain = max(visible_gain, power_after - base_power)
+                if merges2:
+                    sc += 1.5 * merges2
+            elif merges2 > 0:
                 sc += 5.5 * merges2
             elif not meaningful_card:
                 sc -= 1.8
@@ -1038,7 +1232,7 @@ class ThinkEngine:
             bench_crowded = len(state.bench) >= state.max_bench - 1
 
             # 第 2 步前瞻：滿席賣掉爛牌後能否立刻買進商店核心／對子
-            sale_board, sale_bench = (self._simulate_best_board_fill(state.board, trimmed_bench, state.level)
+            sale_board, sale_bench = (fill(state.board, trimmed_bench, state.level)
                                       if self.power_search else (sim_b0, trimmed_bench))
             best_after_sell_sc = self._score_lookahead_state(
                 sale_board, sale_bench, g_after_sell, state.level, state.xp, state.stage, urgency
@@ -1047,24 +1241,37 @@ class ThinkEngine:
             if len(state.bench) >= state.max_bench:
                 for si in range(min(5, len(state.shop))):
                     info = cat.get(state.shop[si]) if state.shop[si] else None
-                    if not info or g_after_sell < info.cost:
+                    if not info or g_after_sell < self.shop_price(info):
                         continue
                     rw, is_core = self.unit_route_weight(info.name)
                     owns_copy = any((cat.resolve(u.name) or u.name) == info.name for u in state.board + trimmed_bench if u.name)
-                    if not (is_core or rw >= 0.30 or owns_copy):
+                    if self.power_search:
+                        if shop_after_sale is not None and si not in shop_after_sale:
+                            continue
+                        if info.name == val_info.name:
+                            continue
+                    elif not (is_core or rw >= 0.30 or owns_copy):
                         continue
                     m_sb = simulate_add_unit(state.board, trimmed_bench, UnitState(name=info.name, star=1), state.max_bench)
                     if m_sb is not None:
-                        nb_s, nbn_s = self._simulate_best_board_fill(m_sb[0], m_sb[1], state.level)
+                        nb_s, nbn_s = fill(m_sb[0], m_sb[1], state.level)
+                        if (self.power_search and objective_combat_power(nb_s, cat) <= base_power and
+                                not (self.five and self.five.learning and self.five.need(info.name))):
+                            continue
                         sc_sb = self._score_lookahead_state(
-                            nb_s, nbn_s, g_after_sell - info.cost, state.level, state.xp, state.stage, urgency
-                        ) + 2.2
+                            nb_s, nbn_s, g_after_sell - self.shop_price(info), state.level, state.xp, state.stage, urgency
+                        ) + (0. if self.power_search else 2.2)
                         if sc_sb > best_after_sell_sc:
                             best_after_sell_sc = sc_sb
                             sell_reason = f"2步推演騰位: 賣雜牌 {val_info.name} -> 換買 {info.name}"
 
             if bumps_interest or bench_crowded:
                 clear_bonus = 5.2 if len(state.bench) >= state.max_bench else (2.0 if bench_crowded else 1.25)
+                if self.power_search:
+                    clear_bonus = 0.
+                    # Prefer the least useful reserve, even when several sales
+                    # give the same immediate board and interest.
+                    best_after_sell_sc -= 0.18 * val_info.score
                 candidates.append(
                     PlanRecommendation(
                         act_code="SELL",
@@ -1107,7 +1314,7 @@ class ThinkEngine:
             if gold >= cost_to_lv and (self.power_search or (gold - cost_to_lv) >= xp_floor):
                 g_lv = gold - cost_to_lv
                 new_xp = max(0, state.xp + cost_to_lv - xp_need)
-                nb_lv, nbn_lv = self._simulate_best_board_fill(state.board, state.bench, state.level + 1)
+                nb_lv, nbn_lv = fill(state.board, state.bench, state.level + 1)
                 sc_lv = self._score_lookahead_state(
                     nb_lv, nbn_lv, g_lv, state.level + 1, new_xp, state.stage, urgency
                 )
@@ -1121,15 +1328,15 @@ class ThinkEngine:
                         # never be charged to the number of XP clicks.
                         for i, name in enumerate(state.shop[:5]):
                             info = cat.get(name) if name and legal_mask[A_BUY+i] else None
-                            if not info or info.cost > g_lv:
+                            if not info or self.shop_price(info) > g_lv:
                                 continue
                             bought = simulate_add_unit(state.board, state.bench, UnitState(name=info.name), state.max_bench)
                             if bought is None:
                                 continue
-                            filled, reserve = self._simulate_best_board_fill(*bought[:2], state.level+1)
+                            filled, reserve = fill(*bought[:2], state.level+1)
                             delta = objective_combat_power(filled, cat) - base_power
                             score = self._score_lookahead_state(
-                                filled, reserve, g_lv-info.cost, state.level+1, new_xp, state.stage, urgency)
+                                filled, reserve, g_lv-self.shop_price(info), state.level+1, new_xp, state.stage, urgency)
                             if delta > 0 and score > sc_lv:
                                 sc_lv, gain = score, delta
                                 followup = " 含可負擔商店補位"
@@ -1140,7 +1347,9 @@ class ThinkEngine:
                 elif gold > 54:
                     sc_lv += 1.6
                 sc_lv += xp_bias + ppo_prior_w * max(-4.0, float(log_probs[A_LEVEL]))
-                if not self.power_search or gain > 0:
+                if self.five and not self.five.xp_allowed(state, g_lv):
+                    self.economy_trace += f" {self.five.plan} 升後餘{g_lv}金，暫緩升等"
+                elif not self.power_search or (gain > 0 and not open_slot):
                     candidates.append(
                         PlanRecommendation(
                             act_code="F_LEVEL",
@@ -1152,8 +1361,9 @@ class ThinkEngine:
                         )
                     )
                 else:
-                    self.economy_trace += " 升等未增加可上陣戰力"
-            elif (
+                    self.economy_trace += (" 尚有空位，暫緩再升等" if open_slot and gain > 0
+                                           else " 升等未增加可上陣戰力")
+            elif (not self.five or self.five.xp_allowed(state, gold-4)) and (
                 (gold - 4) >= max(reserve_floor, 50)
                 or (state.level < ideal_lv and (gold - 4) >= reserve_floor and gold >= 20)
                 or (urgency >= 0.65 and state.level < ideal_lv and gold >= 8)
@@ -1193,9 +1403,21 @@ class ThinkEngine:
             )
             roll_trace = ("滿席條件未過" if can_tempo_roll else
                           "低於保留金" if g_roll < reserve_floor else "等級或急迫度條件未過")
+            roll_risk = 0.
             if self.power_search:
-                roll_gain = self._roll_power_gain(state, sim_b0, sim_bn0, g_roll, urgency)
-                roll_trace = f"五格預期淨改善={roll_gain:.2f}"
+                self.last_roll_chance = 0.
+                can_search = not self.five or self.five.can_roll(state,reserve_floor,used)
+                odds = self.shop_odds(state) if can_search else {}
+                roll_gain = (self._roll_power_gain(state, sim_b0, sim_bn0, g_roll, urgency,
+                                                   allow_swap=allow_swap, odds=odds) if can_search else 0.)
+                # A roll still needs another recognition and purchase. Favor
+                # a known upgrade over uncertain draws when they are close.
+                roll_gain *= 0.65 if visible_gain > 0 else 0.85
+                if self.five and can_search:
+                    roll_gain = self.five.roll_value(state,roll_gain,visible_gain > 0,odds,self.shop_price)
+                if self.five and can_search and not self.five.panic and not self.five.committed:
+                    roll_risk = self._roll_risk(log_probs,ppo_prior_w,self.last_roll_chance)
+                roll_trace = f"即時補強機率={self.last_roll_chance:.1%} 風險扣分={roll_risk:.2f} 五格預期淨改善={roll_gain:.2f} 可抽={len(odds)} 刷後可買={sum(self.shop_price(cat.get(n))<=g_roll for n in odds)}"
             if ((self.power_search and roll_gain > 0) or
                     (not self.power_search and can_tempo_roll and
                      (len(state.bench) < state.max_bench or gold >= 58 or urgency >= 0.65))):
@@ -1207,7 +1429,7 @@ class ThinkEngine:
                 sc_after_cost = self._score_lookahead_state(
                     sim_b0, sim_bn0, g_roll, state.level, state.xp, state.stage, urgency
                 )
-                sc_roll = sc_after_cost + roll_gain + at_target_bonus + ppo_prior_w * max(-4.0, float(log_probs[A_REROLL]))
+                sc_roll = sc_after_cost + roll_gain - roll_risk + at_target_bonus + ppo_prior_w * max(-4.0, float(log_probs[A_REROLL]))
                 candidates.append(
                     PlanRecommendation(
                         act_code="D_REROLL",
@@ -1220,7 +1442,14 @@ class ThinkEngine:
                     )
                 )
 
-        best_plan = max(candidates, key=lambda c: c.beam_score)
+        eligible = candidates
+        if fills:
+            # Resolve an empty slot from the current shop before levelling
+            # again or throwing the visible unit away on a speculative roll.
+            preferred = distinct_fills or fills
+            eligible = [c for c in candidates if c.ppo_action in preferred]
+            self.economy_trace += " 優先補足空位"
+        best_plan = max(eligible, key=lambda c: c.beam_score)
         scores = ",".join(f"{c.act_code}{c.sell_bench_idx if c.act_code == 'SELL' else ''}={c.beam_score:.2f}"
                           for c in candidates)
         self.economy_trace += (f" 未擁擠且不增息略過賣出={sell_skips} 刷新推演={roll_trace} 候選分數=[{scores}] "
@@ -1324,17 +1553,18 @@ class ThinkEngine:
             for r in self.top_routes[:3]
         ]
         return {
-            "autonomous": self.autonomous,
+            "autonomous": self.autonomous and self.five is None,
             "top_routes": routes_payload,
             "urgency": round(float(self.memory.urgency), 3),
             "reserve_gold": int(self.memory.reserve_gold),
             "pivots": int(self.memory.pivot_count),
-            "reason": override_note or self.memory.last_reason,
+            "reason": ((self.five.summary + " ｜ ") if self.five and self.five.summary else "")
+                      + (override_note or self.memory.last_reason),
             "deliberating": bool(deliberating),
         }
 
     def format_routes_brief(self) -> str:
-        if self.autonomous:
+        if self.autonomous and not self.five:
             return "零攻略純自主組陣"
         if not self.top_routes:
             return "多線動態觀察中"

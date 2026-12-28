@@ -25,6 +25,38 @@ N_ITEMS = 36
 N_FEATURES = 8 + 1 + N_ITEMS
 
 
+def competitive_gear(coach, choices):
+    """Keep near-best marginal power, using the same rule in both environments."""
+    anchors=set(coach.primary["core"]) | {coach.primary["tank"]}
+    gains=[gain*(1.12 if name in anchors else 1.) for name,gain in choices]
+    floor=max(gains)-.2*abs(max(gains))
+    return [i for i,gain in enumerate(gains) if gain>=floor]
+
+
+def live_gear_options(board, options):
+    from dataclasses import replace
+    from tft_evaluator import UnitState, unit_base_power
+    coach=getattr(board,"formation_coach",None)
+    memory=getattr(board,"memory",None)
+    if not (coach and coach.gear_impact and coach.primary and memory and coach.catalog.combat_v2):
+        return options
+    choices=[]
+    for plan,name,*_ in options:
+        x,y=plan[2]
+        pos=(x,y-48)
+        record=memory.lookup(pos,True,name)
+        used=board.equipment_slots.get(board.same_tile(pos,board.equipment_slots),0)
+        if record.part or used!=record.completed or (pos in board.itemized and not used):
+            return options
+        u=UnitState(name,record.star,used,pos,item_names=record.gear,star_source=record.source)
+        if not u.verified_live_star or not coach.catalog.get(name):
+            return options
+        item=plan[3][3]
+        v=replace(u,item_names=(*record.gear,item),items=3 if item=="竊賊手套" else used+1)
+        choices.append((name,unit_base_power(v,coach.catalog)-unit_base_power(u,coach.catalog)))
+    return [options[i] for i in competitive_gear(coach,choices)]
+
+
 def _check_source():
     if hashlib.sha256((ROOT / "choko_s19_source.json").read_bytes()).hexdigest() != SOURCE:
         raise ValueError("裝備版本或來源不符")
@@ -167,11 +199,25 @@ class EquipmentPolicy:
         features = np.zeros(N_FEATURES)
         features[:8] = inventory / max(1, inventory.sum())
         features[8] = used / 3.
-        previous = self.worn.get((pos, name), ())
+        memory = getattr(board, "memory", None)
+        if memory:
+            names = memory.lookup(pos, True, name).gear
+            keys = (board.guide.items.get(clean(g), {}).get("key") for g in names)
+            previous = tuple(self.items[k] for k in keys if k in self.items)
+        else:
+            previous = self.worn.get((pos, name), ())
         if len(previous) == used:
             for index in previous:
                 features[9 + index] += 1 / 3.
         return name, row, self.items[item], features
+
+    def scores(self, rows, items, features):
+        """Shared live and simulation logits. This never opens a pending click."""
+        s = self.state
+        logits = s["student"][rows, items] + (s["context"][items] * features).sum(axis=1)
+        if self.alpha:
+            logits = (1 - self.alpha) * logits + self.alpha * s["teacher"][rows, items]
+        return logits
 
     def choose(self, board, parts, plans, fallback):
         if self.closed:
@@ -186,6 +232,7 @@ class EquipmentPolicy:
         if len(options) < 2 or not any(o[0] == fallback for o in options):
             self.pending = None
             return fallback
+        options = live_gear_options(board,options)
         signature = (board.observed_stage, tuple(parts),
                      tuple((plan, name, row, item, f.tobytes()) for plan, name, row, item, f in options))
         if self.pending and self.pending["signature"] == signature:
@@ -193,10 +240,7 @@ class EquipmentPolicy:
         rows = np.array([o[2] for o in options])
         items = np.array([o[3] for o in options])
         features = np.stack([o[4] for o in options])
-        s = self.state
-        logits = s["student"][rows, items] + (s["context"][items] * features).sum(axis=1)
-        if self.alpha:
-            logits = (1 - self.alpha) * logits + self.alpha * s["teacher"][rows, items]
+        logits = self.scores(rows, items, features)
         probs = np.exp(logits - logits.max())
         probs /= probs.sum()
         pick = int(np.argmax(probs) if self.inference_only else self.rng.choice(len(probs), p=probs))
