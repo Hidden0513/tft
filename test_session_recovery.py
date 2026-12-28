@@ -22,6 +22,75 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(queue, "_queue_lines", side_effect=[buttons or [self.replay], header]):
             return queue.recover_post_match(self.frame, None, queue_mode="ranked", pending=True)
 
+    def test_closed_shop_skips_six_discarded_reads_and_keeps_hp(self):
+        box = np.array([[4, 10], [48, 10], [48, 84], [4, 84]])
+        engine = Mock(return_value=([(box, "87", .99)], None))
+        hud = agent.read_stage_hud(self.frame, engine, 100, False)
+        self.assertEqual(hud, ([""]*5, 87, None))
+        engine.assert_called_once()
+        self.assertGreater(engine.call_args.args[0].shape[0], 1000)
+
+    def test_match_ocr_preserves_open_shop_values_and_real_empty_results(self):
+        box = np.array([[4, 10], [48, 10], [48, 84], [4, 84]])
+        reader = agent.AugmentReader()
+        engine = reader.match_engine("1-2", "cpu", lambda: True, float("inf"))
+        rows = [[(t, box, .98)] if t else [] for t in ("甲", "", "丙", "丁", "戊", "23", "94")]
+        with patch.object(reader, "_run", side_effect=rows) as run:
+            self.assertEqual(agent.read_stage_hud(self.frame, engine, 100, True),
+                             (["甲", "", "丙", "丁", "戊"], 94, 23))
+            self.assertEqual(run.call_count, 7)
+            self.assertIs(run.call_args.args[0], agent._read_match_tile)
+
+    def test_match_ocr_hang_drops_frame_then_new_worker_recovers(self):
+        reader = agent.AugmentReader()
+        self.addCleanup(reader.close)
+        old = reader.pool = Mock()
+        now = [0.]
+        stalled = old.apply_async.return_value
+        stalled.ready.return_value = False
+        stalled.wait.side_effect = lambda delay: now.__setitem__(0, now[0] + delay)
+        engine = reader.match_engine("1-1", "cpu", lambda: True, 25.)
+        with patch.object(agent.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(agent.multiprocessing, "get_context") as ctx:
+            with self.assertRaises(agent.MatchFrameExpired):
+                agent.shop_visible(self.frame, engine)
+            self.assertAlmostEqual(now[0], 6.)
+            old.terminate.assert_called_once()
+            stalled.get.assert_not_called()
+            fresh = ctx.return_value.Pool.return_value.apply_async.return_value
+            fresh.ready.return_value = True
+            fresh.get.return_value = [("購買經驗值", np.zeros((4, 2)), .99),
+                                      ("重抽", np.zeros((4, 2)), .99)]
+            self.assertTrue(agent.shop_visible(self.frame, engine))
+
+    def test_match_ocr_interrupted_or_expired_never_returns_partial_hud(self):
+        reader = agent.AugmentReader()
+        with patch.object(reader, "_run", return_value=[]), \
+             patch.object(agent.time, "monotonic", return_value=10.):
+            for safe, deadline in ((lambda: False, 20.), (lambda: True, 10.)):
+                engine = reader.match_engine("1-1", "cpu", safe, deadline)
+                with self.assertRaises(agent.MatchFrameExpired):
+                    agent.read_stage_hud(self.frame, engine, 100, False)
+
+    def test_match_progress_distinguishes_stall_from_repeated_frames(self):
+        watch = agent.MatchProgress()
+        with patch("builtins.print") as output:
+            watch.observed(5, "1-1", 0., 1.)
+            watch.observed(5, "1-1", 5., 6.)
+            self.assertEqual(output.call_count, 1)
+            watch.check(19.)
+            self.assertEqual(output.call_count, 1)
+            watch.check(20.)
+            watch.check(21.)
+            self.assertEqual(output.call_count, 2)
+            self.assertIn("上次回合=1-1", output.call_args.args[0])
+            self.assertIn("位置=", output.call_args.args[0])
+            watch.begin(0, None, 22.)
+            watch.check(90.)
+            self.assertEqual(output.call_count, 2)
+            watch.observed(5, "1-2", 91., 92.)
+            self.assertEqual(output.call_count, 3)
+
     def test_invalid_augment_boxes_never_hide_valid_first_read_or_authorize_click(self):
         valid = ("有效標題", [[50, 20], [150, 20], [150, 60], [50, 60]], .98)
         cards = [(.25, .4, .9), (.50, .4, .9), (.75, .4, .9)]

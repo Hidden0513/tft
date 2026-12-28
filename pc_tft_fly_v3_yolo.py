@@ -7,6 +7,7 @@ import math
 import multiprocessing
 import random
 import re
+import sys
 import threading
 import time
 from collections import deque
@@ -1133,6 +1134,11 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=T
     hp = hp_candidates[0] if len(hp_candidates) == 1 else prev_hp
 
     return shop_names, hp, gold
+
+
+def read_stage_hud(frame, engine, hp, shop_open):
+    # 關店幀原本讀完五張卡與金幣後立即清空。只保留相同的血量辨識。
+    return parse_shop_and_hud(frame, engine, hp, None, read_shop=shop_open)
 
 
 def shop_round_box(frame, roi, stage, engine):
@@ -2481,6 +2487,50 @@ def _read_isolated_ocr(image):
     return read_ocr(_augment_cpu_engine(), image)
 
 
+def _read_match_tile(image, device):
+    return read_ocr(_client_engine(device), image)
+
+
+class MatchFrameExpired(Exception):
+    """整幀作廢，不能把中斷視為商店關閉或空格。"""
+
+
+class MatchProgress:
+    """由前景監看執行緒定位主迴圈長時間未返回的位置，不讀區域變數。"""
+    def __init__(self):
+        self.owner = threading.get_ident()
+        self.frame = None
+        self.next_report = 0.
+        self.last_stage = None
+        self.next_stage_log = 0.
+
+    def begin(self, game, stage, now):
+        self.frame = (game, stage, now) if game else None
+
+    def observed(self, game, stage, started, now):
+        # 有些操作會直接進入下一輪，無法靠迴圈尾端的 LIVE 紀錄判斷存活。
+        self.begin(game, stage, started)
+        if self.last_stage != (game, stage) or now >= self.next_stage_log:
+            self.last_stage = (game, stage)
+            self.next_stage_log = now + 30
+            print(f"[對局進度] {time.strftime('%H:%M:%S')} 第{game}場 回合={stage} "
+                  f"取幀至辨識={now-started:.2f}s", flush=True)
+
+    def check(self, now):
+        frame = self.frame
+        if frame is None or now - frame[2] < 15 or now < self.next_report:
+            return
+        self.next_report = now + 30
+        current = sys._current_frames().get(self.owner)
+        trace = []
+        while current is not None and len(trace) < 6:
+            trace.append(f"{current.f_code.co_name}@{current.f_lineno}")
+            current = current.f_back
+        game, stage, start = frame
+        print(f"[對局停滯] {time.strftime('%H:%M:%S')} 第{game}場 上次回合={stage} "
+              f"單輪耗時={now-start:.1f}s 位置={' ← '.join(trace)}", flush=True)
+
+
 class AugmentReader:
     """同時只補讀一格。原生 OCR 或字形比對卡住時，整個子程序連同待回傳的資料一起丟棄。"""
 
@@ -2495,6 +2545,17 @@ class AugmentReader:
     def read(self, crop, rows, known, original, label, safe, deadline):
         return self._run(_read_isolated_card, (crop, rows, known, original, label),
                          label, safe, deadline, 8.)
+
+    def match_engine(self, stage, device, safe, deadline):
+        """沿用回合辨識子程序，只傳送裁切。保留 RapidOCR 的文字框與分數。"""
+        def engine(tile):
+            label = f"{stage} 對局OCR {tile.shape[1]}x{tile.shape[0]}"
+            rows = self._run(_read_match_tile, (tile, device), label, safe, deadline, 6.)
+            if rows is None or time.monotonic() >= deadline or not safe():
+                print(f"[對局恢復] {time.strftime('%H:%M:%S')} {label} 中止，整幀作廢", flush=True)
+                raise MatchFrameExpired
+            return [(box, text, score) for text, box, score in rows], None
+        return engine
 
     def verify(self, before, card, band, stage, capture, safe, deadline, **kwargs):
         # 覆核所需的標題、回合、商店 OCR 都必須可中斷。逾時不能當作空字串再重試。
@@ -2555,7 +2616,7 @@ class AugmentReader:
                 job.wait(min(.05, remaining))
         except Exception as exc:
             reason = f"補讀程序異常 {type(exc).__name__}: {exc}"
-        tag = "續排恢復" if fn is _isolated_client_scan else "海克斯"
+        tag = "對局恢復" if fn is _read_match_tile else "續排恢復" if fn is _isolated_client_scan else "海克斯"
         print(f"[{tag}] {label} {reason} 耗時={time.monotonic()-start:.2f}s，丟棄整組並重新觀察",
               flush=True)
         self.close()
@@ -3016,11 +3077,14 @@ def main():
     interrupted = threading.Event()
     lost_at = 0.
     quit_requested = threading.Event()
+    progress = MatchProgress()
 
     def watch_session():
         nonlocal lost_at
         # 前景暫失時中斷本幀；F6/F9 或超過三秒時不再恢復。
         while not quit_requested.wait(.04):
+            if session:
+                progress.check(time.monotonic())
             if dashboard_stop_requested() or user32.GetAsyncKeyState(VK_F9) & 0x8000:
                 stopped.set()
                 quit_requested.set()
@@ -3073,6 +3137,9 @@ def main():
 
         while True:
             t0 = time.time()
+            if session:
+                progress.begin(session.games if session.state == "match" else 0,
+                               previous_stage, time.monotonic())
             previous_augment, augment_retry = augment_retry, None
 
             # 快捷鍵偵測
@@ -3302,7 +3369,9 @@ def main():
                             meta_guard.reset_match()
                             anvil_pending = False
                             learner.begin(session.games, stage, resumed=mid_attach)
-                            print(f"[一般連戰] 第 {session.games} 場開始，回合 {stage}{'（中途自動接管）' if mid_attach else ''}")
+                            print(f"[一般連戰] 第 {session.games} 場開始，回合 {stage}{'（中途自動接管）' if mid_attach else ''} "
+                                  f"時間={time.strftime('%H:%M:%S')}", flush=True)
+                        progress.observed(session.games, stage, observed_at, time.monotonic())
                     if previous_stage and stage < previous_stage:
                         if session:
                             time.sleep(.2)
@@ -3327,23 +3396,28 @@ def main():
                         resumed_stage = None
                     last_hud = time.monotonic()
                     previous_stage = stage
+                    frame_engine = (augment_reader.match_engine(stage, args.device, scan_safe, last_hud + 25.)
+                                    if session else ocr_engine)
                     # 獎勵提示可能蓋在商店或棋盤上，先核對，不能讓後續操作穿透提示。
-                    if playing and stage != resumed_stage and not anvil_pending:
-                        def reward_safe():
-                            return (time.monotonic() < min(stop_at, observed_at + 25)
-                                    and not stopped.is_set() and not interrupted.is_set()
-                                    and not quit_requested.is_set() and hwnd == args.play_match
-                                    and client_bounds(hwnd) == region)
+                    try:
+                        if playing and stage != resumed_stage and not anvil_pending:
+                            def reward_safe():
+                                return (time.monotonic() < min(stop_at, observed_at + 25)
+                                        and not stopped.is_set() and not interrupted.is_set()
+                                        and not quit_requested.is_set() and hwnd == args.play_match
+                                        and client_bounds(hwnd) == region)
 
-                        if handle_true_damage(
-                                frame, stage, ocr_engine, used,
-                                lambda: fly_reward_label(pop.active_fly, last_pn, hp, gold, stage),
-                                lambda: cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR),
-                                lambda x, y: move_and_click(mon_left+x, mon_top+y, guard=reward_safe),
-                                reward_safe):
-                            time.sleep(.15)
-                            continue
-                    shop_open = shop_visible(frame, ocr_engine)
+                            if handle_true_damage(
+                                    frame, stage, frame_engine, used,
+                                    lambda: fly_reward_label(pop.active_fly, last_pn, hp, gold, stage),
+                                    lambda: cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR),
+                                    lambda x, y: move_and_click(mon_left+x, mon_top+y, guard=reward_safe),
+                                    reward_safe):
+                                time.sleep(.15)
+                                continue
+                        shop_open = shop_visible(frame, frame_engine)
+                    except MatchFrameExpired:
+                        continue
                     if (playing and stage!=resumed_stage and stage[0] != "1" and stage.endswith("-4")
                             and not shop_open and not anvil_pending and carousel_visible(frame)):
                         if "PICK_DONE" in used:
@@ -4203,12 +4277,13 @@ def main():
             previous_hp = hp
             refresh_shop = bool(stage) or step_count % 2 == 0 or pending_guide_buy is not None
             if refresh_shop:
-                # 選卡時商店被遮住，保留血量讀取，省去五格商店和金幣的無效 OCR。
-                augment_screen = (playing and stage and not shop_open and
-                                  (stage in ("2-1", "3-2", "4-2") or dets["augment_card"]))
-                shop_names, hp, gold = parse_shop_and_hud(
-                    frame, ocr_engine, hp, None if stage else gold, read_shop=not augment_screen,
-                )
+                if stage:
+                    try:
+                        shop_names, hp, gold = read_stage_hud(frame, frame_engine, hp, shop_open)
+                    except MatchFrameExpired:
+                        continue
+                else:
+                    shop_names, hp, gold = parse_shop_and_hud(frame, ocr_engine, hp, gold)
             if stage:
                 if shop_open and playing:
                     dets["augment_card"] = []
@@ -4965,6 +5040,8 @@ def main():
             print(
                 f"[{mode_tag}{q_tag}][G{pop.gen} F#{pop.current_idx + 1}] "
                 f"動作:{act_label:<9} | 金幣:{str(gold) if gold is not None else '?'} | {route_tag} | YOLO:{det_summary}"
+                + (f" | 時間={time.strftime('%H:%M:%S')} 單輪={time.time()-t0:.2f}s" if session else ""),
+                flush=bool(session),
             )
 
             step_count += 1
