@@ -178,6 +178,11 @@ def read_balance(frame,engine):
 
 
 def shop_visible(frame, engine, *, native=False):
+    # 低解析度的「購買經驗值」容易缺字。先沿用棋盤的取樣網格，
+    # 兩個按鈕仍須在同一次 OCR 完整命中，原尺寸重讀保持獨立。
+    if not native and frame.shape[1] < 1920 and frame.size:
+        from tft_board import canonical
+        frame = canonical(frame)
     h, w = frame.shape[:2]
     area = frame[int(.805*h):, int(.145*w):int(.25*w)]
     if not area.size:
@@ -429,6 +434,21 @@ def _isolated_client_scan(frame, queue_mode, after_result, probe, device, replay
     return classify_client(frame, _client_engine(device), queue_mode, after_result, probe)
 
 
+def _press_and_release(down, up, hold, label):
+    """按下只送一次。若系統拒收放開事件，僅補送放開，避免按鍵持續觸發。"""
+    if user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(INPUT)) != 1:
+        print(f"[輸入] {label} 未按下")
+        return False
+    try:
+        time.sleep(hold)
+    finally:
+        released = user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT)) == 1
+        if not released:
+            released = user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT)) == 1
+            print(f"[輸入] {label} 放開事件補送成功={released}")
+    return released
+
+
 def tap_key(key_name: str, hold: float = 0.05):
     vk = VK_MAP.get(key_name.lower())
     if vk is None:
@@ -437,11 +457,7 @@ def tap_key(key_name: str, hold: float = 0.05):
     extra = ctypes.pointer(ctypes.c_ulong(0))
     down = INPUT(INPUT_KEYBOARD, INPUT_UNION(ki=KEYBDINPUT(0, scan, KEYEVENTF_SCANCODE, 0, extra)))
     up = INPUT(INPUT_KEYBOARD, INPUT_UNION(ki=KEYBDINPUT(0, scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP, 0, extra)))
-    if user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(INPUT))!=1:
-        print(f"[輸入] 按鍵 {key_name} 未送出")
-        return False
-    time.sleep(hold)
-    return user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT))==1
+    return _press_and_release(down, up, hold, f"按鍵 {key_name}")
 
 
 def move_and_click(x: int, y: int, right: bool = False, guard=lambda: True):
@@ -453,12 +469,10 @@ def move_and_click(x: int, y: int, right: bool = False, guard=lambda: True):
     if not guard() or not user32.GetCursorPos(ctypes.byref(cursor)) or (cursor.x,cursor.y)!=(int(x),int(y)):
         return False
     flags = (MOUSEEVENTF_RIGHTDOWN,MOUSEEVENTF_RIGHTUP) if right else (MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_LEFTUP)
-    for flag in flags:
-        event = INPUT(0,INPUT_UNION(mi=MOUSEINPUT(dwFlags=flag)))
-        if user32.SendInput(1,ctypes.byref(event),ctypes.sizeof(INPUT))!=1:
-            print(f"[輸入] 滑鼠事件失敗 flag={flag} 錯誤={ctypes.windll.kernel32.GetLastError()}")
-            return False
-        time.sleep(.10)
+    down, up = (INPUT(0,INPUT_UNION(mi=MOUSEINPUT(dwFlags=flag))) for flag in flags)
+    if not _press_and_release(down, up, .10, "滑鼠右鍵" if right else "滑鼠左鍵"):
+        return False
+    time.sleep(.10)
     return True
 
 
@@ -658,6 +672,16 @@ def orb_crossings(frame, crossing, previous=()):
     return plan
 
 
+def can_collect_loot(frame, stage, home, board_plan):
+    # 切到他人棋盤或選秀也會顯示藍色回場按鈕。野怪回合只豁免候補血條。
+    if not stage or frame is None or carousel_visible(frame):
+        return False
+    if stage.startswith("1-") or stage.endswith("-7"):
+        return True
+    from tft_board import roster, preparation
+    return home and preparation(frame) and not board_plan.collapsed(roster(frame)[1])
+
+
 def loot_target_present(ball, candidates, near, orb_min_sim, route=()):
     if orb_min_sim is None:  # 金幣
         return any(near(ball, p) for p in candidates)
@@ -679,6 +703,7 @@ def follow_loot_route(route, kind, ball, stage, *, current, safe, can_collect, d
             time.sleep(.85)
         if not safe():
             break
+        sampled_at = time.monotonic()
         fresh = current()
         if not can_collect(fresh):
             break
@@ -686,9 +711,29 @@ def follow_loot_route(route, kind, ball, stage, *, current, safe, can_collect, d
             if kind == "晶球":
                 print(f"[晶球覆核] {stage} 第{i+1}點原球無法定位，停止路徑")
             break
-        if kind == "晶球":
-            if orb_point_blocked(fresh, point) or match_stage(fresh, engine) != stage:
-                print(f"[晶球覆核] {stage} 第{i+1}點受阻或回合不符，停止路徑")
+        if kind == "晶球" or engine is not None:
+            try:
+                observed = match_stage(fresh, engine)
+            except MatchFrameExpired:
+                print(f"[{kind}覆核] {stage} 第{i+1}點回合辨識中止")
+                break
+            if observed != stage or (kind == "晶球" and orb_point_blocked(fresh, point)):
+                print(f"[{kind}覆核] {stage} 第{i+1}點受阻或回合不符，停止路徑")
+                break
+        # OCR 或偵測拖慢時重新取樣。舊回合列逐像素未變才可沿用剛讀到的回合。
+        if time.monotonic() - sampled_at > .35:
+            if not safe():
+                break
+            sampled_at = time.monotonic()
+            latest = current()
+            h, w = fresh.shape[:2]
+            strip = np.s_[:int(.043*h), int(.39*w):int(.465*w)]
+            if (latest is None or latest.shape != fresh.shape or not can_collect(latest)
+                    or not np.array_equal(latest[strip], fresh[strip])
+                    or not loot_target_present(ball, detect(latest), near, orb_min_sim, route)
+                    or (kind == "晶球" and orb_point_blocked(latest, point))
+                    or time.monotonic() - sampled_at > .35):
+                print(f"[{kind}覆核] {stage} 第{i+1}點畫面過期，末幀未確認")
                 break
         if not safe() or not move_and_click(*screen(*point), right=True, guard=safe):
             break
@@ -1529,6 +1574,7 @@ def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_
     """只觀察一次點擊的結果。回傳成功與否、確認幀、餘額及逐幀原因。中斷時結果為 None。"""
     if not stage or gold is None or not 0 <= slot < 5:
         return None, None, None, "缺少原始回合、金幣或格位"
+    digits = getattr(engine, "digit_reader", engine)
     h, w = before.shape[:2]
     left = .250 + .105 * slot
     title = np.s_[int(.958*h):int(.999*h), int(left*w):int((left+.082)*w)]
@@ -1573,7 +1619,7 @@ def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_
         frame = capture()
         if frame is None or frame.shape != before.shape or not guard():
             return stopped_at("擷取畫面")
-        observed = stage if identical(round_roi) else match_stage(frame, engine)
+        observed = stage if identical(round_roi) else match_stage(frame, digits)
         if not observed and guard() and shop_round_box(frame, round_roi, stage, engine) is not None:
             observed = stage
         if not guard():
@@ -1596,16 +1642,16 @@ def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_
         other_changes = sum(replaced(frame, i) for i in range(5) if i != slot)
         if other_changes >= 2:
             return None, None, None, "其他多格卡圖變動"
-        balance = read_balance(frame, engine)
+        balance = read_balance(frame, digits)
         if not guard():
             return stopped_at("讀取金幣")
         if balance is None:
             trace.append("金幣未讀到")
-        elif balance == gold:
-            trace.append(f"未扣金({balance})")
         elif not replaced(frame, slot):
-            trace.append(f"原卡圖仍在({balance})")
+            trace.append(f"未扣金({balance})" if balance == gold else f"原卡圖仍在({balance})")
         else:
+            if balance == gold:
+                trace.append(f"未扣金({balance})")
             sc = _ocr_scale(w)
             tile = cv2.resize(frame[title], None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
             text = normalize(extract_ocr_text(engine, tile))
@@ -1617,7 +1663,7 @@ def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_
                 # 可能在入帳時買棋。只有原格消失、其餘格不變、候補持續新增同一格
                 # 才可取代淨扣金證據，不能拿鄰格的同名棋當作原格。
                 added = None
-                if balance > gold:
+                if balance >= gold:
                     if initial_bench is None:
                         initial_bench = bench_slots(before)
                     bench = bench_slots(frame)
@@ -1627,7 +1673,8 @@ def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_
                             and initial_bench < bench and len(bench) == len(initial_bench)+1
                             and cv2.cvtColor(frame[title], cv2.COLOR_BGR2GRAY).max() < 140):
                         added = next(iter(bench - initial_bench))
-                    trace.append(f"淨增金原格空({balance})候補新增={added}")
+                    net = "淨增金" if balance > gold else "金幣不變"
+                    trace.append(f"{net}原格空({balance})候補新增={added}")
                 else:
                     trace.append(f"原格空({balance})")
                 card = portrait(frame, slot)
@@ -1777,6 +1824,31 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
     return reason
 
 
+def send_level_keys(before, stage, count, capture, guard, engine):
+    """首鍵已通過升等覆核。後續每一鍵都要確認本回合與商店仍在。"""
+    sent = 0
+    checked = before
+    for _ in range(count):
+        if sent:
+            time.sleep(.18)
+            if not guard():
+                break
+            sample = capture()
+            try:
+                if not board_hud_matches(checked, sample, stage, engine):
+                    print(f"[升等連發] {stage} 已送={sent} 回合或商店已變，停止")
+                    break
+            except MatchFrameExpired:
+                print(f"[升等連發] {stage} 已送={sent} 覆核中止")
+                break
+            checked = sample
+        if not guard() or not tap_key("f"):
+            print(f"[輸入] {stage} F_LEVEL 連發中止，已送={sent}")
+            break
+        sent += 1
+    return sent
+
+
 def level_progress(frame, engine):
     from tft_board import canonical, read_level_xp
     return read_level_xp(canonical(frame), engine)
@@ -1814,6 +1886,8 @@ def verify_level_result(before, stage, gold, sent, engine, capture, guard, progr
     """唯讀覆核。連續兩幀同回合、商店與餘額一致，非標準扣金另核對經驗或標價。"""
     if not stage or gold is None or sent <= 0:
         return None, 0, None, "缺少原始回合、金幣或送出次數"
+    digits = getattr(engine, "digit_reader", engine)
+    xp_reader = getattr(engine, "xp_reader", engine)
     previous = balance = None
     native = False
     h, w = before.shape[:2]
@@ -1835,7 +1909,7 @@ def verify_level_result(before, stage, gold, sent, engine, capture, guard, progr
         frame = capture()
         if frame is None or frame.shape != before.shape or not guard():
             return None, 0, None, "視窗、控制狀態或期限已變"
-        observed = stage if identical_hud(frame, round_roi) else match_stage(frame, engine)
+        observed = stage if identical_hud(frame, round_roi) else match_stage(frame, digits)
         if observed and observed != stage:
             return None, 0, None, "回合已變"
         if not observed and level_text_box(frame, round_roi, stage, engine, native=True) is not None:
@@ -1847,7 +1921,7 @@ def verify_level_result(before, stage, gold, sent, engine, capture, guard, progr
             reason = "回合或商店未確認"
             continue
         checked = frame
-        balance = read_balance(frame, engine)
+        balance = read_balance(frame, digits)
         if balance is None or previous != balance:
             previous = balance
             reason = "餘額未穩定"
@@ -1857,8 +1931,8 @@ def verify_level_result(before, stage, gold, sent, engine, capture, guard, progr
             reason = "未扣金" if debit == 0 else "金幣增加"
             continue
         if progress is None:
-            progress = level_progress(before, engine)
-        gain = level_xp_delta(progress, level_progress(frame, engine))
+            progress = level_progress(before, xp_reader)
+        gain = level_xp_delta(progress, level_progress(frame, xp_reader))
         count = 0
         if gain is not None:
             # 例如連按四次扣十二金，不能直接除以四記為三次。
@@ -2854,15 +2928,20 @@ class AugmentReader:
     def economy_engine(self, stage, action, safe, deadline, *, level_strip=False):
         """共用常駐 CPU OCR。整組最多八秒，單張最多四秒，逾時不能解釋為空格。"""
         expires = min(deadline, time.monotonic() + 8.)
-        def engine(tile):
+        def engine(tile, *, digits=False, xp=False):
             label = f"{stage} {action} 經濟OCR {tile.shape[1]}x{tile.shape[0]}"
-            fn = _read_level_tile if level_strip else _read_isolated_ocr
-            rows = self._run(fn, (tile,), label, safe, expires,
+            fn = _read_level_tile if level_strip or xp else _read_isolated_ocr
+            args = (tile, True) if digits else (tile,)
+            rows = self._run(fn, args, label, safe, expires,
                              7. if self.pool is None else 4.)
             if rows is None or time.monotonic() >= expires or not safe():
                 print(f"[經濟覆核] {label} 逾時或控制中斷，丟棄本次結果")
                 raise MatchFrameExpired
             return [(box, text, score) for text, box, score in rows], None
+        if not level_strip:
+            # 只縮短送出後回合、金幣與經驗小框的處理。不縮牌名或按鈕，仍共用同一時限。
+            engine.digit_reader = lambda tile: engine(tile, digits=True)
+            engine.xp_reader = lambda tile: engine(tile, xp=True)
         return engine
 
     def verify(self, before, card, band, stage, capture, safe, deadline, **kwargs):
@@ -4192,11 +4271,8 @@ def main():
                                         if safe():
                                             user32.SetCursorPos(*screen(955, 235))
                                         continue
-                        # 野怪回合（1-x 與 x-7）必為己方場地，無需強制要求備戰席有棋才撿錢／晶球。
                         def can_collect(img):
-                            if stage.startswith("1-") or stage.endswith("-7"):
-                                return True
-                            return home and preparation(img) and not board_plan.collapsed(roster(img)[1])
+                            return can_collect_loot(img, stage, home, board_plan)
                         loot = []
                         transferring = board_plan.recovery or (recycle and recycle.state not in ("search","stop","done"))
                         # A successful input restarts the loop. In a busy loot scene
@@ -4256,13 +4332,17 @@ def main():
                                 route = crossing(fresh,ball) if retry else ((x,y),)
                             if not route:
                                 continue
-                            before_gold = read_balance(original,ocr_engine) if kind=="金幣" and shop_open else None
+                            loot_reader = augment_reader.board_engine(stage, "cpu", safe, min(stop_at, last_hud+25))
+                            try:
+                                before_gold = read_balance(original,loot_reader) if kind=="金幣" and shop_open else None
+                            except MatchFrameExpired:
+                                break
                             indicate("LOOT_ORB", "拾取"+kind)
                             if not safe():
                                 break
                             moved = follow_loot_route(
                                 route, kind, ball, stage, current=current, safe=safe, can_collect=can_collect,
-                                detect=detect, near=near, screen=screen, engine=ocr_engine,
+                                detect=detect, near=near, screen=screen, engine=loot_reader.stage_reader,
                                 orb_min_sim=orb_min_sim)
                             if not moved:
                                 break
@@ -4272,22 +4352,32 @@ def main():
                             print(f"[{kind}] {stage} 嘗試 ({x},{y}) 相似度={ball[2]:.2f}")
                             used.append("LOOT_ORB")
                             orb_confirmed = False
+                            def same_loot_stage(img):
+                                try:
+                                    return safe() and match_stage(img, loot_reader.stage_reader) == stage and safe()
+                                except MatchFrameExpired:
+                                    print(f"[{kind}覆核] {stage} 回合讀取中止，結果未確認")
+                                    return False
+
                             time.sleep(.72)
                             if safe():
                                 after = current()
                                 missing = not any(near(ball,p) for p in detect(after))
-                                if missing and can_collect(after) and match_stage(after, ocr_engine)==stage:
+                                if missing and can_collect(after) and same_loot_stage(after):
                                     time.sleep(.22)
                                     if not safe():
                                         break
                                     confirm = current()
                                     if (can_collect(confirm) and not any(near(ball,p) for p in detect(confirm))
-                                            and (kind != "晶球" or (match_stage(confirm, ocr_engine)==stage and safe()))):
+                                            and same_loot_stage(confirm)):
                                         print(f"[{kind}] {stage} ({x},{y}) 同回合連續兩幀消失")
                                         orb_confirmed = kind == "晶球"
                                         if kind=="金幣" and safe() and shop_open:
                                             ending = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
-                                            balance = read_balance(ending,ocr_engine) if match_stage(ending,ocr_engine)==stage else None
+                                            try:
+                                                balance = read_balance(ending,loot_reader) if same_loot_stage(ending) else None
+                                            except MatchFrameExpired:
+                                                balance = None
                                             gain = before_gold is not None and balance is not None and balance>before_gold
                                             print(f"[金幣] {stage} 餘額 {before_gold}→{balance} 增加確認={gain}")
                                         orb_tries[key] = 2
@@ -4429,7 +4519,7 @@ def main():
                                             continue
                                         # 只使用兩格詳情剛確認的棋身，保留原計畫供事後核對。
                                         (x, grab_y), (tx, ty) = swap_drag_points(pair[1], pair[0])
-                                    if code in ("EQUIP", "POSITION"):
+                                    if code in ("EQUIP", "POSITION", "BENCH"):
                                         check_start = time.monotonic()
                                         latest = verified_board_frame()
                                         reason = board_plan.drag_ready(plan, fresh, latest)
@@ -4446,7 +4536,8 @@ def main():
                                     used.append(code)
                                     drag_start = time.monotonic()
                                     dragged = drag_unit(*screen(x,grab_y),*screen(tx,ty),guard=safe,
-                                                        bench_retry=code in ("POSITION", "SWAP"), check_cursor=code=="EQUIP")
+                                                        bench_retry=code in ("POSITION", "SWAP"),
+                                                        check_cursor=code in ("EQUIP", "BENCH"))
                                     dropped_at = time.monotonic()
                                     if code == "EQUIP":
                                         if not dragged:
@@ -4498,7 +4589,7 @@ def main():
                                         )
                                         if ok is not True:
                                             reason = "原備戰格未移動" if ok is False else "原格與落點無法確認"
-                                            print(f"[棋盤] {stage} {label} {plan} 變化符合=False 原因={reason}")
+                                            print(f"[棋盤] {stage} {label} {plan} 變化符合={ok} 原因={reason}")
                                             continue
                                     elif code == "SWAP":
                                         def retry_swap(bench_bar, field_bar):
@@ -4900,9 +4991,11 @@ def main():
                             live_bridge.failed_shop_slots.add(slot)
                         if board_plan.capacity >= 9 or board_plan.blocked:
                             board_plan.merge_failed.add(shop_names[slot])
-                        board_plan.blocked = True
-                        board_plan.blocked_reason = f"{stage} {code} 買入驗證失敗"
-                        board_plan.free_reads = 0
+                            board_plan.blocked = True
+                            board_plan.blocked_reason = f"{stage} {code} 滿席買入驗證失敗"
+                            board_plan.free_reads = 0
+                        else:
+                            print(f"[買棋] {stage} {code} 僅暫停原格，候補={board_plan.capacity} 未滿席")
                     print(f"[驗證] {code} 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity} "
                           f"回合={stage} 目標={shop_names[slot]!r} 耗時={time.monotonic()-start:.2f}s 結果={reason}")
                     return ok
@@ -5338,17 +5431,9 @@ def main():
                                     break
                                 print(f"[指揮官][速射x{n_f}] {stage} {live_decision.summary}")
                                 emit_flylock(b_code, f"{b_label} x{n_f}", live_decision.neural_24, hp, gold, controlling=True)
-                                f_sent = 0
-                                for _fi in range(n_f):
-                                    if not buy_guard():
-                                        print(f"[輸入] {stage} F_LEVEL 連發中止，視窗、控制狀態或期限已變")
-                                        break
-                                    if not tap_key("f"):
-                                        print(f"[輸入] {stage} F_LEVEL 未完成，等待重新辨識")
-                                        break
-                                    f_sent += 1
-                                    if _fi + 1 < n_f:
-                                        time.sleep(.18)
+                                f_sent = send_level_keys(
+                                    cur_raw, stage, n_f, capture_shop, buy_guard,
+                                    augment_reader.board_engine(stage, args.device, buy_guard, buy_deadline))
                                 if f_sent <= 0:
                                     break
                                 ok_b, spent_f, bal_after = confirm_level_result(
@@ -5362,6 +5447,9 @@ def main():
                                 if not ok_b:
                                     break
                                 gold = bal_after
+                                if f_sent < n_f or spent_f < f_sent:
+                                    print(f"[升等連發] {stage} 部分送出或扣款，結束本輪重讀盤面")
+                                    break
                                 if live_bridge.think_engine.power_search and spent_f >= want_f:
                                     print(f"[戰力推演] {stage} 升等經驗已確認，先重讀上場空位與候補")
                                     break

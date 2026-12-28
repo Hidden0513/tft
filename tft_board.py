@@ -1189,7 +1189,14 @@ class BoardPlan:
         if (not bench or self.collapsed(bench) or len(bench) != len(old_bench)
                 or len(board) != len(old_board) or any(not self.same_tile(p, board) for p in old_board)):
             return "棋盤或候補變動"
-        if code == "POSITION":
+        if code == "BENCH":
+            origin = self.same_tile((sx, sy-47), bench)
+            if (not origin or abs(origin[0]-sx) > 8 or abs(origin[1]+47-sy) > 8
+                    or len(board) != key or sum(bench_slot(x) == bench_slot(sx) for x,_ in bench) != 1):
+                return "候補起點或人口已變"
+            if any(abs(x-tx) < 85 and abs(y+48-ty) < 55 for x,y in board):
+                return "上棋落點已占用"
+        elif code == "POSITION":
             source = self.same_tile((sx, sy-48), board)
             if not source or abs(source[0]-sx) > 8 or abs(source[1]+48-sy) > 8:
                 return "起點已偏移"
@@ -1433,6 +1440,17 @@ class BoardPlan:
             stable = bool(pos and previous and self.same_tile(pos, [previous[1]])
                           and same_source(source, previous[2]))
             if stable and status == previous[0] == "placed":
+                # 連拍的兩幀只驗證血條。回合與商店也要在提交記憶前重驗。
+                if current is not None:
+                    final = current()
+                    if final is None:
+                        print("[上棋覆核] 末幀回合、商店或控制未確認")
+                        return None
+                    final_state, dest, _ = observe_drop(final)
+                    if final_state != "placed" or not self.same_tile(pos, [dest]):
+                        print(f"[上棋覆核] 末幀位置變動 {pos} → {final_state} {dest}")
+                        return None
+                    pos = dest
                 return commit(pos)
             previous = (status, pos, source) if pos else None
 

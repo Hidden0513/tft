@@ -215,6 +215,14 @@ class ShopResultTests(unittest.TestCase):
         self.balance.side_effect = [52, 53, 52, 53]
         self.assertIsNot(self.verify(1, *[self.income_scene()]*4)[0], True)
 
+    def test_zero_net_cost_needs_same_new_slot_and_other_cards_intact(self):
+        self.balance.return_value = 50
+        same = self.income_scene()
+        self.assertTrue(self.verify(1,same,same)[0])
+        for frames in ([same,self.income_scene(536)]*2, [self.income_scene(other=True)]*4,
+                       [self.income_scene(None)]*4):
+            self.assertIsNone(self.verify(1,*frames)[0])
+
 
 class ShopTargetTests(unittest.TestCase):
     def setUp(self):
