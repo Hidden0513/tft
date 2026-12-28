@@ -1,0 +1,201 @@
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+import tft_equipment_learning as eq
+from tft_board import BoardPlan
+from tft_strategy import clean
+
+
+class TestEquipmentLearning(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Full-history checkouts exercise the actual pinned export, never the live student.
+        if subprocess.run(["git", "cat-file", "-e", f"{eq.REV}:models/items/rankings.json"],
+                          cwd=eq.ROOT, capture_output=True).returncode:
+            raise unittest.SkipTest("Historical export unavailable in shallow checkout")
+        with tempfile.TemporaryDirectory() as folder:
+            cls.base = eq.initialize(Path(folder) / "test.bin").original
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "test.bin"
+        self.path.write_bytes(self.base)
+        self.board = b = BoardPlan(0)
+        b.roles = {(700, 400): "伊莉絲", (850, 540): "吶兒"}
+        b.observed_stage = "2-1"
+        self.parts = [(k, (32, 277+i*53)) for i, k in enumerate([1, 2, 3, 4, 5, 6, 7, 8])]
+        b.components = lambda frame: self.parts
+        self.policy = b.equipment_learner = eq.EquipmentPolicy(self.path, np.random.default_rng(7))
+
+    def choose(self):
+        return self.board.equip(None, list(self.board.roles))
+
+    def verify_both(self):
+        b = self.board
+        first = self.choose()
+        rng = np.random.default_rng(2)
+        for i in range(2):
+            plan = self.choose()
+            self.assertEqual(plan[3][3], first[3][3])
+            self.assertEqual(plan[2], first[2])
+            before = rng.integers(0, 256, (800, 60, 3), dtype=np.uint8)
+            after = before.copy()
+            x, y = plan[1]
+            after[y-15:y+15, x-15:x+15] = 0
+            remaining = [part for part in self.parts if part[1] != plan[1]]
+            def components(frame):
+                return self.parts if frame is before else remaining
+            with patch.object(b, "components", components), patch(
+                    "tft_board.roster", return_value=(list(b.roles), [(900, 700)])):
+                self.assertTrue(b.verify_equip_frames(plan, [after, after], before=before))
+            self.parts = remaining
+            self.assertEqual(len(self.policy.confirmed), i)
+        self.assertIsNone(b.pending_pair)
+
+    def test_export_and_recipes(self):
+        b, p = self.board, self.policy
+        self.assertEqual(len(p.defaults), 88)
+        self.assertTrue(set(p.defaults) <= {v["key"] for v in b.stats.values()})
+        self.assertEqual({b.guide.items[clean(t[3])]["key"] for t in b.recipes}, set(p.items))
+        np.testing.assert_array_equal(p.state["student"].argmax(axis=1), p.state["teacher"].argmax(axis=1))
+        with self.assertRaises(ValueError):
+            eq.initial_state(b"unverified")
+        with self.assertRaises(FileExistsError):
+            eq.initialize(self.path)
+        self.assertEqual(self.path.read_bytes(), self.base)
+
+    def test_isolated_ranked_full_matches_only(self):
+        bridge = SimpleNamespace(autonomous=True, active_brain="ppo",
+                                 ppo_brain=SimpleNamespace(total_neurons=24576), ppo_learner=object())
+        self.assertIsNotNone(eq.begin_match(bridge, True, False, self.path))
+        self.assertIsNone(eq.begin_match(bridge, True, True, self.path))
+        self.assertIsNone(eq.begin_match(bridge, False, False, self.path))
+        bridge.ppo_brain.total_neurons = 8192
+        self.assertIsNone(eq.begin_match(bridge, True, False, self.path))
+        bridge.ppo_brain.total_neurons = 24576
+        bridge.autonomous = False
+        self.assertIsNone(eq.begin_match(bridge, True, False, self.path))
+        bridge.autonomous = True
+        self.path.write_bytes(self.base[:-1])
+        self.assertIsNone(eq.begin_match(bridge, True, False, self.path))
+        self.path.write_bytes(self.base)
+        with patch.object(eq, "SOURCE", "new patch"):
+            self.assertIsNone(eq.begin_match(bridge, True, False, self.path))
+
+    def test_recheck_reuses_sample_and_respects_exclusions(self):
+        b, p = self.board, self.policy
+        first = self.choose()
+        pending = p.pending
+        self.assertEqual(first, self.choose())
+        self.assertIs(pending, p.pending)
+        self.assertEqual(len(pending["sample"][3]), 28)
+        b.record_equip_failure(first[2])
+        self.assertNotEqual(first[2], self.choose()[2])
+        b.equipment_slots = {pos: 3 for pos in b.roles}
+        self.assertIsNone(self.choose())
+
+    def test_unrecognized_and_no_samples_keep_original(self):
+        b = self.board
+        for name in ("法洛士", "未知"):
+            b.roles = {(700, 400): name, (800, 540): "吶兒"}
+            with patch.object(b, "equipment_learner", None):
+                expected = self.choose()
+            self.assertEqual(self.choose(), expected)
+            self.assertIsNone(self.policy.pending)
+
+    def test_no_alternatives_no_sample(self):
+        self.parts = self.parts[:2]
+        self.assertIsNotNone(self.choose())
+        self.assertIsNone(self.policy.pending)
+        self.assertFalse(self.policy.finish(1, .1))
+        self.assertEqual(self.path.read_bytes(), self.base)
+
+    def test_same_component_needs_two_and_strict_filters_still_apply(self):
+        b = self.board
+        self.parts = [(8, (32, 277))]
+        self.assertIsNone(self.choose())
+        self.parts.append((8, (32, 330)))
+        self.assertEqual(self.choose()[3][:3], (8, 8, 2))
+        with patch.object(b.guide, "fit", return_value=0), patch.object(b.guide, "comp", "test"):
+            self.assertIsNone(b.equip(None, list(b.roles), strict=True))
+
+    def test_failed_write_preserves_both_snapshots(self):
+        self.verify_both()
+        replace = eq.os.replace
+        def disk_full(src, dst):
+            if dst == self.path:
+                raise OSError("disk full")
+            replace(src, dst)
+        with patch.object(eq.os, "replace", disk_full), self.assertRaises(OSError):
+            self.policy.finish(1, .1)
+        self.assertEqual(self.path.read_bytes(), self.base)
+        self.assertEqual(self.path.with_suffix(".prev").read_bytes(), self.base)
+        self.assertFalse(self.path.with_suffix(".lock").exists())
+
+    def test_first_only_or_identity_change_is_not_credit(self):
+        b, p = self.board, self.policy
+        first = self.choose()
+        pos = first[2][0], first[2][1]-48
+        p.confirm(b, first, pos, False)
+        self.assertFalse(p.confirmed)
+        b.roles[pos] = "卡特蓮娜"
+        _, need, _, item = first[3]
+        p.confirm(b, ("EQUIP", (32, 330), first[2], (need, None, 1, item)), pos, True)
+        self.assertFalse(p.finish(1, .2))
+        self.assertEqual(self.path.read_bytes(), self.base)
+
+    def test_clean_match_updates_once_and_preserves_previous(self):
+        p = self.policy
+        self.verify_both()
+        rows, items, _, _, pick = p.confirmed[0]
+        idx = rows[pick], items[pick]
+        self.assertTrue(p.finish(1, 0.))
+        self.assertFalse(p.finish(1, .1))
+        new = eq.EquipmentPolicy(self.path)
+        self.assertGreater(new.state["student"][idx], p.state["student"][idx])
+        self.assertTrue(np.any(new.state["context"]))
+        self.assertEqual((int(new.state["games"]), int(new.state["samples"])), (1, 1))
+        self.assertLess(new.alpha, p.alpha)
+        self.assertEqual(self.path.with_suffix(".prev").read_bytes(), self.base)
+
+    def test_bad_placement_reduces_selected_weight(self):
+        self.verify_both()
+        rows, items, _, _, pick = self.policy.confirmed[0]
+        idx = rows[pick], items[pick]
+        self.assertTrue(self.policy.finish(8, .1))
+        self.assertLess(eq.EquipmentPolicy(self.path).state["student"][idx], self.policy.state["student"][idx])
+
+    def test_dirty_or_unsettled_no_update(self):
+        self.verify_both()
+        for rank, loss in ((3, None), (0, .1), (8, float("nan"))):
+            p = eq.EquipmentPolicy(self.path)
+            p.confirmed = self.policy.confirmed
+            self.assertFalse(p.finish(rank, loss))
+            self.assertFalse(p.finish(1, .1))
+        self.assertEqual(self.path.read_bytes(), self.base)
+
+    def test_stale_update_rejected(self):
+        self.verify_both()
+        self.path.write_bytes(b"other version")
+        with self.assertRaises(RuntimeError):
+            self.policy.finish(1, .1)
+        self.assertEqual(self.path.read_bytes(), b"other version")
+        self.assertFalse(self.path.with_suffix(".lock").exists())
+
+    def test_zero_teacher_influence_after_fade(self):
+        state = dict(self.policy.state, games=eq.FADE_GAMES, samples=eq.FADE_GAMES)
+        distributions = []
+        for teacher in (state["teacher"], -state["teacher"]):
+            self.path.write_bytes(eq._encode(dict(state, teacher=teacher)))
+            p = self.board.equipment_learner = eq.EquipmentPolicy(self.path)
+            self.assertEqual(p.alpha, 0.)
+            self.choose()
+            distributions.append(p.pending["sample"][3])
+        np.testing.assert_array_equal(*distributions)

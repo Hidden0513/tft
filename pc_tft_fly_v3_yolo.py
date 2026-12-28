@@ -3333,7 +3333,12 @@ def main():
                                 if settled_fit is not None:
                                     session.after_result = True
                                     if live_bridge is not None:
-                                        live_bridge.on_match_end(end_rank)
+                                        ppo_loss = live_bridge.on_match_end(end_rank)
+                                        if board_plan.equipment_learner is not None:
+                                            try:
+                                                board_plan.equipment_learner.finish(end_rank, ppo_loss)
+                                            except Exception as exc:
+                                                print(f"[配裝學習] 略過存檔 {exc}")
                             rank_page = "TFT 戰績" if page == "TFT 積分戰績" else page
                             waiting_rank = bool(learner and learner.awaiting_rank(rank_page, time.monotonic()))
                             def menu_safe():
@@ -3406,6 +3411,9 @@ def main():
                             orb_deferred.clear()
                             if live_bridge is not None:
                                 live_bridge.reset_match()
+                            if live_bridge is not None and args.autonomous and not args.baseline:
+                                from tft_equipment_learning import begin_match
+                                board_plan.equipment_learner = begin_match(live_bridge, args.ranked, mid_attach)
                             meta_guard.reset_match()
                             anvil_pending = False
                             learner.begin(session.games, stage, resumed=mid_attach)
@@ -4000,10 +4008,14 @@ def main():
                                                         bench_retry=code == "POSITION")
                                     if code == "EQUIP":
                                         if not dragged:
+                                            if board_plan.equipment_learner is not None:
+                                                board_plan.equipment_learner.pending = None
                                             print(f"[裝備] {stage} 目標 {plan[2]} 拖曳中斷，未驗證")
                                             continue
                                         ok = board_plan.verify_equip_frames(
                                             plan, drag_frames(equipping=True), before=fresh)
+                                        if ok is not True and board_plan.equipment_learner is not None:
+                                            board_plan.equipment_learner.pending = None
                                         if ok is False:
                                             board_plan.record_equip_failure(plan[2])
                                             print(f"[裝備] {stage} 目標 {plan[2]} 組件仍在原格，加入本回合黑名單")

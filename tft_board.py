@@ -287,6 +287,7 @@ class BoardPlan:
         self.blocked = False
         self.free_reads = 0
         self.pending_pair = None
+        self.equipment_learner = None
         self.failed = {}
         self.merge_failed = set()
         self.inspected = {}
@@ -879,6 +880,8 @@ class BoardPlan:
                 if kind==need:
                     return "EQUIP",src,(pos[0],pos[1]+48),(kind,None,sum(k==kind for k,_ in parts),result)
             return
+        policy = getattr(self, "equipment_learner", None)
+        fallback, candidates = None, []
         for a,b,front,result in sorted(self.recipes,key=lambda t:(-self.guide.fit(t[3]), -(t[3] in UNIVERSAL_SLAM_ITEMS))):
             if strict:
                 comp_fit = self.guide.fit(result)
@@ -917,11 +920,24 @@ class BoardPlan:
                     if self.targets and champ not in self.targets and self.stats.get(champ, {}).get("cost", 9) <= 2:
                         return 2
                     return 1
-                x,y = max(sorted(targets),key=lambda p:(self.guide.fit(result,self.roles[p]) if p in self.roles else 0,
-                                                        role_rank(p),
-                                                        holder_rank(p),
-                                                        self.priority(self.roles.get(p))))
-                return "EQUIP",next(src for kind,src in parts if kind==first),(x,y+48),(first,second,count,result)
+                src = next(src for kind,src in parts if kind==first)
+                key = (first,second,count,result)
+                if fallback is None:
+                    x,y = max(sorted(targets),key=lambda p:(self.guide.fit(result,self.roles[p]) if p in self.roles else 0,
+                                                            role_rank(p),
+                                                            holder_rank(p),
+                                                            self.priority(self.roles.get(p))))
+                    fallback = "EQUIP",src,(x,y+48),key
+                    if policy is None:
+                        return fallback
+                candidates.extend(("EQUIP", src, (x, y+48), key) for x,y in sorted(targets))
+        if policy is not None:
+            try:
+                return policy.choose(self, parts, candidates, fallback)
+            except Exception as exc:
+                self.equipment_learner = None
+                print(f"[配裝學習] 選擇失敗，本場沿用原配裝流程 {exc}")
+        return fallback
 
     def plan(self, frame, level, used, allow_swap=False):
         board, bench = roster(frame)
@@ -1102,11 +1118,23 @@ class BoardPlan:
                 if before is not None:
                     print(f"[裝備覆核] 目標={pos} 逐幀={trace}")
                 self.itemized.add(pos)
+                completed = False
                 if need is None and self.pending_pair and confirmations >= 2:
                     expected, holder, recipe = self.pending_pair
                     if expected == kind_id and recipe == result and self.same_tile(holder, [pos]):
                         self.record_completed_item(pos, result)
+                        completed = True
                 self.pending_pair = (need, pos, result) if need else None
+                policy = getattr(self, "equipment_learner", None)
+                if policy is not None:
+                    if before is not None and confirmations >= 2:
+                        try:
+                            policy.confirm(self, plan, pos, completed)
+                        except Exception as exc:
+                            self.equipment_learner = None
+                            print(f"[配裝學習] 樣本登記失敗，本場沿用原配裝流程 {exc}")
+                    else:
+                        policy.pending = None
                 return True
         # 留足道具欄更新時間，不能在前兩幀仍未更新時就判定失敗。
         if before is not None:
