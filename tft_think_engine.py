@@ -251,6 +251,7 @@ class ThinkEngine:
         self.ppo_shared = ppo_shared
         self.device = device
         self.autonomous = bool(autonomous)
+        self.power_search = self.autonomous and getattr(ppo_brain, "total_neurons", None) == 24576
         self.comps: list[CompDef] = [] if self.autonomous else load_meta_comps(catalog, meta_path)
         self.comp_profiles: dict[str, str] = {c.name: self._infer_comp_item_profile(c) for c in self.comps}
         self.memory = WorkingMemory()
@@ -664,11 +665,16 @@ class ThinkEngine:
             best_k = None
             best_gain = -1e9
             cur_p = objective_combat_power(sim_b, cat)
+            unique_available = self.power_search and any(
+                u.name and (cat.resolve(u.name) or u.name) not in b_names
+                and used_slots + unit_slots(u, cat) <= level for u in sim_bn)
             for k, u in enumerate(sim_bn):
                 sl = unit_slots(u, cat)
                 if used_slots + sl > level:
                     continue
                 rn = (cat.resolve(u.name) or u.name) if u.name else None
+                if unique_available and (not rn or rn in b_names):
+                    continue
                 dup_pen = -4.0 if (rn and rn in b_names and u.star <= 1) else 0.0
                 rw, _ = self.unit_route_weight(rn)
                 cand_p = objective_combat_power(sim_b + [u], cat) - cur_p + 2.5 * rw + dup_pen
@@ -700,7 +706,7 @@ class ThinkEngine:
                     if rbn == rfn:
                         continue
                     others = {(cat.resolve(x.name) or x.name) for idx_x, x in enumerate(sim_b) if idx_x != j and x.name}
-                    if bu.star <= 1 and rbn in others:
+                    if (bu.star <= 1 or self.power_search) and rbn in others:
                         continue
                     rw_out, _ = self.unit_route_weight(rfn)
                     trial_b = sim_b[:j] + [bu] + sim_b[j + 1:]
@@ -785,6 +791,44 @@ class ThinkEngine:
             + xp_prog
             - congestion
         )
+
+    def _roll_power_gain(self, state, board, bench, gold_after_roll, urgency):
+        """Expected best *affordable* board improvement in five independent shop slots.
+
+        Use the same combat and economic utility as BUY. Zero is the option
+        to pass. The roll itself is already charged by the parent branch.
+        """
+        cat = self.catalog
+        initial = objective_combat_power(board, cat)
+        def score(b, bn, g):
+            return self._score_lookahead_state(b, bn, g, state.level, state.xp, state.stage, urgency)
+        base = score(board, bench, gold_after_roll)
+        outcomes = []
+        for cost, chance in enumerate(cat.odds_for(state.level), 1):
+            pool = cat.by_cost.get(cost, ())
+            if chance <= 0 or cost > gold_after_roll or not pool:
+                continue
+            for champ in pool:
+                # Start on the same observed board as the visible BUY branch.
+                # Starting after the baseline's simulated swap would grant a second free swap.
+                merged = simulate_add_unit(state.board, state.bench, UnitState(name=champ.name), state.max_bench)
+                if merged is None:
+                    continue
+                b, bn, _ = merged
+                b, bn = self._simulate_best_board_fill(b, bn, state.level)
+                if objective_combat_power(b, cat) <= initial:
+                    continue
+                gain = score(b, bn, gold_after_roll - cost) - base
+                if gain > 0:
+                    outcomes.append((gain, chance / len(pool)))
+        # Probability that no higher-valued slot occurs, minus probability
+        # that neither a higher nor this outcome occurs.
+        remaining, ev = 1., 0.
+        for gain, probability in sorted(outcomes, reverse=True):
+            after = max(0., remaining - probability)
+            ev += gain * (remaining**5 - after**5)
+            remaining = after
+        return ev
 
     def _roll_ev_lookahead(self, state: GameState, gold_after_roll: int, urgency: float) -> float:
         """推演按一次 D_REROLL (-2金) 後下一步買到對子升 2★ 或主線核心的期望盤面增益。"""
@@ -887,6 +931,7 @@ class ThinkEngine:
         base_score = self._score_lookahead_state(
             sim_b0, sim_bn0, gold, state.level, state.xp, state.stage, urgency
         )
+        base_power = objective_combat_power(sim_b0, cat)
         ppo_prior_w = 0.42 * (1.0 - 0.50 * urgency)
 
         ideal_lv_now = target_tempo_level(state.stage)
@@ -897,6 +942,10 @@ class ThinkEngine:
             hoard_pen += 4.2
         if urgency >= 0.65 and gold >= 20:
             hoard_pen += 3.5 * urgency
+        if self.power_search:
+            # The new branches already price the resulting board and cash.
+            # Don't count a generic spending bonus as a guaranteed combat gain.
+            hoard_pen = 0.
 
         candidates: list[PlanRecommendation] = [
             PlanRecommendation(
@@ -989,8 +1038,10 @@ class ThinkEngine:
             bench_crowded = len(state.bench) >= state.max_bench - 1
 
             # 第 2 步前瞻：滿席賣掉爛牌後能否立刻買進商店核心／對子
+            sale_board, sale_bench = (self._simulate_best_board_fill(state.board, trimmed_bench, state.level)
+                                      if self.power_search else (sim_b0, trimmed_bench))
             best_after_sell_sc = self._score_lookahead_state(
-                sim_b0, trimmed_bench, g_after_sell, state.level, state.xp, state.stage, urgency
+                sale_board, sale_bench, g_after_sell, state.level, state.xp, state.stage, urgency
             )
             sell_reason = f"清倉低分牌 {val_info.name}({'湊整十利息' if bumps_interest else '騰出備戰空間'})"
             if len(state.bench) >= state.max_bench:
@@ -1019,7 +1070,7 @@ class ThinkEngine:
                         act_code="SELL",
                         ppo_action=a_sell,
                         beam_score=best_after_sell_sc + clear_bonus + 0.25 * max(-4.0, float(log_probs[a_sell])),
-                        expected_power=objective_combat_power(sim_b0, cat),
+                        expected_power=objective_combat_power(sale_board, cat),
                         expected_gold=g_after_sell,
                         sell_bench_idx=bi,
                         reason=sell_reason,
@@ -1053,28 +1104,55 @@ class ThinkEngine:
                     xp_floor = round(reserve_floor * (2.0 - 2.0 * preference) ** 2)
                 else:
                     xp_bias -= hoard_pen * (1.0 - 2.0 * preference)
-            if gold >= cost_to_lv and (gold - cost_to_lv) >= xp_floor:
+            if gold >= cost_to_lv and (self.power_search or (gold - cost_to_lv) >= xp_floor):
                 g_lv = gold - cost_to_lv
                 new_xp = max(0, state.xp + cost_to_lv - xp_need)
                 nb_lv, nbn_lv = self._simulate_best_board_fill(state.board, state.bench, state.level + 1)
                 sc_lv = self._score_lookahead_state(
                     nb_lv, nbn_lv, g_lv, state.level + 1, new_xp, state.stage, urgency
                 )
-                if state.level < ideal_lv:
+                gain = objective_combat_power(nb_lv, cat) - base_power
+                if self.power_search:
+                    # Price the actual filled board. An empty level must not win
+                    # on guide preference, tempo bonuses or spare gold alone.
+                    followup = ""
+                    if sum(unit_slots(u, cat) for u in nb_lv) < state.level + 1:
+                        # Simulate the visible shop only. A projected purchase must
+                        # never be charged to the number of XP clicks.
+                        for i, name in enumerate(state.shop[:5]):
+                            info = cat.get(name) if name and legal_mask[A_BUY+i] else None
+                            if not info or info.cost > g_lv:
+                                continue
+                            bought = simulate_add_unit(state.board, state.bench, UnitState(name=info.name), state.max_bench)
+                            if bought is None:
+                                continue
+                            filled, reserve = self._simulate_best_board_fill(*bought[:2], state.level+1)
+                            delta = objective_combat_power(filled, cat) - base_power
+                            score = self._score_lookahead_state(
+                                filled, reserve, g_lv-info.cost, state.level+1, new_xp, state.stage, urgency)
+                            if delta > 0 and score > sc_lv:
+                                sc_lv, gain = score, delta
+                                followup = " 含可負擔商店補位"
+                    prior_text = f" 補位後戰力變化={gain:+.2f}{followup}"
+                    xp_bias = 0.
+                elif state.level < ideal_lv:
                     sc_lv += 2.8 + 2.0 * urgency
                 elif gold > 54:
                     sc_lv += 1.6
                 sc_lv += xp_bias + ppo_prior_w * max(-4.0, float(log_probs[A_LEVEL]))
-                candidates.append(
-                    PlanRecommendation(
-                        act_code="F_LEVEL",
-                        ppo_action=A_LEVEL,
-                        beam_score=sc_lv,
-                        expected_power=objective_combat_power(nb_lv, cat),
-                        expected_gold=g_lv,
-                        reason=f"多步推演升 Lv{state.level + 1}(需{cost_to_lv}金, 餘{g_lv}金, Urg={urgency:.2f})" + prior_text,
+                if not self.power_search or gain > 0:
+                    candidates.append(
+                        PlanRecommendation(
+                            act_code="F_LEVEL",
+                            ppo_action=A_LEVEL,
+                            beam_score=sc_lv,
+                            expected_power=base_power + gain,
+                            expected_gold=g_lv,
+                            reason=f"多步推演升 Lv{state.level + 1}(需{cost_to_lv}金, 餘{g_lv}金, Urg={urgency:.2f})" + prior_text,
+                        )
                     )
-                )
+                else:
+                    self.economy_trace += " 升等未增加可上陣戰力"
             elif (
                 (gold - 4) >= max(reserve_floor, 50)
                 or (state.level < ideal_lv and (gold - 4) >= reserve_floor and gold >= 20)
@@ -1090,6 +1168,11 @@ class ThinkEngine:
                     base_score + 2.8 + excess_boost + tempo_boost + 2.4 * urgency + xp_bias
                     + ppo_prior_w * max(-4.0, float(log_probs[A_LEVEL]))
                 )
+                if self.power_search:
+                    sc_step = self._score_lookahead_state(
+                        sim_b0, sim_bn0, g_step, state.level, state.xp+4, state.stage, urgency
+                    ) - hoard_pen + ppo_prior_w * max(-4., float(log_probs[A_LEVEL]))
+                    prior_text = " 未增加人口"
                 candidates.append(
                     PlanRecommendation(
                         act_code="F_LEVEL",
@@ -1110,10 +1193,17 @@ class ThinkEngine:
             )
             roll_trace = ("滿席條件未過" if can_tempo_roll else
                           "低於保留金" if g_roll < reserve_floor else "等級或急迫度條件未過")
-            if can_tempo_roll and (len(state.bench) < state.max_bench or gold >= 58 or urgency >= 0.65):
-                roll_trace = "已評分"
-                roll_gain = self._roll_ev_lookahead(state, g_roll, urgency)
-                at_target_bonus = 3.2 if (state.level >= ideal_lv and state.level >= 7) else 0.0
+            if self.power_search:
+                roll_gain = self._roll_power_gain(state, sim_b0, sim_bn0, g_roll, urgency)
+                roll_trace = f"五格預期淨改善={roll_gain:.2f}"
+            if ((self.power_search and roll_gain > 0) or
+                    (not self.power_search and can_tempo_roll and
+                     (len(state.bench) < state.max_bench or gold >= 58 or urgency >= 0.65))):
+                at_target_bonus = 0.
+                if not self.power_search:
+                    roll_trace = "已評分"
+                    roll_gain = self._roll_ev_lookahead(state, g_roll, urgency)
+                    at_target_bonus = 3.2 if (state.level >= ideal_lv and state.level >= 7) else 0.0
                 sc_after_cost = self._score_lookahead_state(
                     sim_b0, sim_bn0, g_roll, state.level, state.xp, state.stage, urgency
                 )
@@ -1123,9 +1213,10 @@ class ThinkEngine:
                         act_code="D_REROLL",
                         ppo_action=A_REROLL,
                         beam_score=sc_roll,
-                        expected_power=objective_combat_power(sim_b0, cat) + 0.5 * roll_gain,
+                        expected_power=base_power if self.power_search else base_power + 0.5 * roll_gain,
                         expected_gold=g_roll,
-                        reason=f"2步推演 D牌搜二星鎖血(EV={roll_gain:+.1f}, Urg={urgency:.2f}, 餘{g_roll}金)",
+                        reason=(f"刷新後可負擔補強(EV={roll_gain:+.1f}, 餘{g_roll}金)" if self.power_search else
+                                f"2步推演 D牌搜二星鎖血(EV={roll_gain:+.1f}, Urg={urgency:.2f}, 餘{g_roll}金)"),
                     )
                 )
 

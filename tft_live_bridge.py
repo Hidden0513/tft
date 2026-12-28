@@ -237,6 +237,13 @@ class LiveCommanderBridge:
             autonomous=self.autonomous,
         )
         self.last_think_summary: dict = self.think_engine.build_ui_summary()
+        self.position_model = {}
+        if self.think_mode and self.think_engine.power_search:
+            try:
+                from tft_position_learning import load_positions
+                self.position_model = load_positions()
+            except (OSError, ValueError, TypeError, KeyError, np.linalg.LinAlgError) as exc:
+                print(f"[站位學習] 沿用原有站位 {exc}")
 
     def persist_ppo(self, reason: str = "實戰自主學習") -> None:
         if self.ppo_brain is None:
@@ -594,6 +601,13 @@ class LiveCommanderBridge:
         return (new_p - cur_p) + target_bonus
 
     def _compute_place_dest(self, board_plan, name: Optional[str], safe_level: int, board, front, back, front_dest):
+        if self.position_model:
+            from tft_position_learning import empty_tile, probability
+            p = probability(self.position_model, board_plan, name)
+            if p is not None:
+                dest = empty_tile(board, p >= .5)
+                if dest:
+                    return dest
         suggested = board_plan.guide.position(name, safe_level)
         ranged = board_plan.stats.get(name, {}).get("range", 1) > 2
         place_dest = front_dest
@@ -753,7 +767,7 @@ class LiveCommanderBridge:
                     resolved_n = (self.catalog.resolve(name) or name) if name else None
                     if resolved_n is None:
                         unknown_dep[A_DEPLOY + bi] = (bx, by, name, bi)
-                    elif resolved_n in board_known_names and bu.star <= 1:
+                    elif resolved_n in board_known_names and (bu.star <= 1 or self.think_engine.power_search):
                         dup_dep[A_DEPLOY + bi] = (bx, by, name, bi)
                     else:
                         unique_dep[A_DEPLOY + bi] = (bx, by, name, bi)
@@ -774,10 +788,17 @@ class LiveCommanderBridge:
                     else:
                         lp_dep = np.zeros(N_ACTIONS, dtype=np.float32)
 
+                    # Compare the actual combat delta of filling this slot, not just
+                    # the reserve value of holding a pair for a later upgrade.
+                    deploy_power = {}
+                    if self.think_engine.power_search:
+                        for ak, (_, _, _, idx) in valid_dep_slots.items():
+                            deploy_power[ak] = objective_combat_power(state.board + (state.bench[idx],), self.catalog)
                     best_a = max(
                         valid_dep_slots.keys(),
                         key=lambda ak: (
                             (bench_vals[valid_dep_slots[ak][3]].score if valid_dep_slots[ak][3] < len(bench_vals) else 0.0)
+                            + deploy_power.get(ak, 0.)
                             + 0.45 * max(-3.0, float(lp_dep[ak]))
                         ),
                     )
@@ -790,11 +811,16 @@ class LiveCommanderBridge:
                             self._record_ppo_action(stage, len(used), obs_np, dep_mask, best_a, logits_1d, val_s)
                         return "BENCH", (bx, by + 47), place_dest, len(board)
 
-            # 2. 前排近戰補位（POSITION）
+            # 2. Both directions use the same verified empty-tile drag path.
+            if self.position_model:
+                from tft_position_learning import correction
+                move = correction(self.position_model, board_plan, board, used)
+                if move:
+                    return move
             melee_back = [
                 p for p in back if board_plan.stats.get(board_plan.roles.get(p), {}).get("range", 4) <= 2
             ]
-            if len(front) < min(3, safe_level // 2) and melee_back and front_dest and used.count("POSITION") < 2:
+            if not self.position_model and len(front) < min(3, safe_level // 2) and melee_back and front_dest and used.count("POSITION") < 2:
                 x, y = min(melee_back, key=lambda p: abs(p[0] - 1000))
                 return "POSITION", (x, y + 48), front_dest, len(front)
 
@@ -830,7 +856,7 @@ class LiveCommanderBridge:
                             for rp, rn in board_plan.roles.items()
                             if rp != (fx, fy) and rn
                         }
-                        if bu.star <= 1 and res_bn in other_board_names:
+                        if (bu.star <= 1 or self.think_engine.power_search) and res_bn in other_board_names:
                             continue
                         if self.is_swap_on_cooldown(res_bn, res_fn, stage):
                             continue
@@ -840,7 +866,8 @@ class LiveCommanderBridge:
                             - (board_vals[fj].score if fj < len(board_vals) else 0.0)
                         )
                         combined_gain = net_gain + 0.12 * val_diff
-                        if net_gain < MIN_SWAP_HYSTERESIS:
+                        replaces_duplicate = self.think_engine.power_search and res_fn in other_board_names
+                        if net_gain < MIN_SWAP_HYSTERESIS and not (replaces_duplicate and net_gain >= 0):
                             continue
                         pair_key = (_bench_slot_index(bx), round(fx / 40), round(fy / 40))
                         if pair_key in board_plan.swap_failed:

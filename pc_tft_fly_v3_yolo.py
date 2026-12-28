@@ -3028,6 +3028,9 @@ def main():
             autonomous=bool(args.autonomous or args.baseline),
             think_mode=bool(args.think_mode),
         )
+        if args.baseline:
+            live_bridge.think_engine.power_search = False
+            live_bridge.position_model = {}
 
     meter = None
     if live_bridge is not None:
@@ -3985,6 +3988,15 @@ def main():
                                         used.append("INSPECT")
                                         inspect_slot(ux, uy + 48)
                                         continue
+                                    if (live_bridge is not None and live_bridge.position_model
+                                            and used.count("FIELD_INFO") < 1):
+                                        # Check a field identity without consuming the whole deploy window.
+                                        unknown_field = board_plan.next_board_inspection(board, stage)
+                                        if unknown_field:
+                                            ux, uy = unknown_field
+                                            used.append("FIELD_INFO")
+                                            inspect_slot(ux, uy+48, True)
+                                            continue
                                 plan = _pick_board_plan(frame)
                                 print(f"[備戰] 等級={level} 已上場={len(board)} 候補={len(bench)} 裝備={list(board_plan.items(frame))} 血條={bench}")
                                 if plan and plan[0] == "EQUIP" and board_plan.equipment_full((plan[2][0], plan[2][1] - 48)):
@@ -3997,6 +4009,14 @@ def main():
                                     if plan != _pick_board_plan(fresh) or not safe():
                                         continue
                                     code,(x,y),(tx,ty),key = plan
+                                    if code in ("POSITION","BENCH") and live_bridge is not None and live_bridge.position_model:
+                                        from tft_position_learning import probability
+                                        who = (board_plan.roles.get((x,y-48)) if code=="POSITION"
+                                               else board_plan.known.get(x))
+                                        back_p = probability(live_bridge.position_model, board_plan, who)
+                                        print(f"[站位學習] {stage} {code} 棋名={who} "
+                                              f"後排估計={round(back_p,3) if back_p is not None else '未知'} "
+                                              f"目標={(tx,ty)} 場上同名={bool(who and who in board_plan.roles.values())}")
                                     grab_y = bench_grab_y(y - 47) if code == "BENCH" else y
                                     if code == "POSITION":
                                         position_source = (x, y - 48)
@@ -4905,6 +4925,9 @@ def main():
                                 if not ok_b:
                                     break
                                 gold = bal_after
+                                if live_bridge.think_engine.power_search and spent_f >= want_f:
+                                    print(f"[戰力推演] {stage} 升等經驗已確認，先重讀上場空位與候補")
+                                    break
                                 continue
                             print(f"[指揮官][連發#{burst_idx + 1}] {stage} {live_decision.summary}")
                             emit_flylock(b_code, b_label, live_decision.neural_24, hp, gold, controlling=True)
@@ -4927,6 +4950,9 @@ def main():
                                 continue
                             if burst_buy_checked:
                                 if not confirm_purchase_result(cur_raw, b_code, .16):
+                                    break
+                                if live_bridge.think_engine.power_search and has_open_now:
+                                    print(f"[戰力推演] {stage} 空位買入，先複核上棋")
                                     break
                                 continue
                             time.sleep(.16)
