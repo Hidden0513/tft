@@ -267,6 +267,25 @@ class OfflineActionFlow(unittest.TestCase):
         evidence = self.board.memory.lookup(self.front,True,"布郎姆")
         self.assertEqual((evidence.star,evidence.gear),(1,("藍Buff",)))
 
+    def test_steel_anvil_takes_priority_but_never_sells_a_hero(self):
+        from tft_board import _STEEL_PROFILE, steel_anvil
+        self.tick = 3
+        base_frame = self.frame
+        def frame():
+            img = base_frame()
+            img[713:797,395:443] = cv2.resize(_STEEL_PROFILE,(48,84),interpolation=cv2.INTER_NEAREST)
+            return img
+        self.frame = frame
+        self.assertIsNone(steel_anvil(frame(), [(408,690)]))
+        def opened(key):
+            self.events.append((key,self.xy))
+            self.stop = True
+            return True
+        with patch.object(game,"tap_key",side_effect=opened):
+            self.run_loop()
+        self.assertEqual(self.events,[("e",(414,750))])
+        self.bridge.confirmed_sale.assert_not_called()
+
     def test_gilded_anvil_verified_before_buy_or_loot(self):
         self.tick = 3
         base_frame = self.frame

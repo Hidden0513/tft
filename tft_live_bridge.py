@@ -1425,7 +1425,10 @@ class LiveCommanderBridge:
                     m[A_SELL_BENCH + bi] = True
                     sell_meta[bi] = (bx, by, bu.name)
 
-            if gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
+            # Mirror the final input guard before scoring. A carousel overflow or
+            # unreadable level must not win the same impossible XP action every tick.
+            level_ok = level is not None and level == self.last_level and level >= len(board)
+            if level_ok and gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
                 m[A_LEVEL] = True
             if (gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND)
                     and (not search or total_buys < buy_limit)):
@@ -1463,6 +1466,7 @@ class LiveCommanderBridge:
                 f"推演席位={len(state.bench)}/{state.max_bench} 判滿={bench_full} "
                 f"買格=[{','.join(buy_trace)}] 賣出={sale_gate} 可賣={len(sell_meta)} "
                 f"候補索引=[{','.join(sale_trace)}] 刷新={roll_gate} 升等可用={bool(m[A_LEVEL])} "
+                f"等級核對={level}/{self.last_level} 上場={len(board)} 衝突={not level_ok} "
                 f"{getattr(self.think_engine, 'economy_trace', '')}"
             )
             out_neural = neural_ui if (self.active_brain == "ppo" and self.ppo_brain is not None) else fallback_neural

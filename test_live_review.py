@@ -13,6 +13,56 @@ from tft_board import BoardPlan
 
 
 class LiveReviewTests(unittest.TestCase):
+    def test_chest_relocated_in_tray_without_scanning_trait_names(self):
+        plan = BoardPlan(0)
+        luma = np.array([[80,45,55,46,112,129],[171,117,139,87,128,61],
+                         [93,182,209,232,216,134],[33,68,86,162,211,163],
+                         [46,38,44,106,82,112],[107,74,55,111,39,62]])
+        tile = np.clip(luma[:,:,None] + [-49,-4,29],0,255).astype(np.uint8)
+        image = np.zeros((1057,1920,3),np.uint8)
+        icon = game.cv2.resize(tile,(30,30),interpolation=game.cv2.INTER_NEAREST)
+        for y in (700,489):
+            image.fill(0)
+            image[y-15:y+15,17:47] = icon
+            entry = next(plan.special_candidates(image, False))
+            self.assertEqual((entry[0],entry[-1]["kind"]), (y,"chest"))
+            image[y-15:y+15,17:47] = icon[::-1]
+            self.assertFalse(plan.special_icon_at(image,y,entry[2]))
+            self.assertFalse(any(plan.special_candidates(image,False)))
+
+    def test_adaptive_chest_needs_specific_text_and_identified_recipient_with_room(self):
+        p = BoardPlan(0)
+        def label(text):
+            return p.classify_special_tooltip([(text,None,.95)])
+        info = label("裝備寶箱 賦予英雄一件最適合的道具")
+        self.assertEqual(info["kind"],"chest")
+        self.assertEqual(label("上鎖寶箱 生命值")["kind"],"unknown")
+        self.assertEqual(label("裝備寶箱 重鑄器")["kind"],"ignore")
+        self.assertEqual(label("情緒搖滾")["kind"],"unknown")
+        a,b,c = (600,430),(730,555),(850,560)
+        p.roles = {a:"蓋倫", b:"悠咪"}
+        p.equipment_slots[a] = 3
+        self.assertEqual(p.pick_special_target(info,[a,b,c]),b)
+        p.equipment_slots[b] = 2
+        p.reserve_chest_slot(b)
+        self.assertIsNone(p.pick_special_target(info,[a,b,c]))
+        self.assertEqual(p.memory.lookup(b,True,"悠咪").gear,())
+        self.assertFalse(p.adaptive_chest(np.zeros(108)))
+
+    def test_reroll_skips_unrelated_hp_strip_but_requires_changed_portraits_names_and_gold(self):
+        before = np.zeros((720,1280,3),np.uint8)
+        after = before.copy()
+        after[620:680] = 150
+        names = ["a"]*5
+        def read(engine, tile):
+            self.assertLess(tile.shape[0], 200)
+            return "18" if tile.shape[1] < 90 else "b"
+        with patch.object(game,"match_stage",return_value="2-3"), patch.object(game,"shop_visible",return_value=True), \
+             patch.object(game,"extract_ocr_text",side_effect=read):
+            self.assertEqual(game.verify_reroll_frames(before,[after,after],object(),"2-3",names,20),(True,18,5))
+            self.assertFalse(game.verify_reroll_frames(before,[after],object(),"2-3",names,20)[0])
+            self.assertFalse(game.verify_reroll_frames(before,[after,after],object(),"2-3",["b"]*5,20)[0])
+
     def test_two_stable_receipts_require_unchanged_old_units(self):
         board = [(600, 400), (800, 420)]
         bench = [(408, 690)]

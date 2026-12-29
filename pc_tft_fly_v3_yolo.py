@@ -1569,7 +1569,7 @@ def push_flylock(action_code: str, action_label: str, neural_24: list, hp, gold,
     threading.Thread(target=_send, daemon=True).start()
 
 
-def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=True):
+def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=True, read_hp=True):
     h, w = frame_bgr.shape[:2]
     shop_names = [""] * 5
 
@@ -1591,6 +1591,8 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=T
                                      crop(0.493, 0.812, 0.519, 0.851)).strip()
         gold = int(gold_text) if gold_text.isdecimal() and int(gold_text) <= 999 else prev_gold
 
+    if not read_hp:
+        return shop_names, prev_hp, gold
     # 自身血量徽章會隨排行榜位置改變，但比對手的數字更靠左、字體更大。
     hp_area = crop(0.925, 0.145, 0.954, 0.765)
     hp_candidates = []
@@ -2288,7 +2290,7 @@ def verify_reroll_frames(before, frames, engine, stage, shop_names, gold):
                       if cv2.absdiff(old, last).mean() >= 10 and cv2.absdiff(old, now).mean() >= 10
                       and cv2.absdiff(last, now).mean() < 6]
             if stable:
-                names, _, balance = parse_shop_and_hud(frame, engine, None, None)
+                names, _, balance = parse_shop_and_hud(frame, engine, None, None, read_hp=False)
                 changed = sum(bool(names[i]) and names[i] != shop_names[i] for i in stable)
                 if balance is not None and gold is not None and (
                     (balance < gold and changed >= 1) or (balance == gold and changed >= 3)
@@ -3865,6 +3867,7 @@ def main():
 
     if playing:
         from tft_board import canonical, correct_teams, BoardPlan, get_level, read_level_xp, roster, preparation, has_space, find_anvil, anvil_choice, bench_slot
+        from tft_board import steel_anvil
         from tft_orbs import OrbDetector, crossing, crossing_scene, coins
         board_plan = BoardPlan(args.play_match)
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
@@ -4610,7 +4613,7 @@ def main():
                             print(f"[選秀驗收] {draft} 新增位置={(ux,uy)} 場上={field} 棋名={name} 持裝={component} "
                                   f"目標組件={target_kind} 持裝吻合={matched} 庫存吻合={extra_item} 指定棋名未證實")
                             continue
-                        def _sell_bench_anvil(ax, ay, reason, *, gilded=False):
+                        def _sell_bench_anvil(ax, ay, reason, *, detector=None):
                             indicate("SELL", "開啟鐵砧")
                             user32.SetCursorPos(*screen(ax, ay))
                             time.sleep(.16)
@@ -4620,7 +4623,7 @@ def main():
                             last_board, last_bench = roster(last)
                             if (not last_board or not preparation(last) or board_plan.collapsed(last_bench)
                                     or any(bench_slot(x) == bench_slot(ax) for x,_ in last_bench)
-                                    or (gilded and gold_anvil(last, last_bench) != (ax,ay))):
+                                    or (detector and detector(last, last_bench) != (ax,ay))):
                                 print(f"[鐵砧] {stage} 末幀位置、血條或備戰已變，取消開啟")
                                 return False, False
                             cursor = wintypes.POINT()
@@ -4639,13 +4642,19 @@ def main():
                             return True, opened
 
                         if shop_open and stage!=resumed_stage and used.count("ANVIL") < 3 and not board_plan.collapsed(bench) and safe():
-                            special = gold_anvil(frame, bench) if home and preparation(frame) else None
+                            special = None
+                            if home and preparation(frame) and observed_bench_slots(bench) is not None:
+                                special = gold_anvil(frame, bench)
+                                detector, style = gold_anvil, "金邊"
+                                if not special:
+                                    special = steel_anvil(frame, bench)
+                                    detector, style = steel_anvil, "灰色"
                             if special and "GOLD_ANVIL_CHECK" not in used:
                                 chk = current()
-                                if (safe() and preparation(chk) and gold_anvil(chk, roster(chk)[1]) == special):
-                                    print(f"[鐵砧] {stage} 金邊鐵砧占位，英雄={len(bench)} 格位={bench_slot(special[0])+1}")
+                                if (safe() and preparation(chk) and detector(chk, roster(chk)[1]) == special):
+                                    print(f"[鐵砧] {stage} {style}鐵砧占位，英雄={len(bench)} 格位={bench_slot(special[0])+1}")
                                     used.append("GOLD_ANVIL_CHECK")
-                                    sent_a, opened_a = _sell_bench_anvil(*special, "金邊三幀確認", gilded=True)
+                                    sent_a, opened_a = _sell_bench_anvil(*special, style+"三幀確認", detector=detector)
                                     if sent_a and opened_a:
                                         anvil_pending = True
                                     # 移動游標後不能沿用舊幀買牌或再送一次 E。
@@ -5164,11 +5173,15 @@ def main():
                                                 print(f"[鐵砧] {stage} 裝備欄左鍵開啟 {sinfo['name']} y={sy}")
                                                 special_acted = True
                                                 break
-                                        if sinfo["kind"] not in ("equip", "boost"):
+                                        if sinfo["kind"] not in ("equip", "boost", "chest"):
                                             continue
+                                        chest = sinfo["kind"] == "chest"
                                         tried_targets = {t for (fy, t) in board_plan.special_failed if fy == sy}
                                         target_u = board_plan.pick_special_target(sinfo, board, exclude=tried_targets)
                                         if target_u is None:
+                                            if chest and "CHEST_WAIT" not in used:
+                                                used.append("CHEST_WAIT")
+                                                print(f"[裝備寶箱] {stage} 沒有已認名且可裝備的目標，保留原格 y={sy}")
                                             continue
                                         tx, ty = target_u
                                         before_sp = verified_board_frame()
@@ -5176,7 +5189,7 @@ def main():
                                         wearable = sinfo["kind"] == "equip"
                                         if (not reserves or board_plan.collapsed(reserves)
                                                 or board_plan.same_tile(target_u, bars) != target_u
-                                                or (wearable and board_plan.equipment_full(target_u))
+                                                or ((wearable or chest) and board_plan.equipment_full(target_u))
                                                 or not board_plan.special_icon_at(before_sp, sy, ssig) or not safe()):
                                             print(f"[特殊道具] {stage} 格y={sy} 回合、原格或目標未確認，取消拖曳")
                                             special_acted = True
@@ -5193,6 +5206,13 @@ def main():
                                         elif not ok_sp:
                                             # 來源可能已消耗。未確認前不能把同圖示立刻再拖一次。
                                             board_plan.emblem_unconfirmed.append(ssig.copy())
+                                        if chest:
+                                            if ok_sp is True:
+                                                board_plan.reserve_chest_slot(target_u)
+                                            print(f"[裝備寶箱] {stage} y={sy} 目標={board_plan.roles.get(target_u)} "
+                                                  f"原格消耗確認={ok_sp} 實際裝備名尚未確認")
+                                            special_acted = True
+                                            break
                                         kind_label = "徽章覆核" if sinfo.get("emblem") else "特殊道具"
                                         print(f"[{kind_label}] {stage} 格y={sy} {sinfo['name']} 目標={target_u} "
                                               f"穿戴確認={ok_sp} 本回合掃描={used.count('SPECIAL_SCAN')}")
@@ -5723,9 +5743,10 @@ def main():
                                         has_open_now = True
                                         print(f"[人口覆核] {stage} 藍字缺失，兩幀場上={len(cur_board)} 等級={cur_lv}")
                             in_prep_now = bool(cur_board and not board_plan.collapsed(cur_bench))
-                            if in_prep_now and len(cur_bench) == 8 and gold_anvil(canon_now, cur_bench):
+                            if (in_prep_now and len(cur_bench) == 8 and
+                                    (gold_anvil(canon_now, cur_bench) or steel_anvil(canon_now, cur_bench))):
                                 board_plan.blocked = True
-                                board_plan.blocked_reason = "8名英雄與金邊鐵砧占滿候補"
+                                board_plan.blocked_reason = "8名英雄與鐵砧占滿候補"
                             blocked_orb = orb_space.still_blocked(canon_now, cur_bench, orbs)
                             allow_sell = bool(
                                 in_prep_now

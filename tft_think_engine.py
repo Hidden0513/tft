@@ -1512,6 +1512,15 @@ class ThinkEngine:
                 )
 
         eligible = candidates
+        if self.power_search and len(state.bench) >= state.max_bench and not fills:
+            # If the board cannot accept an ordinary purchase, free a verified
+            # disposable slot before another speculative refresh. A visible
+            # merge or a real level-up can still win without a sale.
+            room = [c for c in candidates if c.act_code == "SELL" and c.expected_power >= base_power
+                    and clearance_map[c.sell_bench_idx].replaceable_junk]
+            if room and max(c.beam_score for c in room) > candidates[0].beam_score:
+                eligible = [c for c in candidates if c.act_code != "D_REROLL"]
+                self.economy_trace += " 滿席先清倉或合星，暫緩刷新"
         if fills:
             # Resolve an empty slot from the current shop before levelling
             # again or throwing the visible unit away on a speculative roll.

@@ -220,6 +220,22 @@ class FormationTests(unittest.TestCase):
         self.assertIsNone(self.board.pressure_inspection(bars,"4-1",["FULL_INSPECT"]*2))
         self.assertIsNone(self.board.pressure_inspection(bars,"4-1",["SELL_MISS"]*2))
 
+    def test_overflow_blocks_xp_before_scoring_and_recovers(self):
+        self.board.roles = {(607+i*115,441):n for i,n in enumerate(self.names(1)[:6])}
+        self.board.known = {408:self.names(2)[0]}
+        shop = [self.names(3)[0]]
+        self.assertNotEqual(self.economy(shop, gold=39, level=5).act_code, "F_LEVEL")
+        self.assertIn("升等可用=False", self.bridge.economy_trace)
+        self.assertIn("衝突=True", self.bridge.economy_trace)
+        self.economy(shop, gold=39, level=6)
+        self.assertIn("升等可用=True", self.bridge.economy_trace)
+
+    def test_full_bench_with_four_known_still_reads_one_more(self):
+        bars = [(408+121*i,690) for i in range(9)]
+        self.board.known = {x:n for (x,y),n in zip(bars,self.names(1)[:4])}
+        self.assertEqual(self.board.pressure_inspection(bars,"7-2",[]),bars[4])
+        self.assertIsNone(self.board.pressure_inspection(bars,"7-2",["FULL_INSPECT"]))
+
     def test_no_sale_of_pair_or_equipment_to_free_slot(self):
         names = self.names(1)
         self.board.roles = {(607+i*115,441):n for i,n in enumerate(names[:6])}

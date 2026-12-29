@@ -214,6 +214,40 @@ def preparation(frame):
     return bool(board) and (bool(bench) or has_space(frame))
 
 
+# Coarse BGR cell means of the grey cap, brown stand and their edges.
+# Separate from the older, wider anvil template and the gold-rimmed variant.
+_STEEL_PROFILE = np.array([
+    [[81,126,114],[140,132,132],[84,120,113],[69,130,121]],
+    [[126,140,140],[158,145,141],[97,106,114],[109,143,151]],
+    [[148,159,151],[154,141,135],[74,75,92],[88,115,139]],
+    [[121,135,139],[106,98,105],[56,56,82],[53,60,94]],
+    [[84,115,128],[47,52,84],[46,49,78],[73,92,126]],
+    [[67,92,108],[50,57,92],[51,57,89],[72,93,130]],
+    [[62,81,108],[56,66,93],[70,82,102],[73,91,132]]], dtype=np.uint8)
+
+
+def steel_anvil(frame, bench):
+    if frame.shape[:2] != (1057,1920) or not bench:
+        return
+    occupied = {bench_slot(x) for x,_ in bench}
+    if len(occupied) != len(bench) or not occupied <= set(range(9)):
+        return
+    for i in range(9):
+        if i in occupied:
+            continue
+        cx = 408 + 121*i
+        for x in (cx+11, cx+5, cx-1, cx-7, cx-13):
+            tile = frame[713:797,x-24:x+24]
+            grid = cv2.resize(tile, (4,7), interpolation=cv2.INTER_AREA)
+            error = cv2.absdiff(grid, _STEEL_PROFILE)
+            if error.mean() > 10 or error[:3].mean() > 12 or error[4:].mean() > 12:
+                continue
+            b,g,r = grid.astype(float).transpose(2,0,1)
+            if (b[1:3,1].mean() > 128 and b[1:3,1].mean()-r[1:3,1].mean() > 6
+                    and (r-b)[4:,1:3].mean() > 22 and g[1:3,1].mean()-g[4:,1:3].mean() > 60):
+                return cx+6, 750
+
+
 def find_anvil(frame):
     """辨識鐵砧（支援 anvil_sample.png 與目錄內額外 anvil_*.png 範本）。"""
     if frame.shape[:2] != (1057,1920):
@@ -569,7 +603,7 @@ class BoardPlan:
         choices = [(x, y) for x, y in bench if bench_slot(x) not in blocked]
         available = {self.known[x] for x, _ in choices
                      if self.known.get(x) and self.known[x] not in protected and self.known[x] not in self.held}
-        if len(available) >= 2:
+        if len(available) >= 2 and (len(available) >= 5 or used.count("FULL_INSPECT") >= 1):
             return None
         return self.next_inspection(choices, stage)
 
@@ -750,14 +784,28 @@ class BoardPlan:
         return any(row == y and self.same_special_icon(icon, sig)
                    for row, _, icon in self.special_item_slots(frame))
 
+    @staticmethod
+    def adaptive_chest(sig):
+        # The bright diagonal buckle distinguishes the chest from hammer and reforger icons.
+        pattern = np.array([[80,45,55,46,112,129],[171,117,139,87,128,61],
+                            [93,182,209,232,216,134],[33,68,86,162,211,163],
+                            [46,38,44,106,82,112],[107,74,55,111,39,62]], np.float32)
+        tile = sig.reshape(6,6,3).astype(np.float32)
+        error = np.abs(cv2.cvtColor(tile,cv2.COLOR_BGR2GRAY)-pattern)
+        b,g,r = tile.mean(axis=(0,1))
+        return bool(error.mean() < 11 and error.max() < 40 and 22 < r-g < 51 and 28 < g-b < 64)
+
     def special_candidates(self, frame, scan_available):
         """同批道具逐件檢查。每次只懸停一格，欄位收攏後用新畫面重新定位。"""
         slots = self.special_item_slots(frame)
         if len(slots) >= 3:
             # 保留同批額度，包含可能混在三件徽章中的拆卸器。
             self.special_scan_limit = max(self.special_scan_limit, min(4, len(slots)))
-        for y, point, sig in slots:
+        for y, point, sig in sorted(slots, key=lambda row: not self.adaptive_chest(row[2])):
             if any(self.same_special_icon(sig, old) for old in self.emblem_unconfirmed):
+                continue
+            if self.adaptive_chest(sig):
+                yield y, point, sig, {"kind":"chest", "name":"適配裝備寶箱", "role":"carry"}
                 continue
             info = self.lookup_special_cache(sig)
             if info is None:
@@ -812,6 +860,12 @@ class BoardPlan:
         compact = "".join(texts)
         if any(kw in compact for kw in ignore_kws):
             return {"kind": "ignore", "name": texts[0], "role": "none"}
+        if any(k in compact for k in ("寶箱", "道具箱", "裝備箱")):
+            if (any(k in compact for k in ("適合", "推薦", "適用", "量身", "最適"))
+                    and any(k in compact for k in ("英雄", "持有者", "攜帶者", "裝備者"))
+                    and any(k in compact for k in ("道具", "裝備"))):
+                return {"kind":"chest", "name":"適配裝備寶箱", "role":"carry"}
+            return {"kind":"unknown", "name":texts[0], "role":"none"}
 
         # 1. 優先比對攻略庫已知成裝／聖光裝／神器／紋章
         matched_item = None
@@ -886,6 +940,16 @@ class BoardPlan:
 
     def pick_special_target(self, info, board, exclude=()):
         """依道具類型與攻略契合度挑選場上最佳配戴單位。"""
+        if info.get("kind") == "chest":
+            candidates = [p for p in board if p not in exclude and self.roles.get(p)
+                          and not self._is_equip_blacklisted(p)
+                          and self.memory.lookup(p, True, self.roles[p]).slots < 3]
+            def priority(p):
+                name = self.roles[p]
+                rec = self.memory.lookup(p, True, name)
+                return (name in self.targets, rec.star or 1, self.stats.get(name,{}).get("cost",0),
+                        self.priority(name), -rec.slots)
+            return max(candidates, key=priority, default=None)
         is_equip = info.get("kind") == "equip"
         candidates = [p for p in board if p not in exclude and not (is_equip and self.equipment_full(p))]
         if not candidates:
@@ -934,6 +998,14 @@ class BoardPlan:
     def equipment_full(self, pos):
         tile = self.same_tile(pos, self.equipment_slots)
         return tile is not None and self.equipment_slots[tile] >= 3
+
+    def reserve_chest_slot(self, pos):
+        """Reserve capacity after two-frame consumption, without inventing a gear name."""
+        prior = self.same_tile(pos, self.equipment_slots)
+        known = self.memory.lookup(pos, True, self.roles.get(pos)).slots
+        used = max(known, self.equipment_slots.pop(prior, 0))
+        self.equipment_slots[pos] = min(3, used + 1)
+        self.itemized.add(pos)
 
     def record_completed_item(self, pos, name):
         """只記錄已驗證的成裝。竊賊手套會佔用全部三格。"""
