@@ -687,6 +687,15 @@ class ShopTurns:
         self.pending = False
         self.checked = False
         self.replanned = False
+        self.after_level = False
+
+    def check_deploy(self, used, visible_gap, eligible):
+        """One fresh board review before shopping, never consume a pending orb retry."""
+        if not eligible or not (self.after_level or visible_gap and "GAP_CHECK" not in used):
+            return False
+        self.after_level = False
+        used.append("GAP_CHECK")
+        return True
 
     def picked_up(self, kind="金幣", confirmed=True, attempts=1, blocked=False):
         # One extra chance for an unconfirmed crystal. Yield to the shop when
@@ -773,9 +782,15 @@ def orb_route(frame, fresh, ball, retry, crossing, *, deferred=None, alternative
     return ()
 
 
-def orb_crossings(frame, crossing, previous=()):
+def orb_crossings(frame, crossing, previous=(), *, prepare=None):
     """Prefer a different axis on retry. Never reuse a route without rechecking both frames."""
+    cached = None
+    options = {}
     def plan(fresh, probe, center):
+        nonlocal cached
+        if prepare is not None and fresh is not cached:
+            options["scene"] = prepare(fresh)
+            cached = fresh
         def accept(pair):
             return (orb_segment_reaches(pair, center)
                     and not any(orb_point_blocked(img, p) for img in (fresh, frame) for p in pair))
@@ -783,9 +798,9 @@ def orb_crossings(frame, crossing, previous=()):
         avoid = tuple(previous)
         def preferred(pair):
             return (not avoid or any(math.dist(p, q) > 30 for p, q in zip(pair, avoid))) and accept(pair)
-        route = crossing(fresh, probe, accept=preferred)
+        route = crossing(fresh, probe, accept=preferred, **options)
         if not route and len(avoid) == 2:
-            route = crossing(fresh, probe, accept=accept)
+            route = crossing(fresh, probe, accept=accept, **options)
         return route
     return plan
 
@@ -848,7 +863,52 @@ def gold_anvil(frame, bench):
             return cx, 738
 
 
-def carousel_return_frames(frame, capture, safe, roster, preparation):
+def draft_item(frame, heading, refs):
+    """Only label an unambiguous item near the tracked angle. No champion inference."""
+    from tft_board import COMPONENT_ITEMS
+    if refs is None or heading is None:
+        return None, False
+    small = cv2.resize(frame, (1280,720), interpolation=cv2.INTER_AREA)
+    kinds, nearby = [], []
+    for p in carousel_badges(small):
+        x,y = round(p[0]*1280), round(p[1]*720)-48
+        feat = cv2.resize(small[y-9:y+9,x-9:x+9], (6,6), interpolation=cv2.INTER_AREA).flatten()
+        errors = np.abs(refs-feat).mean(1)
+        idx = int(errors.argmin())
+        kind = idx if idx in COMPONENT_ITEMS and errors[idx] < 29 else None
+        kinds.append(kind)
+        if abs(delta(angle(p), heading)) < .28:
+            nearby.append(kind)
+    if len(nearby) == 1 and nearby[0] is not None:
+        return nearby[0], kinds.count(nearby[0]) == 1
+    return None, False
+
+
+def draft_new_unit(baseline, frames, same_tile):
+    """Return a single stable addition, including full-bench overflow to the field."""
+    from tft_board import bench_slot
+    if baseline is None or len(frames) != 2:
+        return
+    slots, field, _ = baseline
+    if slots is None or not field:
+        return
+    added = []
+    for board, bench, _ in frames:
+        current_slots = observed_bench_slots(bench)
+        matches = {same_tile(pos, board) for pos in field}
+        if current_slots is None or None in matches or len(matches) != len(field):
+            return
+        if len(board) == len(field) and slots < current_slots and len(current_slots) == len(slots)+1:
+            added.append((False, next(p for p in bench if bench_slot(p[0]) not in slots)))
+        elif len(board) == len(field)+1 and slots == current_slots:
+            added.append((True, next(p for p in board if p not in matches)))
+        else:
+            return
+    if added[0][0] == added[1][0] and same_tile(added[0][1], [added[1][1]]) is not None:
+        return added[1]
+
+
+def carousel_return_frames(frame, capture, safe, roster, preparation, *, observations=None):
     """回場黑幕或棋子尚未載入時，限時等兩幀場上與候補一致，期間不送出輸入。"""
     last = None
     for i in range(6):
@@ -864,6 +924,9 @@ def carousel_return_frames(frame, capture, safe, roster, preparation):
         if not units or slots is None or not preparation(frame):
             last = None
             continue
+        if observations is not None:
+            observations.append((units, bars, frame))
+            del observations[:-2]
         if last == (slots, len(units)):
             return last[0], slots, len(units)
         last = slots, len(units)
@@ -3802,7 +3865,7 @@ def main():
 
     if playing:
         from tft_board import canonical, correct_teams, BoardPlan, get_level, read_level_xp, roster, preparation, has_space, find_anvil, anvil_choice, bench_slot
-        from tft_orbs import OrbDetector, crossing, coins
+        from tft_orbs import OrbDetector, crossing, crossing_scene, coins
         board_plan = BoardPlan(args.play_match)
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
         orb_tries = {}
@@ -4157,6 +4220,7 @@ def main():
                         if pending_carousel is None or pending_carousel[0] != stage:
                             baseline = prior_bench[1] if prior_bench and prior_bench[0] == stage[:-1]+"3" else None
                             pending_carousel = stage, baseline
+                            tracked_item = (None, False)
                         waiting = carousel_wait(used)
                         if waiting:
                             emit_flylock("WAIT", stage + " " + waiting,
@@ -4249,6 +4313,7 @@ def main():
                                 and carousel_contact is None and carousel_safe()):
                             target, heading = pick
                             px, py = int(target[0]*scr_w), int(target[1]*scr_h)
+                            draft_age = time.monotonic() - second
                             last_frame = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
                             def click_safe():
                                 return carousel_safe() and time.monotonic() - second < .55
@@ -4257,6 +4322,12 @@ def main():
                                     continue
                                 last_carousel = time.monotonic()
                                 carousel_heading = heading
+                                if released:
+                                    from tft_carousel import ring_motion
+                                    motion = ring_motion(before, now, dt)
+                                    # The click heading predicts 750 ms ahead of the paired frame.
+                                    observed_angle = heading - motion[1]*(.75-draft_age) if motion else None
+                                    tracked_item = draft_item(last_frame, observed_angle, board_plan.refs)
                                 used.append("CAROUSEL" if released else "APPROACH")
                                 label = "選秀移動"
                                 print(f"[選秀] {stage} 執行=CAROUSEL 右鍵=({px},{py}) 信心={target[2]:.2f} 已解鎖={released} 第{used.count('CAROUSEL' if released else 'APPROACH')}次")
@@ -4381,8 +4452,8 @@ def main():
                                 and board_plan.collapsed(bench) and bench_tooltip(frame) and safe()):
                             cursor = wintypes.POINT()
                             if (user32.GetCursorPos(ctypes.byref(cursor))
-                                    and .25 < (cursor.x - mon_left)/scr_w < .78
-                                    and .84 < (cursor.y - mon_top)/scr_h < 1. and safe()):
+                                    and .18 < (cursor.x - mon_left)/scr_w < .80
+                                    and .32 < (cursor.y - mon_top)/scr_h < 1. and safe()):
                                 used.append("HIDE_SHOP_HINT")
                                 user32.SetCursorPos(*screen(955, 235))
                                 print(f"[備戰覆核] {stage} 商店說明遮住候補，移開游標後重新取幀")
@@ -4390,18 +4461,30 @@ def main():
                                 continue
                         home = board_plan.observe(frame,stage)
                         if home and shop_open and stage.endswith("-3") and preparation(frame):
-                            prior_bench = stage, observed_bench_slots(bench)
+                            prior_bench = stage, (observed_bench_slots(bench), tuple(board),
+                                                  [k for k,_ in board_plan.components(frame)])
+                        inspect_return = None
                         if pending_carousel and stage != pending_carousel[0]:
-                            draft, before_slots = pending_carousel
+                            draft, baseline = pending_carousel
+                            before_slots = baseline[0] if baseline else None
                             pending_carousel = None
+                            snapshots = []
                             first = second = field_count = None
                             if stage == draft[:-1]+"5" and shop_open and safe():
-                                first, second, field_count = carousel_return_frames(frame, current, safe, roster, preparation)
+                                first, second, field_count = carousel_return_frames(
+                                    frame, current, safe, roster, preparation, observations=snapshots)
+                            target_kind, unique = tracked_item
+                            extra_item = False
+                            if first is not None and baseline:
+                                inspect_return = draft_new_unit(baseline, snapshots, board_plan.same_tile)
+                                extra_item = target_kind is not None and all(
+                                    sum(k == target_kind for k,_ in board_plan.components(img)) == baseline[2].count(target_kind)+1
+                                    for _,_,img in snapshots)
                             evidence = carousel_receipt(before_slots, first, second)
                             print(f"[選秀回場] {draft}→{stage} 前={before_slots} 回場={first}/{second} 場上={field_count} "
-                                  f"{evidence}，未確認拿到指定棋子")
+                                  f"{evidence} 目標組件={target_kind} 可見唯一={unique} 庫存吻合={extra_item}，未確認拿到指定棋子")
                             # 轉場觀察可能跨過數百毫秒，後續操作必須從新幀開始。
-                            if not home or not preparation(frame):
+                            if not inspect_return or not home or not preparation(frame):
                                 continue
                         scan_cap = scan_budget_for_round(stage, gold, hp)
                         def scans_done():
@@ -4515,6 +4598,18 @@ def main():
                                         else:
                                             board_plan.held.pop(name,None)
                                 return name
+                        if inspect_return:
+                            field, (ux, uy) = inspect_return
+                            name = inspect_slot(ux, uy + 48, field=field, verify_only=True)
+                            component = None
+                            if name:
+                                from tft_recycle import inspect_component
+                                worn = inspect_component(board_plan, inspect_slot.panel)
+                                component = worn[0] if worn else None
+                            matched = target_kind is not None and target_kind == component
+                            print(f"[選秀驗收] {draft} 新增位置={(ux,uy)} 場上={field} 棋名={name} 持裝={component} "
+                                  f"目標組件={target_kind} 持裝吻合={matched} 庫存吻合={extra_item} 指定棋名未證實")
+                            continue
                         def _sell_bench_anvil(ax, ay, reason, *, gilded=False):
                             indicate("SELL", "開啟鐵砧")
                             user32.SetCursorPos(*screen(ax, ay))
@@ -4614,13 +4709,18 @@ def main():
                         # A successful input restarts the loop. In a busy loot scene
                         # every new frame used to enter pickup again until combat.
                         # Only yield a fresh frame, never reuse the pre-move shop.
-                        shop_turn = shop_turns.take(
+                        check_deploy = shop_turns.check_deploy(
+                            used, has_space(frame), home and shop_open and board and bench and not transferring
+                            and stage != resumed_stage and not orb_space.retry and not orb_space.blocked)
+                        shop_turn = not check_deploy and shop_turns.take(
                             shop_open=shop_open,
                             home=home, board=board, bench=bench, transferring=transferring,
                             resumed=stage == resumed_stage)
                         is_pve_stage = stage.startswith("1-") or stage.endswith("-7")
                         orb_cap = 7 if is_pve_stage else 3
-                        if shop_turn:
+                        if check_deploy:
+                            print(f"[人口覆核] {stage} 優先核對上場空位，場上={len(board)} 候補={len(bench)}")
+                        elif shop_turn:
                             print(f"[經濟診斷] {stage} 優先重讀商店 候補={len(bench)} 攔截後重算={shop_turns.replanned}")
                         elif not transferring and can_collect(frame) and (used.count("LOOT_ORB") < orb_cap or orb_space.retry is not None):
                             loot.extend(("金幣",p,coins) for p in coins(frame) if not any(near(ig, p) for ig in orb_ignore))
@@ -4664,7 +4764,8 @@ def main():
                             retry = bool(orb_tries.get(key, 0))
                             if kind == "晶球":
                                 route = orb_route(frame, fresh, ball, retry, crossing, deferred=orb_deferred,
-                                                  alternatives=orb_crossings(frame, crossing, orb_paths.get(key, ())))
+                                                  alternatives=orb_crossings(frame, crossing, orb_paths.get(key, ()),
+                                                                             prepare=crossing_scene))
                                 if route is None:
                                     continue
                                 if len(route) != 1:
@@ -4811,7 +4912,10 @@ def main():
                                         )
                                     return board_plan.plan(img, level, used, allow_swap=True)
                                 # 上棋前優先認名，避免未知棋亂擺角落或上重複棋（受單回合總掃描上限約束）
-                                if (level and board_plan.can_fit(None, level, board) and scans_done() < scan_cap
+                                known_fit = check_deploy and level and any(
+                                    board_plan.known.get(x) and board_plan.can_fit(board_plan.known[x], level, board)
+                                    for x, _ in bench)
+                                if (level and not known_fit and board_plan.can_fit(None, level, board) and scans_done() < scan_cap
                                         and safe() and (live_bridge is not None or has_space(frame))):
                                     pre_unknown = board_plan.next_inspection(bench, stage)
                                     if pre_unknown:
@@ -5619,6 +5723,9 @@ def main():
                                         has_open_now = True
                                         print(f"[人口覆核] {stage} 藍字缺失，兩幀場上={len(cur_board)} 等級={cur_lv}")
                             in_prep_now = bool(cur_board and not board_plan.collapsed(cur_bench))
+                            if in_prep_now and len(cur_bench) == 8 and gold_anvil(canon_now, cur_bench):
+                                board_plan.blocked = True
+                                board_plan.blocked_reason = "8名英雄與金邊鐵砧占滿候補"
                             blocked_orb = orb_space.still_blocked(canon_now, cur_bench, orbs)
                             allow_sell = bool(
                                 in_prep_now
@@ -5819,6 +5926,7 @@ def main():
                                     print(f"[升等連發] {stage} 部分送出或扣款，結束本輪重讀盤面")
                                     break
                                 if live_bridge.think_engine.power_search and spent_f >= want_f:
+                                    shop_turns.after_level = True
                                     print(f"[戰力推演] {stage} 升等經驗已確認，先重讀上場空位與候補")
                                     break
                                 continue

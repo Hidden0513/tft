@@ -13,6 +13,38 @@ from tft_board import BoardPlan
 
 
 class LiveReviewTests(unittest.TestCase):
+    def test_two_stable_receipts_require_unchanged_old_units(self):
+        board = [(600, 400), (800, 420)]
+        bench = [(408, 690)]
+        base = ({0}, board, [])
+        def detect(a,b):
+            return game.draft_new_unit(base, [a,b], BoardPlan.same_tile)
+        new = board, bench + [(529, 690)], None
+        overflow = board + [(960, 450)], bench, None
+        self.assertEqual(detect(new, new), (False, (529,690)))
+        self.assertEqual(detect(overflow, overflow), (True, (960,450)))
+        self.assertIsNone(detect(new, overflow))
+        self.assertIsNone(detect(new, (board[1:], new[1], None)))
+        self.assertIsNone(detect(new, (board, bench + [(770,690)], None)))
+
+    def test_level_review_keeps_pending_shop_and_does_not_starve_loot(self):
+        turns = game.ShopTurns()
+        turns.pending = turns.after_level = True
+        used = []
+        self.assertFalse(turns.check_deploy(used, False, False))
+        self.assertTrue(turns.check_deploy(used, False, True))
+        self.assertTrue(turns.pending)
+        self.assertFalse(turns.check_deploy(used, True, True))
+
+    def test_crossing_reuses_mask_only_within_same_capture(self):
+        import tft_orbs
+        frame = np.zeros((1057,1920,3), np.uint8)
+        prepare = Mock(wraps=tft_orbs.crossing_scene)
+        route = game.orb_crossings(frame, tft_orbs.crossing, prepare=prepare)
+        for img in (frame, frame, frame.copy()):
+            self.assertEqual(route(img, (.5, .4, .9), (960,423)), tft_orbs.crossing(img, (.5, .4, .9)))
+        self.assertEqual(prepare.call_count, 2)
+
     def test_hud_reuses_only_exact_same_round_pixels_until_expiry(self):
         reader = game.AugmentReader()
         safe = Mock(return_value=True)

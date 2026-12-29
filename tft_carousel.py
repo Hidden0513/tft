@@ -61,8 +61,7 @@ def delta(a,b):
     return math.remainder(a-b,2*math.pi)
 
 
-def intercept(before, now, dt, heading=None):
-    """匹配短時間內相鄰的兩幀。優先靠近下方出生點，避免每幀更換目標。"""
+def ring_motion(before, now, dt):
     if not before or not now or not .045<=dt<=.85:
         return
     pairs = []
@@ -76,6 +75,15 @@ def intercept(before, now, dt, heading=None):
     if len(pairs)==1 and pairs[0][0][2]<.58:
         return
     omega = float(np.clip(np.median([p[2]/dt for p in pairs]),-.85,.85))
+    return pairs, omega
+
+
+def intercept(before, now, dt, heading=None):
+    """匹配短時間內相鄰的兩幀。優先靠近下方出生點，避免每幀更換目標。"""
+    motion = ring_motion(before, now, dt)
+    if not motion:
+        return
+    pairs, omega = motion
     desired = math.pi/2 if heading is None else heading
     u,a,_ = min(pairs,key=lambda p:abs(delta(p[1],desired))-.28*p[0][2])
     ahead = a+omega*.45

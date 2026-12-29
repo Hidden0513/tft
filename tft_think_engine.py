@@ -924,6 +924,45 @@ class ThinkEngine:
                 weights[name] = chance*count/total
         return weights
 
+    def _stalled_pair(self, state, values, legal_mask, base_power):
+        """Only break an off-board pair if even its next star cannot improve the field."""
+        for v in sorted(values, key=lambda x: x.score):
+            if (not v.name or v.items or v.star != 1 or not v.is_pair or v.is_route_core
+                    or v.route_weight >= .26 or not legal_mask[A_SELL_BENCH + v.index]
+                    or any(u.name == v.name for u in state.board)
+                    or (self.five and self.five.need(v.name))):
+                continue
+            pair = [u for u in state.bench if u.name == v.name]
+            if len(pair) != 2 or any(u.items or u.star != 1 for u in pair):
+                continue
+            merged = simulate_add_unit(state.board, state.bench, UnitState(name=v.name), state.max_bench)
+            if merged and merged[2]:
+                field, _ = self._simulate_best_board_fill(*merged[:2], state.level, allow_swap=True)
+                if objective_combat_power(field, self.catalog) <= base_power:
+                    return v
+        return None
+
+    def _upgrade_options(self, state, odds, spare):
+        """Expected field improvement from the second and third copy, with a bounded search."""
+        if len(state.bench) >= state.max_bench:
+            return {}
+        options = {}
+        base = objective_combat_power(state.board, self.catalog)
+        owned = [u.name for u in state.board + state.bench if u.star == 1]
+        for i, u in enumerate(state.board):
+            p = odds.get(u.name, 0.)
+            if not p or u.star != 1 or owned.count(u.name) != 1:
+                continue
+            left = spare - 2 * self.shop_price(self.catalog.get(u.name))
+            draws = min(3, int(left // 2)) * 5
+            if draws <= 0:
+                continue
+            upgraded = state.board[:i] + (replace(u, star=2),) + state.board[i+1:]
+            gain = objective_combat_power(upgraded, self.catalog) - base
+            if gain > 0:
+                options[u.name] = gain * (1 - (1 - p)**draws)
+        return options
+
     def _roll_power_gain(self, state, board, bench, gold_after_roll, urgency, *, allow_swap=True, odds=None):
         """Expected best *affordable* board improvement in five independent shop slots.
 
@@ -1093,6 +1132,19 @@ class ThinkEngine:
             return sum(unit_slots(u, cat) for u in units)
 
         filled_slots = slots(sim_b0)
+        # Surplus above the interest cap is less useful once XP is exhausted.
+        # Keep the action mask, shop odds, route budget and per-turn limits.
+        surplus = (min(1., max(0., (gold - max(50, reserve_floor)) / 50.))
+                   if self.power_search and state.level == MAX_LEVEL and filled_slots >= state.level else 0.)
+        stalled = None
+        options = (self._upgrade_options(state, self.shop_odds(state), gold - max(50, reserve_floor) - 2)
+                   if surplus and legal_mask[A_REROLL] else {})
+        if (surplus and allow_swap and not clearance_map and len(state.bench) >= state.max_bench
+                and any(legal_mask[A_SELL_BENCH:A_SELL_BENCH + len(state.bench)])):
+            stalled = self._stalled_pair(state, values, legal_mask, base_power)
+            if stalled:
+                clearance_map[stalled.index] = stalled
+                self.economy_trace += f" 候補對子合星仍無提升={stalled.name}"
         open_slot = self.power_search and filled_slots < state.level
         fills = []
         distinct_fills = []
@@ -1182,10 +1234,11 @@ class ThinkEngine:
                                and self.five.need(info.name))
                 if self.five and self.five.learning and not owns_copy and self.five.bonus.get(info.name,0.)>=2.:
                     planned=True
-                if self.five and is_core and not planned and power_after <= base_power:
+                chase = options.get(info.name, 0.) if not merges2 else 0.
+                if self.five and is_core and not planned and not chase and power_after <= base_power:
                     continue
                 if power_after <= base_power and not merges2 and (
-                        (len(nbn2) >= state.max_bench and not planned)
+                        (len(nbn2) >= state.max_bench and not planned and not chase)
                         or not (planned or owns_copy or g2 < g1)):
                     continue
                 # Preserve established route scoring unless testing the evidence-only variant.
@@ -1199,6 +1252,7 @@ class ThinkEngine:
                     if not any(u.name and (cat.resolve(u.name) or u.name) == info.name for u in sim_b0):
                         distinct_fills.append(a_idx)
                 visible_gain = max(visible_gain, power_after - base_power)
+                sc += surplus * chase
                 if merges2:
                     sc += 1.5 * merges2
             elif merges2 > 0:
@@ -1272,6 +1326,10 @@ class ThinkEngine:
                     # Prefer the least useful reserve, even when several sales
                     # give the same immediate board and interest.
                     best_after_sell_sc -= 0.18 * val_info.score
+                    if val_info is stalled:
+                        # Discount the speculative pair premium only for a proved dead end.
+                        clear_bonus = surplus * (.45 * (2.4 + .9 * val_info.cost) + .18 * (5.2 + .7 * val_info.cost))
+                        sell_reason += "，候補合星仍無提升"
                 candidates.append(
                     PlanRecommendation(
                         act_code="SELL",
@@ -1410,6 +1468,11 @@ class ThinkEngine:
                 odds = self.shop_odds(state) if can_search else {}
                 roll_gain = (self._roll_power_gain(state, sim_b0, sim_bn0, g_roll, urgency,
                                                    allow_swap=allow_swap, odds=odds) if can_search else 0.)
+                if odds and options and not visible_gain and not roll_gain:
+                    # Only count one candidate per shop. Keep this separate from immediate upgrade odds.
+                    prob = sum(odds[n] for n in options)
+                    roll_gain = surplus * (1 - (1 - prob)**5) * sum(odds[n]*v for n,v in options.items()) / prob
+                    self.economy_trace += f" 場上一星追對預期={roll_gain:.2f}"
                 # A roll still needs another recognition and purchase. Favor
                 # a known upgrade over uncertain draws when they are close.
                 roll_gain *= 0.65 if visible_gain > 0 else 0.85
@@ -1430,6 +1493,12 @@ class ThinkEngine:
                     sim_b0, sim_bn0, g_roll, state.level, state.xp, state.stage, urgency
                 )
                 sc_roll = sc_after_cost + roll_gain - roll_risk + at_target_bonus + ppo_prior_w * max(-4.0, float(log_probs[A_REROLL]))
+                if surplus and self.last_roll_chance > 0 and visible_gain <= 0:
+                    # Fade the wait-vs-roll prior only on reachable improvements.
+                    wait_bias = candidates[0].beam_score - base_score
+                    roll_bias = ppo_prior_w * max(-4.0, float(log_probs[A_REROLL]))
+                    sc_roll += surplus * (roll_risk + max(0., wait_bias - roll_bias))
+                    roll_trace += f" 滿級餘裕={surplus:.0%}"
                 candidates.append(
                     PlanRecommendation(
                         act_code="D_REROLL",

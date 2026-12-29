@@ -30,6 +30,18 @@ class TestThinkEngineStageB(unittest.TestCase):
         )
         return comp_a, comp_b
 
+    def test_upgrade_search_needs_money_space_and_real_shop_odds(self):
+        from dataclasses import replace
+        engine = ThinkEngine(self.shared.catalog, ppo_brain=self.brain, ppo_shared=self.shared, device="cpu")
+        hero = UnitState(name="蓋倫", star=1)
+        state = GameState(level=10, gold=120, board=(hero,), stage="6-1")
+        odds = {hero.name:.02}
+        self.assertGreater(engine._upgrade_options(state, odds, 50)[hero.name], 0)
+        self.assertFalse(engine._upgrade_options(state, {}, 50))
+        self.assertFalse(engine._upgrade_options(state, odds, 1))
+        self.assertFalse(engine._upgrade_options(replace(state, bench=(hero,)), odds, 50))
+        self.assertFalse(engine._upgrade_options(replace(state, bench=(UnitState(name="柔依"),)*9), odds, 50))
+
     def test_1_flexible_top3_routes_and_stage4_smooth_pivot(self):
         engine = ThinkEngine(
             self.shared.catalog,

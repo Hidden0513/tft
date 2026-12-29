@@ -68,16 +68,22 @@ def train():
                  bias=head.bias.cpu().numpy()[0])
 
 
-def crossing(frame, ball, *, accept=None):
-    """從兩側空地穿越被擋住的球，避開血條下方的單位與棋盤邊緣。"""
-    h,w = frame.shape[:2]
-    x,y = round(ball[0]*w), round(ball[1]*h)
+def crossing_scene(frame):
+    """One immutable observation shared by the probes for a single route."""
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     bars = cv2.inRange(hsv, (42,105,90), (85,255,255)) | cv2.inRange(hsv,(0,145,95),(7,255,255))
     bars = cv2.morphologyEx(bars,cv2.MORPH_CLOSE,np.ones((1,5),np.uint8))
     units = [(u+a//2,v+48) for u,v,a,b,n in cv2.connectedComponentsWithStats(bars)[2][1:]
              if 30<=a<=70 and 3<=b<=8 and n>.75*a*b]
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return gray, units
+
+
+def crossing(frame, ball, *, accept=None, scene=None):
+    """從兩側空地穿越被擋住的球，避開血條下方的單位與棋盤邊緣。"""
+    h,w = frame.shape[:2]
+    x,y = round(ball[0]*w), round(ball[1]*h)
+    gray, units = scene if scene is not None else crossing_scene(frame)
     routes = []
     for dx,dy in ((90,0),(83,32),(83,-32),(64,64),(64,-64),(0,84),(36,80),(36,-80)):
         pair = ((x-dx,y-dy),(x+dx,y+dy))
