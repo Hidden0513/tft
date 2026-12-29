@@ -7,6 +7,54 @@ import numpy as np
 import pc_tft_fly_v3_yolo as game
 
 
+class OrbSpaceTests(unittest.TestCase):
+    def setUp(self):
+        self.space = game.OrbSpace("5-3")
+        self.ball = (908/1920, 472/1057, .709)
+        self.other = (984/1920, 132/1057, .66)
+        self.bars = [(408+121*i, 690) for i in range(9)]
+
+    def test_sale_yields_to_original_ball_once_on_a_new_frame(self):
+        turns = game.ShopTurns()
+        turns.pending = True
+        self.assertTrue(self.space.observe_stuck(self.ball, self.bars, [self.ball]))
+        fresh = (914/1920, 470/1057, .724)
+        detector = unittest.mock.Mock()
+        detector.find.return_value = [self.other, fresh]
+        self.assertTrue(self.space.still_blocked(None, self.bars, detector))
+        self.space.released(turns)
+        self.assertFalse(turns.pending)
+        self.assertEqual(self.space.take_retry([self.other, fresh], self.bars[1:]), fresh)
+        self.assertIsNone(self.space.take_retry([fresh], self.bars[1:]))
+        self.assertFalse(self.space.observe_stuck(fresh, self.bars, [fresh]))
+        self.assertTrue(self.space.observe_stuck(self.other, self.bars, [self.other]))
+
+    def test_stale_bench_neighbor_and_weak_match_cannot_authorize_sale(self):
+        detector = unittest.mock.Mock()
+        for bars, found in ((self.bars[:8], [self.ball]), (self.bars[:8]+self.bars[:1], [self.ball]),
+                            (self.bars, [self.other]), (self.bars, [(*self.ball[:2], .61)]),
+                            (self.bars, [self.ball, (930/1920,472/1057,.8)])):
+            self.assertFalse(self.space.observe_stuck(self.ball, bars, found))
+            self.assertTrue(self.space.observe_stuck(self.ball, self.bars, [self.ball]))
+            detector.find.return_value = found
+            self.assertFalse(self.space.still_blocked(None, bars, detector))
+
+    def test_refilled_or_missing_does_not_redirect_to_other_ball(self):
+        for bars, found in ((self.bars, [self.ball]), (self.bars[1:], [self.other])):
+            space = game.OrbSpace("5-3")
+            self.assertTrue(space.observe_stuck(self.ball, self.bars, [self.ball]))
+            space.released(game.ShopTurns())
+            self.assertIsNone(space.take_retry(found, bars))
+
+    def test_carousel_net_slot_requires_two_consistent_frames(self):
+        receipt = game.carousel_receipt
+        self.assertIn("淨增一格", receipt({0}, {0, 3}, {0, 3}))
+        self.assertIn("滿席", receipt(set(range(9)), set(range(9)), set(range(9))))
+        self.assertIn("不足", receipt({0}, {0}, {0, 1}))
+        self.assertIn("不足", receipt(None, {0}, {0}))
+        self.assertIn("未見", receipt({0}, {1, 2}, {1, 2}))
+
+
 class ShopTurnTests(unittest.TestCase):
     def setUp(self):
         self.turns = game.ShopTurns()

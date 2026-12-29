@@ -267,6 +267,47 @@ class OfflineActionFlow(unittest.TestCase):
         evidence = self.board.memory.lookup(self.front,True,"布郎姆")
         self.assertEqual((evidence.star,evidence.gear),(1,("藍Buff",)))
 
+    def test_full_bench_sale_returns_to_orb_before_next_economy_decision(self):
+        self.tick = 3
+        self.board.known[408] = "布郎姆"
+        self.board.pressure_inspection = Mock(return_value=None)
+        base_frame = self.frame
+        def full_frame():
+            img = base_frame()
+            for i in (0, 3, 4, 5, 6, 7, 8):
+                if i or "sell" not in self.events:
+                    x = 408+121*i
+                    img[687:693,x-31:x+31] = (0,200,0)
+            return img
+        self.frame = full_frame
+
+        def send(count, ptr, size):
+            event = ptr._obj
+            if event.type == game.INPUT_KEYBOARD:
+                self.assertEqual(event.union.ki.wScan, game.VK_MAP["e"])
+                if event.union.ki.dwFlags & game.KEYEVENTF_KEYUP:
+                    self.events.append("sell")
+                return 1
+            if event.union.mi.dwFlags == game.MOUSEEVENTF_RIGHTUP:
+                if self.xy[0] == 408:
+                    self.panel = "布郎姆"
+                else:
+                    self.assertLess(abs(self.xy[0]-910), 18)
+                    self.events.append("orb")
+                    self.looted = self.stop = "sell" in self.events
+                return 1
+            return self.send(count, ptr, size)
+        self.desktop.SendInput.side_effect = send
+        def decide(*args, **kw):
+            self.assertEqual(self.events, ["orb"], self.output.getvalue()[-900:])
+            self.assertTrue(kw["blocked_orb"])
+            return NS(act_code="SELL", sell_target=(408,738,"布郎姆","晶球"),
+                      summary="晶球", neural_24=[0.]*24)
+        self.bridge.decide_economy.side_effect = decide
+        self.run_loop()
+        self.assertEqual(self.events, ["orb","sell","orb"], self.output.getvalue()[-900:])
+        self.bridge.confirmed_sale.assert_called_once_with("布郎姆")
+
     def test_simultaneous_income_does_not_lose_bought_unit(self):
         self.fault = "income"
         self.run_loop()

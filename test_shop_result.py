@@ -288,6 +288,23 @@ class ShopTargetTests(unittest.TestCase):
         changed[self.title][10:25, 74:85] = 235
         self.assertIn("牌名", self.check_frames(self.frame, self.flash, self.frame, changed))
 
+    def test_strong_dark_title_pulse_preserves_every_light_pixel(self):
+        pulse = self.frame.copy()
+        tile = pulse[self.title]
+        tile[tile == 25] = 73
+        def check(final):
+            return self.check_frames(self.frame, pulse, self.frame, final)
+        self.assertEqual(check(pulse), "通過")
+        for left in (11, 80):
+            changed = pulse.copy()
+            changed[self.title][10:25, left:left+8] = 190
+            self.assertIn("牌名", check(changed))
+        changed = pulse.copy()
+        changed[self.portrait] = 30
+        self.assertIn("卡圖", check(changed))
+        self.read.side_effect = lambda engine, tile: []
+        self.assertIn("牌名", check(pulse))
+
     def test_retry_anchors_all_three_animated_regions(self):
         self.assertEqual(self.check_frames(self.frame, self.flash, self.frame, self.flash), "通過")
         self.assertEqual(self.read.call_count, 3)

@@ -548,6 +548,8 @@ def carousel_pair(capture, predict, safe, heading):
         raw = capture()
         if not carousel_visible(raw) or not safe():
             return None
+        if len(stamps) == 1:
+            first_player = tactician(raw)
         frames.append(cv2.resize(raw, (YOLO_INPUT_SIZE, YOLO_INPUT_SIZE), interpolation=cv2.INTER_AREA))
     player = tactician(raw)
     dt = stamps[1] - stamps[0]
@@ -557,7 +559,12 @@ def carousel_pair(capture, predict, safe, heading):
     elapsed = time.monotonic() - start
     age = time.monotonic() - stamps[1]
     pick = intercept(before, now, dt, heading) if age < .55 and safe() else None
-    return before, now, stamps[1], dt, age, elapsed, player, pick, results[1]
+    return before, now, stamps[1], dt, age, elapsed, player, pick, results[1], first_player
+
+
+def carousel_entered(first_player, player):
+    # 前幀只在末幀漏讀時補上「曾入圈」。不能代替末幀位置確認接觸或拿牌。
+    return on_ring(player) or (player is None and on_ring(first_player))
 
 
 def carousel_wait(used):
@@ -725,6 +732,63 @@ def loot_target_present(ball, candidates, near, orb_min_sim, route=()):
     if not math.hypot((x-ball[0])*1920, (y-ball[1])*1057) <= 18:
         return False
     return len(route) <= 1 or orb_segment_reaches(route, (x*1920, y*1057), tolerance=18)
+
+
+def observed_bench_slots(bars):
+    from tft_board import bench_slot
+    slots = {bench_slot(x) for x, _ in bars}
+    return slots if len(slots) == len(bars) and slots <= set(range(9)) else None
+
+
+def carousel_receipt(before, first, second):
+    if before is None or first is None or first != second:
+        return "前後格位證據不足"
+    if len(before) == 9:
+        return "出發前滿席，無法由候補判定"
+    if before < first and len(first) == len(before)+1:
+        return f"候補淨增一格（第{next(iter(first-before))+1}格），來源未確認"
+    return "未見單一穩定新增格"
+
+
+class OrbSpace:
+    """限當回合。記住受阻的球供比對，永遠從新幀選取落點。"""
+    def __init__(self, stage):
+        self.threshold = 0.0 if stage.startswith("1-") or stage.endswith("-7") else .62
+        self.blocked = self.retry = None
+        self.serviced = []
+
+    @staticmethod
+    def near(a, b):
+        return abs(a[0]-b[0]) < .026 and abs(a[1]-b[1]) < .046
+
+    def observe_stuck(self, ball, bars, candidates):
+        if (self.blocked is not None or any(self.near(ball, p) for p in self.serviced)
+                or observed_bench_slots(bars) != set(range(9))
+                or not loot_target_present(ball, candidates, self.near, self.threshold)):
+            return False
+        self.blocked = ball
+        return True
+
+    def still_blocked(self, frame, bars, detector):
+        if self.blocked is None:
+            return False
+        if (observed_bench_slots(bars) == set(range(9))
+                and loot_target_present(self.blocked, detector.find(frame), self.near, self.threshold)):
+            return True
+        self.blocked = None
+        return False
+
+    def released(self, turns):
+        self.retry, self.blocked = self.blocked, None
+        self.serviced.append(self.retry)
+        turns.pending = False
+
+    def take_retry(self, candidates, bars):
+        target, self.retry = self.retry, None
+        slots = observed_bench_slots(bars)
+        if (target is not None and slots is not None and len(slots) == 8
+                and loot_target_present(target, candidates, self.near, self.threshold)):
+            return next(p for p in candidates if self.near(target, p))
 
 
 def follow_loot_route(route, kind, ball, stage, *, current, safe, can_collect, detect,
@@ -1562,6 +1626,14 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
             if not boxes:
                 return False
             delta = cv2.absdiff(current[roi], final[roi])
+            if label == "牌名" and len(boxes) == 1 and delta.max() <= 64 and delta.mean() <= 50:
+                # 只忽略暗底動畫。任一色頻亮起的整個像素都要原樣保留，含框外。
+                a, b = current[roi], final[roi]
+                light = np.any(cv2.max(a, b) >= 110, axis=2)
+                strokes = cv2.cvtColor(current[boxes[0]], cv2.COLOR_BGR2GRAY) >= 140
+                if .02 <= strokes.mean() <= .70 and not np.any(delta[light]):
+                    print(f"[買棋末幀] {stage} SHOP_{slot+1} 牌名亮字完全一致，僅暗底變動={delta.mean():.2f}")
+                    return True
             if label == "商店按鈕" and shop_button_strokes(current, final, boxes):
                 # 大面積變化只准出現在深色底板。保留原本對亮色動畫的整區上限。
                 if delta.mean() < 10:
@@ -3577,6 +3649,8 @@ def main():
         orb_tries = {}
         orb_paths = {}
         shop_turns = ShopTurns()
+        orb_space = OrbSpace("")
+        prior_bench = pending_carousel = None
         orb_deferred = {}
         orb_ignore = []
         orb_stuck = {}
@@ -3853,6 +3927,7 @@ def main():
                             last_pn = None
                             used.clear()
                             board_plan = BoardPlan(hwnd)
+                            prior_bench = pending_carousel = None
                             orb_ignore.clear()
                             orb_stuck.clear()
                             orb_backoff = OrbBackoff()
@@ -3887,6 +3962,7 @@ def main():
                             orb_tries.clear()
                             orb_paths.clear()
                             shop_turns = ShopTurns()
+                            orb_space = OrbSpace(stage)
                             orb_deferred.clear()
                             board_plan.merge_failed.clear()
                             if live_bridge is not None:
@@ -3919,6 +3995,9 @@ def main():
                         continue
                     if (playing and stage!=resumed_stage and stage[0] != "1" and stage.endswith("-4")
                             and not shop_open and not anvil_pending and carousel_visible(frame)):
+                        if pending_carousel is None or pending_carousel[0] != stage:
+                            baseline = prior_bench[1] if prior_bench and prior_bench[0] == stage[:-1]+"3" else None
+                            pending_carousel = stage, baseline
                         waiting = carousel_wait(used)
                         if waiting:
                             emit_flylock("WAIT", stage + " " + waiting,
@@ -3946,21 +4025,22 @@ def main():
                             print(f"[選秀] {stage} 畫面或控制已變，取消本次追蹤，未確認拿牌")
                             time.sleep(.15)
                             continue
-                        before, now, second, dt, age, elapsed, player, pick, result = pair
+                        before, now, second, dt, age, elapsed, player, pick, result, first_player = pair
                         _, last_yolo_boxes[:], c_counts = extract_yolo_detections(result, YOLO_INPUT_SIZE)
                         last_det_counts.clear()
                         last_det_counts.update(c_counts)
                         print(f"[選秀] {stage} 追蹤候選={len(before)}/{len(now)} 間隔={dt:.2f}s "
-                              f"末幀年齡={age:.2f}s 推論={elapsed:.2f}s 裝置={tracking_device}")
+                              f"末幀年齡={age:.2f}s 推論={elapsed:.2f}s 裝置={tracking_device} "
+                              f"自身位置={first_player}→{player} 配對成功={pick is not None}")
                         if age >= .55 or not .045 <= dt <= .85 or not carousel_safe():
                             if elapsed >= .55 and carousel_cpu is None and str(device).startswith("cuda"):
                                 # Keep the main model on its original device.
                                 carousel_cpu = YOLO(str(BEST_PT))
                                 print("[選秀] 推論逾時，下一次改用獨立 CPU 模型重拍")
                             continue
-                        if on_ring(player) and "RELEASED" not in used:
+                        if carousel_entered(first_player, player) and "RELEASED" not in used:
                             used.append("RELEASED")
-                            print(f"[選秀] {stage} 已離開出生區")
+                            print(f"[選秀] {stage} 已離開出生區 依據={'前幀' if player is None else '末幀'}")
                         released = "RELEASED" in used
                         if not before and not now:
                             carousel_zero_streak += 1
@@ -4132,14 +4212,30 @@ def main():
                                         return
                                 yield sample
 
-                        def near(p, q):
-                            return abs(p[0]-q[0]) < .026 and abs(p[1]-q[1]) < .046
+                        near = OrbSpace.near
 
                         def indicate(code, label):
                             emit_flylock(code, stage+" "+label, None, hp, gold, controlling=True)
 
                         board, bench = roster(frame)
                         home = board_plan.observe(frame,stage)
+                        if home and shop_open and stage.endswith("-3"):
+                            prior_bench = stage, observed_bench_slots(bench)
+                        if pending_carousel and stage != pending_carousel[0]:
+                            draft, before_slots = pending_carousel
+                            pending_carousel = None
+                            first = second = None
+                            if stage == draft[:-1]+"5" and home and shop_open and safe() and preparation(frame):
+                                first = observed_bench_slots(bench)
+                                time.sleep(.12)
+                                if safe():
+                                    check = current()
+                                    units, bars = roster(check)
+                                    if units and preparation(check) and safe():
+                                        second = observed_bench_slots(bars)
+                            evidence = carousel_receipt(before_slots, first, second)
+                            print(f"[選秀回場] {draft}→{stage} 前={before_slots} 回場={first}/{second} "
+                                  f"{evidence}，未確認拿到指定棋子")
                         scan_cap = scan_budget_for_round(stage, gold, hp)
                         def scans_done():
                             return used.count("INSPECT") + used.count("FIELD_INFO") + used.count("SPECIAL_SCAN")
@@ -4336,15 +4432,27 @@ def main():
                         orb_cap = 7 if is_pve_stage else 3
                         if shop_turn:
                             print(f"[經濟診斷] {stage} 優先重讀商店 候補={len(bench)} 攔截後重算={shop_turns.replanned}")
-                        elif not transferring and can_collect(frame) and used.count("LOOT_ORB") < orb_cap:
+                        elif not transferring and can_collect(frame) and (used.count("LOOT_ORB") < orb_cap or orb_space.retry is not None):
                             loot.extend(("金幣",p,coins) for p in coins(frame) if not any(near(ig, p) for ig in orb_ignore))
                             if orbs:
-                                min_sim = 0.0 if is_pve_stage else 0.62
+                                min_sim = orb_space.threshold
                                 found_orbs = orbs.find(frame)
                                 orb_sizes = orbs.sizes.copy()
-                                loot.extend(("晶球",p,orbs.find) for p in found_orbs if p[2] >= min_sim
-                                            and not orb_backoff.paused(
-                                                (round(p[0]*1920), round(p[1]*1057), orb_sizes[p]), time.monotonic()))
+                                if orb_space.retry is not None:
+                                    target = orb_space.take_retry(found_orbs, bench)
+                                    print(f"[晶球騰位] {stage} 候補={len(bench)} 原球重新定位={target} 未確認入帳")
+                                    loot = [("晶球", target, orbs.find)] if target is not None else []
+                                    if target is not None:
+                                        # 騰位前的失敗不能觸發騰位後的跨回合暫緩。
+                                        orb_backoff.failed.pop((round(target[0]*1920), round(target[1]*1057),
+                                                                orb_sizes[target]), None)
+                                        for old in list(orb_tries):
+                                            if old[2] == "晶球" and near(old, target):
+                                                del orb_tries[old]
+                                else:
+                                    loot.extend(("晶球",p,orbs.find) for p in found_orbs if p[2] >= min_sim
+                                                and not orb_backoff.paused(
+                                                    (round(p[0]*1920), round(p[1]*1057), orb_sizes[p]), time.monotonic()))
                                 if found_orbs:
                                     print(f"[晶球掃描] {stage} 門檻={min_sim} 中心/模板像素/相似度="
                                           f"{[(round(p[0]*1920),round(p[1]*1057),orb_sizes[p],round(p[2],3)) for p in found_orbs]}")
@@ -4352,9 +4460,6 @@ def main():
                         for kind,ball,detect in loot:
                             key = next((p for p in orb_tries if p[2]==kind and near(p,ball)), (*ball[:2],kind))
                             if kind=="晶球" and board_plan.blocked and orb_tries.get(key,0):
-                                if "FULL_ORB" not in used:
-                                    print(f"[晶球] {stage} 疑似沒有獎勵空位，先處理候補")
-                                    used.append("FULL_ORB")
                                 continue
                             if orb_tries.get(key,0) >= 2 or not safe():
                                 continue
@@ -4414,7 +4519,8 @@ def main():
                             time.sleep(.72)
                             if safe():
                                 after = current()
-                                missing = not any(near(ball,p) for p in detect(after))
+                                remaining_loot = detect(after)
+                                missing = not any(near(ball,p) for p in remaining_loot)
                                 if missing and can_collect(after) and same_loot_stage(after):
                                     time.sleep(.22)
                                     if not safe():
@@ -4436,8 +4542,12 @@ def main():
                                             print(f"[金幣] {stage} 餘額 {before_gold}→{balance} 增加確認={gain}")
                                         orb_tries[key] = 2
                                 elif not missing and kind == "晶球":
-                                    if not board_plan.blocked and can_collect(after) and same_loot_stage(after):
-                                        orb_backoff.visible_after_move((x, y, orb_sizes[ball]), stage, time.monotonic())
+                                    if can_collect(after) and same_loot_stage(after):
+                                        if not board_plan.blocked:
+                                            orb_backoff.visible_after_move((x, y, orb_sizes[ball]), stage, time.monotonic())
+                                        elif orb_space.observe_stuck(ball, roster(after)[1], remaining_loot):
+                                            shop_turns.pending = True
+                                            print(f"[晶球騰位] {stage} ({x},{y}) 移動後原球仍在且九格全滿，交回經濟決策")
                                     print(f"[晶球覆核] {stage} ({x},{y}) 仍可見 次數={orb_tries[key]}/2 "
                                           f"滿席鎖定={board_plan.blocked} " +
                                           ("下拍重新辨識" if orb_tries[key] < 2 else "本回合已達重試上限"))
@@ -5313,11 +5423,7 @@ def main():
                                         has_open_now = True
                                         print(f"[人口覆核] {stage} 藍字缺失，兩幀場上={len(cur_board)} 等級={cur_lv}")
                             in_prep_now = bool(cur_board and not board_plan.collapsed(cur_bench))
-                            blocked_orb = bool(
-                                "FULL_ORB" in used
-                                and orbs
-                                and orbs.find(canon_now)
-                            )
+                            blocked_orb = orb_space.still_blocked(canon_now, cur_bench, orbs)
                             allow_sell = bool(
                                 in_prep_now
                                 and safe()
@@ -5394,10 +5500,15 @@ def main():
                                 user32.SetCursorPos(*screen(tx_s, ty_s))
                                 time.sleep(.15)
                                 cursor = wintypes.POINT()
-                                user32.GetCursorPos(ctypes.byref(cursor))
                                 before_bench_len = len(live_bench_bars)
-                                if ((cursor.x, cursor.y) == screen(tx_s, ty_s) and safe()
-                                        and sale_bar(current(), sx, sy) is not None and safe()):
+                                last_sale = current() if safe() else None
+                                if blocked_orb and (last_sale is None or not orb_space.still_blocked(
+                                        last_sale, roster(last_sale)[1], orbs)):
+                                    print(f"[晶球騰位] {stage} 原球或滿席未確認，取消賣出")
+                                    break
+                                if (user32.GetCursorPos(ctypes.byref(cursor))
+                                        and (cursor.x, cursor.y) == screen(tx_s, ty_s) and safe()
+                                        and last_sale is not None and sale_bar(last_sale, sx, sy) is not None and safe()):
                                     used.append("SELL")
                                     tap_key("e")
                                     print(f"[經濟執行] {stage} SELL 已按鍵 {sname} 候補血條={before_bench_len}")
@@ -5427,11 +5538,11 @@ def main():
                                             live_bridge.confirmed_sale(sname)
                                             bslot_freed = bench_slot(tx_s)
                                             board_plan.remember_unit((tx_s, None), None)
-                                            if blocked_orb:
-                                                orb_tries.clear()
-                                                orb_deferred.clear()
-                                                used[:] = [k for k in used if k not in ("LOOT_ORB", "FULL_ORB")]
                                             burst_actions_done += 1
+                                            if blocked_orb:
+                                                orb_space.released(shop_turns)
+                                                print(f"[晶球騰位] {stage} 已確認空位，停止商店連發，下一幀先覆核原球")
+                                                break
                                             continue
                                     else:
                                         print(f"[經濟執行] {stage} SELL 送出後控制中斷，空位未確認")
@@ -5562,7 +5673,8 @@ def main():
                         valid[ACT_IDX["D_REROLL"]]=0
                     if (stage!=resumed_stage and board_plan.capacity>=9 and not any(valid[:5]) and "SELL" not in used and safe()
                             and (not recycle or recycle.state in ("stop","done","search"))):
-                        blocked_orb = bool("FULL_ORB" in used and orbs and orbs.find(canonical(frame)))
+                        sale_frame = canonical(frame)
+                        blocked_orb = orb_space.still_blocked(sale_frame, roster(sale_frame)[1], orbs)
                         budget = max(0,(gold or 0)-savings)
                         sale = board_plan.replaceable(canonical(frame),shop_names,budget,blocked_orb)
                         if sale and sale==board_plan.replaceable(current(),shop_names,budget,blocked_orb) and safe():
@@ -5584,7 +5696,9 @@ def main():
                             cursor = wintypes.POINT()
                             user32.GetCursorPos(ctypes.byref(cursor))
                             before_sale = current() if safe() else None
-                            if before_sale is not None and (cursor.x,cursor.y)==screen(x,y) and sale==board_plan.replaceable(before_sale,shop_names,budget,blocked_orb) and safe():
+                            if (before_sale is not None and (cursor.x,cursor.y)==screen(x,y)
+                                    and (not blocked_orb or orb_space.still_blocked(before_sale, roster(before_sale)[1], orbs))
+                                    and sale==board_plan.replaceable(before_sale,shop_names,budget,blocked_orb) and safe()):
                                 used.append("SELL")
                                 tap_key("e")
                                 time.sleep(.5)
@@ -5608,9 +5722,7 @@ def main():
                                         board_plan.blocked_reason = ""
                                         board_plan.remember_unit((x, None), None)
                                         if blocked_orb:
-                                            orb_tries.clear()
-                                            orb_deferred.clear()
-                                            used[:] = [k for k in used if k not in ("LOOT_ORB","FULL_ORB")]
+                                            orb_space.released(shop_turns)
                                 continue
                 if resumed_stage==stage:
                     # 無法復原舊程序已執行次數，接回的同一回合不重複花費。
@@ -5790,6 +5902,8 @@ def main():
             time.sleep(max(0.03, (.11 if playing else 1.25) - dt))
 
         if learner and learner.active:
+            if getattr(learner, "pending_rank", None):
+                print(f"[結算待確認] 安全退出前僅讀到一次名次={learner.pending_rank}，未完成雙讀，未結算")
             learner.abort()
         if dirty or (learner and learner.dirty):
             pop.save_all()

@@ -45,6 +45,15 @@ class LiveReviewTests(unittest.TestCase):
         self.assertAlmostEqual(pair[3], .16)
         self.assertIsNone(pair[7])
 
+    def test_first_frame_ring_presence_does_not_fake_contact(self):
+        with patch.object(game, "tactician", side_effect=[(.5,.53), None]):
+            pair, _ = self.pair(.1)
+        self.assertTrue(game.carousel_entered(pair[-1], pair[6]))
+        self.assertIsNone(pair[6])
+        self.assertFalse(game.carousel_contact_result((0., 0.), pair[6], pair[1], 1.1))
+        self.assertFalse(game.carousel_entered(pair[-1], (.5,.72)))
+        self.assertFalse(game.carousel_entered(None, None))
+
     def test_transition_cancels_before_inference(self):
         pair, order = self.pair(.1, (True, False))
         self.assertIsNone(pair)
