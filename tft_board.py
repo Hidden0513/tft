@@ -183,7 +183,7 @@ def roster(frame):
         bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((1,7), np.uint8))
         bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((1,47), np.uint8))
         for x,y,w,h,n in cv2.connectedComponentsWithStats(bright)[2][1:]:
-            if not (58 <= w <= 68 and 3 <= h <= 7 and n >= .88*w*h):
+            if not (58 <= w <= 70 and 3 <= h <= 7 and n >= .88*w*h):
                 continue
             x,y = int(x+340+w//2), int(y+296+h//2)
             if not (490 <= x <= 1440 and 300 <= y <= 627):
@@ -191,9 +191,15 @@ def roster(frame):
             if any(abs(x-a) < 35 and abs(y-b) < 30 for a,b in board):
                 continue
             strip = frame[y-6:y+7,x-25:x+25].max(axis=2) < 82
-            if (strip[:4].sum(axis=1).max() >= 42 and strip[-4:].sum(axis=1).max() >= 42
-                    and badge(frame[y-10:y+12,x-56:x-33])):
-                board.append((x,y))
+            if strip[:4].sum(axis=1).max() < 42 or strip[-4:].sum(axis=1).max() < 42:
+                continue
+            # Coloured counters can join the right tip. Recover the nominal
+            # 63-pixel bar from its left edge, without relaxing badge evidence.
+            left_center = x - int(w)//2 + 31
+            for cx in dict.fromkeys((x, left_center)):
+                if 490 <= cx <= 1440 and badge(frame[y-10:y+12,cx-56:cx-33]):
+                    board.append((cx,y))
+                    break
     return sorted(board, key=lambda p:p[1]), sorted(bench)
 
 
@@ -224,7 +230,8 @@ def has_space(frame):
         return False
     hsv = cv2.cvtColor(frame[225:311,895:1130],cv2.COLOR_BGR2HSV)
     blue = cv2.inRange(hsv,(97,75,145),(127,255,255))
-    return all(cv2.countNonZero(part)>450 for part in (blue[:,:89],blue[:,144:]))
+    # 轉場藍色傳送門可能蓋過左數字與斜線，右數字只採計遠離斜線的部分。
+    return all(cv2.countNonZero(part)>450 for part in (blue[:,:89],blue[:,165:]))
 
 
 def preparation(frame):
@@ -1498,8 +1505,9 @@ class BoardPlan:
             source = next((p for p in bench if bench_slot(p[0]) == slot), None)
             if len(board) == count and intact and visible == slots:
                 return "unchanged", None, source
-            # 未滿席時原格也可能立刻補位。席位不變只能進入雙向認名，不能直接通過。
-            refill = visible == slots and intact
+            # An occupied source can also be an accidental swap into a missed
+            # unit. Two names alone cannot distinguish that from a refill.
+            refill = visible == slots and intact and len(slots) < 9 and has_space(before)
             # 舊棋血條短暫漏讀時仍可追蹤新落點，但不能靠候補減一就認定上棋成功。
             partial = (visible == remaining and len(board) == count
                        and None in matched and len(matched) == count)

@@ -598,12 +598,23 @@ def carousel_badge_pairs(first, second, dt):
         matches = [(p, tile) for p,tile in old
                    if abs(delta(angle(p), angle(target))) <= min(.35, .12+dt*1.3)
                    and cv2.absdiff(icon, tile).mean() <= 25]
-        if len(matches) == 1:
+        if len(matches) == 1 and abs(delta(angle(target), angle(matches[0][0]))) >= .018:
             before.append(matches[0][0])
             now.append(target)
     if len(set(before)) != len(before):
         return [], []
     return before, now
+
+
+def rotating_candidates(before, now, dt):
+    """同圈有移動中的棋子時，排除停在原地的圖示。"""
+    from tft_carousel import ring_motion
+    motion = ring_motion(before, now, dt)
+    if motion:
+        moving = [unit for unit, _, diff in motion[0] if abs(diff) >= .018]
+        if moving:
+            return moving
+    return now
 
 
 def carousel_pair(capture, predict, safe, heading):
@@ -628,9 +639,11 @@ def carousel_pair(capture, predict, safe, heading):
     start = time.monotonic()
     results = predict(frames)
     before, now = (ring_units(r, YOLO_INPUT_SIZE) for r in results)
+    # 排除靜止目標只用於追蹤，接觸覆核仍須看見所有偵測，避免誤判目標消失。
+    candidates = rotating_candidates(before, now, dt)
     elapsed = time.monotonic() - start
     age = time.monotonic() - stamps[1]
-    pick = intercept(before, now, dt, heading) if age < .55 and safe() else None
+    pick = intercept(before, candidates, dt, heading) if age < .55 and safe() else None
     if pick is None and age < .5 and .045 <= dt <= .85 and player is not None and safe():
         a,b = carousel_badge_pairs(first_raw, raw, dt)
         extra = intercept(a, b, dt, heading)
@@ -643,7 +656,8 @@ def carousel_pair(capture, predict, safe, heading):
 
 def carousel_entered(first_player, player):
     # 前幀只在末幀漏讀時補上「曾入圈」。不能代替末幀位置確認接觸或拿牌。
-    return on_ring(player) or (player is None and on_ring(first_player))
+    pos = player if player is not None else first_player
+    return on_ring(pos) and math.hypot((pos[0]-.5)/.178, (pos[1]-.397)/.223) < .91
 
 
 def carousel_wait(used):
@@ -916,6 +930,17 @@ class DraftEvidence:
         return self.arrival or self.initial or (None, False)
 
 
+def draft_departure(previous, stage, slots, board, items, same_tile):
+    """僅供選秀回場對照。場上少一條且其他格完全吻合時，保留同回合較完整的位置。"""
+    if previous and previous[0] == stage and board:
+        old = previous[1][1]
+        if len(old) == len(board) + 1:
+            matches = {same_tile(pos, old) for pos in board}
+            if None not in matches and len(matches) == len(board):
+                board = old
+    return stage, (slots, tuple(board), items)
+
+
 def draft_new_unit(baseline, frames, same_tile):
     """Return a single stable addition, including full-bench overflow to the field."""
     from tft_board import bench_slot
@@ -939,6 +964,18 @@ def draft_new_unit(baseline, frames, same_tile):
             return
     if added[0][0] == added[1][0] and same_tile(added[0][1], [added[1][1]]) is not None:
         return added[1]
+
+
+def draft_inventory_gain(before, frames):
+    """Report an observed component independently of any intended target."""
+    from collections import Counter
+    if before is None or len(frames) != 2:
+        return None
+    prior = Counter(before)
+    a,b = map(Counter, frames)
+    if a != b or prior - a or sum(a.values()) != sum(prior.values()) + 1:
+        return None
+    return next(iter(a - prior))
 
 
 def carousel_return_frames(frame, capture, safe, roster, preparation, *, observations=None):
@@ -973,6 +1010,8 @@ def carousel_receipt(before, first, second):
         return "出發前滿席，無法由候補判定"
     if before < first and len(first) == len(before)+1:
         return f"候補淨增一格（第{next(iter(first-before))+1}格），來源未確認"
+    if before < first:
+        return f"未見單一穩定新增格，新增候選={sorted(slot+1 for slot in first-before)}，來源未確認"
     return "未見單一穩定新增格"
 
 
@@ -4386,7 +4425,7 @@ def main():
                                 carousel_heading = heading
                                 if released:
                                     from tft_carousel import ring_motion
-                                    motion = ring_motion(before, now, dt)
+                                    motion = ring_motion(before, rotating_candidates(before, now, dt), dt)
                                     # The click heading predicts 750 ms ahead of the paired frame.
                                     observed_angle = heading - motion[1]*(.75-draft_age) if motion else None
                                     item = draft_item(last_frame, observed_angle, board_plan.refs)
@@ -4399,20 +4438,31 @@ def main():
                                      pulse(not stopped.is_set()),hp,None,controlling=not stopped.is_set())
                         time.sleep(.15)
                         continue
-                    if (playing and not shop_open and not anvil_pending and "AUGMENT" in used
-                            and "BONUS_CHOICE" not in used and anvil_choice(frame,ocr_engine,board_plan.guide)):
-                        used.append("BONUS_CHOICE")
-                        print("[海克斯] 辨識到追加的裝備選擇")
-                        anvil_pending = True
+                    selected = None
+                    if playing and not shop_open and (anvil_pending is True or (
+                            not anvil_pending and "AUGMENT" in used and "BONUS_CHOICE" not in used)):
+                        try:
+                            selected = anvil_choice(frame, frame_engine, board_plan.guide)
+                        except MatchFrameExpired:
+                            continue
+                        if selected and not anvil_pending:
+                            used.append("BONUS_CHOICE")
+                            print("[海克斯] 辨識到追加的裝備選擇")
+                            anvil_pending = True
                     if playing and anvil_pending:
                         if not shop_open:
-                            selected = anvil_choice(frame,ocr_engine,board_plan.guide) if anvil_pending is True else None
                             if selected and client_bounds(hwnd)==region and not stopped.is_set():
                                 (name,x,y),cards = selected
                                 fresh = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
-                                if (anvil_choice(fresh,ocr_engine,board_plan.guide)==selected and client_bounds(hwnd)==region
-                                        and not stopped.is_set() and not interrupted.is_set() and time.monotonic()-last_hud<6):
-                                    move_and_click(mon_left+x,mon_top+y)
+                                try:
+                                    confirmed = anvil_choice(fresh, frame_engine, board_plan.guide)
+                                except MatchFrameExpired:
+                                    continue
+                                def choice_safe():
+                                    return (scan_safe() and user32.GetForegroundWindow() == hwnd
+                                            and time.monotonic() < min(stop_at, last_hud+6))
+                                if (confirmed == selected and choice_safe()
+                                        and move_and_click(mon_left+x,mon_top+y,guard=choice_safe)):
                                     anvil_pending = "clicked"
                                     print(f"[鐵砧] 候選={cards} 已選={name}")
                                     time.sleep(.65)
@@ -4525,8 +4575,9 @@ def main():
                                 continue
                         home = board_plan.observe(frame,stage)
                         if home and shop_open and stage.endswith("-3") and preparation(frame):
-                            prior_bench = stage, (observed_bench_slots(bench), tuple(board),
-                                                  [k for k,_ in board_plan.components(frame)])
+                            prior_bench = draft_departure(
+                                prior_bench, stage, observed_bench_slots(bench), board,
+                                [k for k,_ in board_plan.components(frame)], board_plan.same_tile)
                         inspect_return = None
                         if pending_carousel and stage != pending_carousel[0]:
                             draft, baseline = pending_carousel
@@ -4539,15 +4590,18 @@ def main():
                                     frame, current, safe, roster, preparation, observations=snapshots)
                             target_kind, unique = draft_evidence.reference()
                             extra_item = False
+                            gained = None
                             if first is not None and baseline:
                                 inspect_return = draft_new_unit(baseline, snapshots, board_plan.same_tile)
-                                extra_item = target_kind is not None and all(
-                                    sum(k == target_kind for k,_ in board_plan.components(img)) == baseline[2].count(target_kind)+1
-                                    for _,_,img in snapshots)
+                                gained = draft_inventory_gain(baseline[2], [
+                                    [k for k,_ in board_plan.components(img)] for _,_,img in snapshots])
+                                extra_item = gained is not None and gained == target_kind
+                            from tft_board import COMPONENT_ITEMS
                             evidence = carousel_receipt(before_slots, first, second)
                             print(f"[選秀回場] {draft}→{stage} 前={before_slots} 回場={first}/{second} 場上={field_count} "
                                   f"{evidence} 初次={draft_evidence.initial} 首次抵達={draft_evidence.arrival} "
-                                  f"目標組件={target_kind} 可見唯一={unique} 庫存吻合={extra_item}，未確認拿到指定棋子")
+                                  f"目標組件={target_kind} 可見唯一={unique} 庫存新增={COMPONENT_ITEMS.get(gained)} "
+                                  f"庫存吻合={extra_item}，未確認拿到指定棋子")
                             # 轉場觀察可能跨過數百毫秒，後續操作必須從新幀開始。
                             if not inspect_return or not home or not preparation(frame):
                                 continue
@@ -4575,8 +4629,10 @@ def main():
                             bar = locate(img)
                             # The detail panel can still hide the last bench bar. Observe
                             # once more even if the first closing frame has no visible bench.
-                            if bar is None and safe():
-                                time.sleep(.10)
+                            for delay in (.10, .18) if field else (.10,):
+                                if bar is not None or not safe():
+                                    break
+                                time.sleep(delay)
                                 if not safe():
                                     return img, None
                                 img = current()
@@ -4699,7 +4755,12 @@ def main():
                             opened = False
                             if safe():
                                 chk = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
-                                opened = (not shop_visible(chk, ocr_engine)) or bool(anvil_choice(chk, ocr_engine, board_plan.guide))
+                                try:
+                                    opened = (not shop_visible(chk, frame_engine)) or bool(
+                                        anvil_choice(chk, frame_engine, board_plan.guide))
+                                except MatchFrameExpired:
+                                    print(f"[鐵砧] {stage} E 已送出，覆核中斷，下一幀重新確認選單")
+                                    return True, True
                             print(f"[鐵砧] {stage} {reason} ({ax},{ay}) 已送出 E 開啟確認={opened}")
                             return True, opened
 

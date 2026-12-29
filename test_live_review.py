@@ -13,6 +13,70 @@ from tft_board import BoardPlan
 
 
 class LiveReviewTests(unittest.TestCase):
+    def test_portal_over_slash_does_not_signal_an_open_slot(self):
+        from tft_board import has_space
+        f = np.zeros((1057,1920,3),np.uint8)
+        f[235:300,900:1058] = (245,145,60)
+        self.assertFalse(has_space(f))
+        f[235:300,1080:1100] = (245,145,60)
+        self.assertTrue(has_space(f))
+
+    def test_counter_on_blood_bar_requires_rank_at_nominal_center(self):
+        from tft_board import roster
+        f = np.zeros((1057,1920,3),np.uint8)
+        f[695:700,377:440] = (0,204,0)
+        f[556:561,937:1006] = (0,220,0)
+        f[543:557,1001:1006] = (0,210,0)
+        self.assertEqual(roster(f)[0], [])
+        for dx in (14,20):
+            f[558:561,912+dx:914+dx] = (52,100,240)
+        self.assertEqual(roster(f)[0], [(968,558)])
+        f[552:556,937:1000] = 255
+        self.assertEqual(roster(f)[0], [])
+
+    def test_occupied_source_does_not_prove_deployment(self):
+        import tft_board
+        for seats,blue in ((8,False),(9,True)):
+            plan = BoardPlan(0)
+            plan.known[408] = "艾克"
+            bench = [(408+i*121,690) for i in range(seats)]
+            board = [(575,360)]
+            after = (board+[(957,585)],bench)
+            inspect = Mock(side_effect=["艾克","逆命"])
+            with patch.object(tft_board,"roster",side_effect=[(board,bench),after,after]), \
+                    patch.object(tft_board,"has_space",return_value=blue):
+                result = plan.verify_bench_frames(
+                    ("BENCH",(408,738),(957,635),1),object(),[1,2], inspect_slot=inspect)
+            self.assertIsNone(result)
+            inspect.assert_not_called()
+
+    def test_wait_for_clear_release_and_ignore_static_target(self):
+        self.assertFalse(game.carousel_entered(None,(.496,.614)))
+        self.assertTrue(game.carousel_entered(None,(.554,.468)))
+        def at(a):
+            return (.5+.111*math.cos(a),.397+.132*math.sin(a),.8)
+        old,now = [at(-.8),at(.5)], [at(-.8),at(.65)]
+        self.assertEqual(game.rotating_candidates(old,now,.2),[now[1]])
+
+    def test_report_only_one_consistent_inventory_addition(self):
+        self.assertEqual(game.draft_inventory_gain([8,1],[[1,8,8],[8,1,8]]),8)
+        self.assertIsNone(game.draft_inventory_gain([1],[[1,7],[1,8]]))
+        self.assertIsNone(game.draft_inventory_gain([1],[[8,7],[8,7]]))
+        self.assertIsNone(game.draft_inventory_gain([],[[7,8],[7,8]]))
+
+    def test_full_bench_overflow_with_one_hidden_old_unit(self):
+        slots = set(range(9))
+        bench = [(408+i*121,690) for i in range(9)]
+        old = [(563,580),(696,580)]
+        prev = ("3-3",(slots,old,[]))
+        data = game.draft_departure(prev,"3-3",slots,old[1:],[1],BoardPlan.same_tile)
+        frames = [(old+[(832,580)],bench,None)]*2
+        self.assertEqual(game.draft_new_unit(data[1],frames,BoardPlan.same_tile),(True,(832,580)))
+        for stage,field in (("4-3",old[1:]),("3-3",[(900,580)])):
+            next_data = game.draft_departure(prev,stage,slots,field,[1],BoardPlan.same_tile)
+            self.assertEqual(next_data[1][1],tuple(field))
+        self.assertIn("[1, 3]",game.carousel_receipt(slots-{0,2},slots,slots))
+
     def test_chest_relocated_in_tray_without_scanning_trait_names(self):
         plan = BoardPlan(0)
         luma = np.array([[80,45,55,46,112,129],[171,117,139,87,128,61],
@@ -204,6 +268,7 @@ class LiveReviewTests(unittest.TestCase):
             a[320:341,x:x+21] = (30,40,240) if flip else (230,55,20)
             return a
         a,b = frame(626),frame(633)
+        self.assertEqual(game.carousel_badge_pairs(a,a,.16),([],[]))
         old,new = game.carousel_badge_pairs(a,b,.16)
         self.assertEqual((len(old),len(new)),(1,1))
         self.assertIsNotNone(game.intercept(old,new,.16))
