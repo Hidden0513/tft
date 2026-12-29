@@ -129,6 +129,8 @@ class OfflineActionFlow(unittest.TestCase):
             board.append(self.added)
         else:
             bench.append((528,699))
+            if self.bought:
+                img[240:285,910:940] = img[240:285,1070:1100] = (245,145,60)
         if self.bought:
             bench.append((408,690))
         for x,y in board+bench:

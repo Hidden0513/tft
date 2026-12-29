@@ -98,6 +98,27 @@ def empty_tile(board, back, source=None):
                  if all(abs(x-u)>85 or abs(y-v-48)>52 for u,v in board)), None)
 
 
+def placement(model, board_plan, board, name, source=None):
+    """Use the selected lineup's tile when compatible with the learned role."""
+    p = probability(model, board_plan, name)
+    coach = getattr(board_plan, "formation_coach", None)
+    hint = None
+    if coach and coach.primary and name:
+        hint = board_plan.guide.position(name, getattr(board_plan, "formation_level", None))
+    uncertain = p is None or .30 < p < .70
+    if uncertain and not hint and (source or p is None):
+        return None
+    back = hint[0] >= 2 if uncertain and hint else p >= .5
+    if source and back == (source[1] >= 475):
+        return None
+    if hint and (hint[0] >= 2) == back:
+        row, col = hint
+        x, y = sorted(COLUMNS)[col], ROWS[row]
+        if all(abs(x-u)>85 or abs(y-v-48)>52 for u,v in board):
+            return x,y
+    return empty_tile(board, back, source)
+
+
 def correction(model, board_plan, board, used):
     if used.count("POSITION") >= 2 or getattr(board_plan, "pending_pair", None):
         return None
@@ -105,11 +126,9 @@ def correction(model, board_plan, board, used):
     for x,y in board:
         name = board_plan.roles.get((x,y))
         p = probability(model, board_plan, name)
-        if p is None or .30 < p < .70 or (p >= .5) == (y >= 475):
-            continue
-        dest = empty_tile(board, p >= .5, (x,y))
+        dest = placement(model, board_plan, board, name, (x,y))
         if dest:
-            choices.append((abs(p-.5), (x,y+48), dest))
+            choices.append((abs(p-.5) if p is not None else 0., (x,y+48), dest))
     if choices:
         _, src, dest = max(choices)
         return "POSITION", src, dest, sum(y<475 for _, y in board)

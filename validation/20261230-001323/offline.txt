@@ -1,0 +1,53 @@
+20261230-001323 | 離線驗收
+py -3.12 -X utf8 -c "import tft_runtime,unittest; unittest.main(module=None)" discover -q
+Ran 665 tests in 57.723s
+OK
+
+實戰紀錄 SHA256 c342643d69bf2a875b4434fb311b8ea806294ae3344816d764eaee713c535918
+
+遊戲內容區截圖 43 張。2 張無場上棋，排除轉場。41 張滿席，權貴之甲均在備戰席第 8 格。
+人口提示 40 張無空位，1 張升等後 7/8 有空位。43 張升級道具特徵符合第 489 列。
+原圖只存本機。這批影像參與校準，實際點擊、拖曳與入帳待下場核對。
+
+檔名（尾數為當時讀到的場上與候補血條數） | 重播場上 | 重播候補 | 灰砧格位 | 藍色缺人口
+client004654-6-7.jpg | 7 | 8 | 7 | True
+client004743-7-6.jpg | 8 | 7 | 1,7 | False
+client004747-7-6.jpg | 8 | 7 | 1,7 | False
+client004751-7-6.jpg | 8 | 7 | 1,7 | False
+client004755-7-6.jpg | 8 | 7 | 1,7 | False
+client004759-7-6.jpg | 8 | 7 | 1,7 | False
+client004803-7-6.jpg | 8 | 7 | 1,7 | False
+client004807-7-6.jpg | 8 | 7 | 1,7 | False
+client004933-8-6.jpg | 9 | 7 | 1,7 | False
+client004937-8-6.jpg | 9 | 7 | 1,7 | False
+client004941-9-6.jpg | 9 | 7 | 1,7 | False
+client004945-9-6.jpg | 9 | 7 | 1,7 | False
+client004949-9-6.jpg | 9 | 7 | 1,7 | False
+client004953-9-6.jpg | 9 | 7 | 1,7 | False
+client004957-9-6.jpg | 9 | 7 | 1,7 | False
+client005050-7-6.jpg | 8 | 7 | 1,7 | False
+client005054-7-6.jpg | 8 | 7 | 1,7 | False
+client005058-7-6.jpg | 8 | 7 | 1,7 | False
+client005102-7-6.jpg | 8 | 7 | 1,7 | False
+client005106-7-6.jpg | 8 | 7 | 1,7 | False
+client005110-7-6.jpg | 8 | 7 | 1,7 | False
+client005114-7-6.jpg | 8 | 7 | 1,7 | False
+client005118-7-6.jpg | 8 | 7 | 1,7 | False
+client005211-7-6.jpg | 8 | 7 | 1,7 | False
+client005215-7-6.jpg | 8 | 7 | 1,7 | False
+client005219-7-6.jpg | 8 | 7 | 1,7 | False
+client005223-7-6.jpg | 8 | 7 | 1,7 | False
+client005256-7-6.jpg | 8 | 7 | 1,7 | False
+client005300-7-6.jpg | 8 | 7 | 1,7 | False
+client005304-7-6.jpg | 8 | 7 | 1,7 | False
+client005308-7-6.jpg | 8 | 7 | 1,7 | False
+client005312-7-6.jpg | 8 | 7 | 1,7 | False
+client005316-7-6.jpg | 8 | 7 | 1,7 | False
+client005320-7-6.jpg | 8 | 7 | 1,7 | False
+client005405-8-6.jpg | 8 | 7 | 1,7 | False
+client005409-8-6.jpg | 8 | 7 | 1,7 | False
+client005413-8-6.jpg | 8 | 7 | 1,7 | False
+client005417-8-6.jpg | 8 | 7 | 1,7 | False
+client005421-8-6.jpg | 8 | 7 | 1,7 | False
+client005425-8-6.jpg | 8 | 7 | 1,7 | False
+client005429-8-6.jpg | 8 | 7 | 1,7 | False

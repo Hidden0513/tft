@@ -9,7 +9,7 @@ from tft_board import BoardPlan
 from tft_evaluator import GameState, UnitState
 from tft_live_bridge import LiveCommanderBridge
 from tft_ppo_brain import PPOBrain
-from tft_ppo_env import A_BUY, A_END, A_LEVEL, A_REROLL, Shared, N_ACTIONS
+from tft_ppo_env import A_BUY, A_END, A_LEVEL, A_REROLL, A_SELL_BENCH, Shared, N_ACTIONS
 from tft_position_learning import correction, empty_tile, examples, fit, probability
 
 
@@ -45,6 +45,28 @@ class FormationTests(unittest.TestCase):
         data = {"gamedata":{"champions":[{"key":"x"}]},
                 "comps":[{"boards":{"a":{"status":"ok","units":[{"key":"x","pos":[3,2]}]}}}]*2}
         self.assertEqual(len(examples(data)[1]),1)
+
+    def test_guide_position_must_be_empty_and_consistent_with_learned_role(self):
+        from types import SimpleNamespace
+        from tft_position_learning import placement
+        b = self.board
+        b.formation_coach = SimpleNamespace(primary={"name":"test"})
+        b.formation_level = 6
+        with patch.object(b.guide,"position",return_value=(3,0)):
+            self.assertEqual(placement(self.model,b,[],self.back),(607,635))
+            self.assertNotEqual(placement(self.model,b,[(607,587)],self.back),(607,635))
+            self.assertLess(placement(self.model,b,[],self.front)[1],500)
+
+    def test_finish_item_before_nonessential_swap(self):
+        a, b = self.names(1)[:2]
+        self.board.roles = {(607,441):a,(722,441):b}
+        self.board.known = {408:self.names(5)[0]}
+        self.board.pending_pair = (3,(607,441),"刺藤胸甲")
+        self.board.components = lambda frame: [(3,(32,277))]
+        result = self.bridge.choose_board_plan(
+            self.board,self.frame,2,["EQUIP"],board_positions=list(self.board.roles),
+            bench_positions=[(408,690)],has_open_space=False,stage="2-1",hp=80,gold=20)
+        self.assertEqual(result[:3],("EQUIP",(32,277),(607,489)))
 
     def test_correction_both_directions(self):
         for name,y in ((self.front,587),(self.back,362)):
@@ -123,11 +145,11 @@ class FormationTests(unittest.TestCase):
         return [u.name for u in self.engine.catalog.by_cost[cost]
                 if u.name in self.board.stats and u.slots == 1]
 
-    def economy(self, shop, *, gold=8, level=6, used=(), bench=None, space=False):
+    def economy(self, shop, *, gold=8, level=6, used=(), bench=None, space=False, blocked_orb=False):
         b = self.board
         return self.bridge.decide_economy(
             b, None, shop, gold, level, used, stage="3-2", hp=45,
-            board_positions=list(b.roles), board_full_ui=not space,
+            board_positions=list(b.roles), board_full_ui=not space, blocked_orb=blocked_orb,
             bench_positions=bench if bench is not None else [(x, 690) for x in b.known])
 
     def test_level_reopens_deploy_after_two_earlier_drops(self):
@@ -141,7 +163,7 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(move[:2], ("BENCH",(529,737)))
 
     def test_deploy_does_not_depend_on_stale_board_population_prompt(self):
-        """A missed blue population hint must not suppress a valid bench move."""
+        """An offline planner without a live HUD can rely on its supplied roster."""
         a, b = self.names(1)[:2]
         self.board.roles = {(607,441): a}
         self.board.known = {408: b}
@@ -152,6 +174,26 @@ class FormationTests(unittest.TestCase):
             has_open_space=False, stage="2-2", allow_equip=False)
         self.assertIsNotNone(move)
         self.assertEqual(move[:2], ("BENCH", (408,737)))
+
+    def test_live_missed_field_bar_cannot_authorize_a_deploy(self):
+        a,b = self.names(1)[:2]
+        self.board.roles = {(607,441):a}
+        self.board.known = {408:b}
+        action = self.plan(2,False)
+        self.assertFalse(action and action[0]=="BENCH")
+        self.assertEqual(self.plan(2,True)[0],"BENCH")
+
+    def test_two_anvils_force_clearance_before_buying_non_merge(self):
+        names = self.names(1)
+        self.board.roles = {(607+i*115,441):n for i,n in enumerate(names[:6])}
+        self.board.anvil_slots = {0,6}
+        bars = [(408+121*i,690) for i in (1,2,3,4,5,7,8)]
+        self.assertEqual(self.board.pressure_inspection(bars,"5-3",[]),bars[0])
+        self.board.known = {x:n for (x,_),n in zip(bars,names[6:9])}
+        decision = self.economy([self.names(4)[0]],bench=bars)
+        self.assertIn("推演席位=7/7 判滿=True",self.bridge.economy_trace)
+        self.assertEqual(decision.act_code,"SELL")
+        self.assertIn(decision.sell_target[2],names[6:9])
 
     def test_affordable_empty_slot_precedes_more_xp_or_roll(self):
         names = self.names(1)
@@ -226,6 +268,7 @@ class FormationTests(unittest.TestCase):
         shop = [self.names(3)[0]]
         self.assertNotEqual(self.economy(shop, gold=39, level=5).act_code, "F_LEVEL")
         self.assertIn("升等可用=False", self.bridge.economy_trace)
+        self.assertIn("刷新=上場數超過等級", self.bridge.economy_trace)
         self.assertIn("衝突=True", self.bridge.economy_trace)
         self.economy(shop, gold=39, level=6)
         self.assertIn("升等可用=True", self.bridge.economy_trace)
@@ -243,6 +286,60 @@ class FormationTests(unittest.TestCase):
         self.board.held[names[6]] = ("component",)
         bars = [(408+121*i,690) for i in range(9)]
         self.assertIsNone(self.economy([self.names(3)[0]],bench=bars).sell_target)
+
+    def test_orb_does_not_force_sale_of_pair_gear_core_or_fresh_purchase(self):
+        names = self.names(1)
+        self.board.roles = {(607+i*115,441):n for i,n in enumerate(names[:6])}
+        bars = [(408+121*i,690) for i in range(9)]
+        self.board.known = {408:names[0],529:names[6],650:names[7],771:names[8]}
+        self.board.held[names[6]] = ("component",)
+        self.bridge.just_bought_this_stage.add(names[7])
+        def route(name):
+            return (1., True) if name == names[8] else (0., False)
+        with patch.object(self.engine, "unit_route_weight", side_effect=route):
+            self.assertIsNone(self.economy([names[10]],bench=bars,blocked_orb=True).sell_target)
+            self.board.known[892] = names[9]
+            result = self.economy([names[10]],bench=bars,blocked_orb=True)
+            self.assertEqual(result.sell_target[2], names[9])
+
+    def test_clear_one_reserve_before_multi_burst_xp_without_chain_selling(self):
+        bars = [(408+121*i,690) for i in range(9)]
+        self.board.roles = {(500+i*115,441):n for i,n in enumerate(self.names(4)[:7])}
+        self.board.known = {408:self.names(1)[0],529:self.names(1)[1]}
+        self.bridge.last_level = 7
+        self.bridge.live_xp = 0
+        with patch.object(self.engine, "unit_route_weight", return_value=(0.,False)):
+            result = self.economy([self.names(1)[3]],gold=98,level=7,bench=bars)
+            self.assertIn("F_LEVEL=", self.engine.economy_trace)
+            self.assertEqual(result.act_code, "SELL", self.engine.economy_trace)
+            failed = self.economy([self.names(1)[3]],gold=98,level=7,bench=bars,used=["SELL","SELL_UNCONFIRMED"])
+            self.assertIsNone(failed.sell_target)
+            self.assertIn("前次空位未確認",self.bridge.economy_trace)
+            ready = self.economy([self.names(1)[3]],gold=98,level=7,bench=bars[:-1],used=["SELL"])
+            self.assertIsNone(ready.sell_target)
+            self.assertIn("已騰位",self.bridge.economy_trace)
+
+    def test_stage_3_5_full_bench_with_pair_and_two_star_reserve(self):
+        # 3-5 second decision. Reconstruct the visible state and legal actions.
+        def unit(name, star=1, gear=()):
+            return UnitState(name, star, len(gear), item_names=gear, star_source="badge")
+        state = GameState(
+            stage="3-5", hp=91, gold=81, level=6, xp=max(0,self.engine.catalog.xp_needed(6)-32),
+            board=(unit("古拉格斯",gear=("海妖之怒","離子星火","石像鬼磐核")),
+                   unit("歐拉夫",gear=("均等法衣",)),unit("卡桑帝"),unit("卡特蓮娜"),
+                   unit("馬爾札哈"),unit("睿娜妲．格萊斯克")),
+            bench=(unit("古拉格斯"),unit("賈克斯"),unit(None),unit(None),unit("尤娜拉",2))
+                  + (unit(None),)*4,
+            shop=("法洛士","卡特蓮娜","姍娜","莉莉亞","阿姆姆"))
+        result = self.decide(state, [A_LEVEL,A_REROLL,A_SELL_BENCH,A_SELL_BENCH+1])
+        self.assertNotEqual(result.act_code, "SELL")
+        self.assertIn("保留賈克斯",self.engine.economy_trace)
+        bars = [(408+121*i,690) for i in range(9)]
+        self.board.roles = {(500+i*115,441):u.name for i,u in enumerate(state.board)}
+        self.board.known = {408:"古拉格斯",529:"賈克斯"}
+        self.board.panel_star = ("尤娜拉",2)
+        self.board.remember_panel(bars[4],"尤娜拉")
+        self.assertEqual(self.board.pressure_inspection(bars,"3-5",["FULL_INSPECT"]),bars[2])
 
     def test_first_purchase_on_full_board_requires_stable_field(self):
         unit = self.names(1)[0]

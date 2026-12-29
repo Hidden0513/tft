@@ -56,6 +56,14 @@ class OrbSpaceTests(unittest.TestCase):
 
 
 class ShopTurnTests(unittest.TestCase):
+    def test_upgrade_reviews_full_board_once_without_stealing_orb_retry(self):
+        turns = game.ShopTurns()
+        turns.after_purchase = True
+        used = ["SHOP_2"]
+        self.assertFalse(turns.check_deploy(used,False,False))
+        self.assertTrue(turns.check_deploy(used,False,True))
+        self.assertFalse(turns.check_deploy(used,False,True))
+
     def setUp(self):
         self.turns = game.ShopTurns()
         self.prep = dict(shop_open=True, home=True, board=[(800,385)], bench=[(408,680)],

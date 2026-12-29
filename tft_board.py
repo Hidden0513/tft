@@ -1,5 +1,6 @@
 """獨立 TFT 備戰期。所有座標以本場 1920 x 1057 內容區為基準。"""
 import json
+from collections import Counter
 from dataclasses import replace
 from time import monotonic
 from tft_unit_memory import Evidence, UnitMemory, badge
@@ -162,7 +163,8 @@ def roster(frame):
     if frame.shape[:2] != (1057, 1920):
         return [], []
     hsv = cv2.cvtColor(frame[296:741, 340:1560], cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (42, 105, 90), (85, 255, 255))
+    raw = cv2.inRange(hsv, (42, 105, 90), (85, 255, 255))
+    mask = raw
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 5), np.uint8))
     board, bench = [], bench_bars(mask[24:],hsv[24:])
     for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:]:
@@ -176,6 +178,25 @@ def roster(frame):
                 if w < 59 or h < 5 or n < .62*w*h or not badge(frame[y-10:y+12,x-56:x-33]):
                     continue
             board.append((x,y))
+    # Closing joins the left badge or the scenery to otherwise intact bars.
+    # Keep a second pass on the unjoined strokes, including raised bench bars.
+    strokes = cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((1, 47), np.uint8))
+    for x,y,w,h,n in cv2.connectedComponentsWithStats(strokes)[2][1:]:
+        if not (59 <= w <= 67 and 3 <= h <= 7 and n >= .85*w*h):
+            continue
+        x,y = int(x+340+w//2), int(y+296+h//2)
+        reserve = 636 <= y <= 733
+        if reserve:
+            slot = bench_slot(x)
+            if not (0 <= slot < 9 and abs(x-(408+121*slot))<=22) or any(bench_slot(a)==slot for a,_ in bench):
+                continue
+        elif not (490 <= x <= 1440 and 300 <= y <= 627) or any(
+                abs(x-a)<35 and abs(y-b)<30 for a,b in board):
+            continue
+        strip = frame[y-6:y+7,x-25:x+25].max(axis=2) < 82
+        if strip[:4].sum(axis=1).max() >= 42 and strip[-4:].sum(axis=1).max() >= 42 and badge(
+                frame[y-10:y+12,x-56:x-33]):
+            (bench if reserve else board).append((x,y))
     # A green terrain patch can join the entire bar to the scenery. Isolate
     # horizontal strokes, then require the rank badge and both black borders.
     if bench:
@@ -231,7 +252,15 @@ def has_space(frame):
     hsv = cv2.cvtColor(frame[225:311,895:1130],cv2.COLOR_BGR2HSV)
     blue = cv2.inRange(hsv,(97,75,145),(127,255,255))
     # 轉場藍色傳送門可能蓋過左數字與斜線，右數字只採計遠離斜線的部分。
-    return all(cv2.countNonZero(part)>450 for part in (blue[:,:89],blue[:,165:]))
+    if cv2.countNonZero(blue[:,165:]) <= 450:
+        return False
+    if cv2.countNonZero(blue[:,:89]) > 450:
+        return True
+    # A portal can hide the numerator. The right digit and the helmet to the
+    # left of the portal still light up on a true gap (7/8 after buying XP).
+    helmet = cv2.cvtColor(frame[225:311,745:823],cv2.COLOR_BGR2HSV)
+    return cv2.countNonZero(blue[:,165:]) > 1200 and cv2.countNonZero(
+        cv2.inRange(helmet,(97,75,165),(127,255,255))) > 1700
 
 
 def preparation(frame):
@@ -251,7 +280,18 @@ _STEEL_PROFILE = np.array([
     [[62,81,108],[56,66,93],[70,82,102],[73,91,132]]], dtype=np.uint8)
 
 
-def steel_anvil(frame, bench):
+# The side facing the camera changes with bench column (5-2 to 6-2).
+_STEEL_SIDE = np.array([
+    [[67,116,120],[130,133,131],[98,124,126],[69,121,125]],
+    [[93,115,123],[152,144,140],[135,134,133],[92,115,124]],
+    [[87,112,136],[152,148,141],[144,137,136],[92,118,137]],
+    [[69,83,109],[93,92,107],[104,98,109],[83,103,127]],
+    [[61,76,86],[47,54,88],[46,49,77],[88,111,134]],
+    [[62,75,88],[49,59,99],[53,57,86],[79,99,130]],
+    [[61,73,96],[56,65,92],[68,75,92],[75,92,130]]], dtype=np.uint8)
+
+
+def steel_anvils(frame, bench):
     if frame.shape[:2] != (1057,1920) or not bench:
         return
     occupied = {bench_slot(x) for x,_ in bench}
@@ -261,16 +301,45 @@ def steel_anvil(frame, bench):
         if i in occupied:
             continue
         cx = 408 + 121*i
-        for x in range(cx+11, cx-14, -3):
+        for x in (cx+15, cx-9, *range(cx+11, cx-14, -3)):
             tile = frame[713:797,x-24:x+24]
             grid = cv2.resize(tile, (4,7), interpolation=cv2.INTER_AREA)
             error = cv2.absdiff(grid, _STEEL_PROFILE)
-            if error.mean() > 10 or error[:3].mean() > 12 or error[4:].mean() > 12:
+            side = cv2.absdiff(grid, _STEEL_SIDE)
+            # Red population warning shades only the lowest two grid rows.
+            shaded = side[:5].mean() < 5 and cv2.absdiff(
+                grid[5:], (_STEEL_SIDE[5:]*.4).astype(np.uint8)).mean() < 7
+            if shaded or (side.mean() < 8 and side[:3].mean() < 9 and side[4:].mean() < 9):
+                yield cx-9, 750
+                break
+            if error.mean() > 10 or error[:3].mean() > 13 or error[4:].mean() > 12:
                 continue
             b,g,r = grid.astype(float).transpose(2,0,1)
             if (b[1:3,1].mean() > 128 and b[1:3,1].mean()-r[1:3,1].mean() > 6
                     and (r-b)[4:,1:3].mean() > 22 and g[1:3,1].mean()-g[4:,1:3].mean() > 60):
-                return cx+6, 750
+                yield cx+6, 750
+                break
+
+
+def steel_anvil(frame, bench):
+    return next(steel_anvils(frame, bench), None)
+
+
+def moguls_icon(frame, pos):
+    """Gold armour with a white pauldron and a counter below the bar."""
+    icon = np.array([
+        [[21,67,106],[30,76,108],[25,52,84],[31,82,103]],
+        [[37,135,152],[70,106,114],[68,98,115],[31,84,104]],
+        [[33,109,123],[134,152,150],[111,142,146],[41,60,81]],
+        [[20,79,95],[47,77,91],[60,89,100],[28,79,141]]], np.uint8)
+    x,y = pos
+    for offset in (-30,-4,22):
+        patch = frame[y+10:y+28,x+offset-10:x+offset+10]
+        if patch.shape == (18,20,3):
+            error = cv2.absdiff(cv2.resize(patch,(4,4),interpolation=cv2.INTER_AREA),icon)
+            if error.mean() < 12 and error.max() < 48:
+                return True
+    return False
 
 
 def find_anvil(frame):
@@ -304,7 +373,7 @@ def find_anvil(frame):
     return best[1] if best else None
 
 
-def anvil_choice(frame, engine, guide=None):
+def anvil_choice(frame, engine, guide=None, *, masterwork=False):
     """只對賣砧後的「擇一」卡片列做決策。回傳實際文字中心。"""
     h,w = frame.shape[:2]
     left, top = int(.15*w), int(.78*h)
@@ -323,10 +392,17 @@ def anvil_choice(frame, engine, guide=None):
         elif .89<y/h<.95 and .18<x/w<.82 and 2<=len(text)<=12 and not text.isnumeric():
             cards.append((aliases.get(text,text),x,y))
     cards.sort(key=lambda c:c[1])
-    if not heading or not 3<=len(cards)<=5 or abs(np.mean([c[1] for c in cards])/w-.5)>.025:
+    if not heading or not cards or abs(np.mean([c[1] for c in cards])/w-.5)>.025:
+        return
+    if masterwork:
+        from tft_strategy import clean
+        if not guide or len(cards)>3 or any(
+                guide.items.get(clean(name),{}).get("kind") != "radiant" for name,_,_ in cards):
+            return
+    elif not 3<=len(cards)<=5:
         return
     gaps = np.diff([c[1] for c in cards])
-    if min(gaps)<.09*w or max(gaps)>min(gaps)*1.15:
+    if len(gaps) and (min(gaps)<.09*w or max(gaps)>min(gaps)*1.15):
         return
     priority = ["聖光鬼索的狂暴之刃","聖光海克斯科技槍刃","聖光死神之刃","聖光藍Buff","聖光適性神盔",
                 "巨人殺手","最後耳語","海妖之怒","好戰者鎧甲","皇冠守衛",
@@ -359,12 +435,16 @@ class BoardPlan:
         self.failed = {}
         self.merge_failed = set()
         self.inspected = {}
+        self.inspection_cursor = 0
         self.board_inspected = {}
         self.itemized = set()
         self.memory = UnitMemory(bench_slot)
         self.equipment_slots = {}  # 血條座標 -> 已確認成裝佔用的格數，不按棋名共用
+        self.gear_caution = {}  # Recently lost evidence is a veto, never an item credit.
         self.swap_failed = set()
+        self.swap_review = None
         self.special_cache = []
+        self.upgrade_holder = None
         self.special_failed = set()
         self.special_scanned = []
         self.special_scan_limit = 1
@@ -374,6 +454,9 @@ class BoardPlan:
         self.bench_unknown_misses = {}
         self.ghost_bench_slots = set()
         self.bench_failed_slots = set()
+        self.golden_dragon = False
+        self.anvil_slots = set()
+        self.last_field_size = 0
         self.anvil_probed = {}
         self.bad_shop = 0
         self.observed_stage = None
@@ -475,6 +558,12 @@ class BoardPlan:
             return False
         if not confirmed_merge and self.collapsed(bench) and (not stage or stage==self.observed_stage or len(bench)<3):
             return False
+        # At combat end a survivor can cross the bench region. Do not replace a
+        # full formation with the one field and one reserve bar still visible.
+        if (not confirmed_merge and len(bench) <= 2 and len(board)+1 < self.last_field_size
+                and stage == self.observed_stage and not has_space(frame)):
+            return False
+        self.last_field_size = len(board)
         prev_stage = self.observed_stage
         if stage:
             self.observed_stage = stage
@@ -489,6 +578,11 @@ class BoardPlan:
         if self.capacity < 9 or (stage and stage != prev_stage):
             self.merge_failed.clear()
         if stage and stage != prev_stage:
+            if self.upgrade_holder and self.upgrade_holder[0] != prev_stage:
+                self.upgrade_holder = None
+            if self.swap_review and self.swap_review[0] != prev_stage:
+                self.swap_review = None
+            self.gear_caution = {p:v for p,v in self.gear_caution.items() if v[1] == prev_stage}
             # OCR failures apply to this occupant in this round, not the slot forever.
             self.board_unknown_misses.clear()
             self.bench_unknown_misses.clear()
@@ -516,6 +610,8 @@ class BoardPlan:
                 known[u] = names.pop()
                 self.ghost_bench_slots.discard(slot)
         self.known = known
+        prior_gear = [(p, r.name) for p,r in self.memory.field.items()
+                      if r.name and r.slots and self.roles.get(p) == r.name]
         self._sync_equipment_slots(board)
         prior = self.roles
         self.roles = {}
@@ -524,6 +620,22 @@ class BoardPlan:
             if old is not None and self.same_tile(old, board) == pos:
                 self.roles[pos] = prior[old]
         self.memory.sync(self, frame, board, bench)
+        if self.golden_dragon:
+            for field, positions in ((True, board), (False, bench)):
+                for p in positions:
+                    if not moguls_icon(frame, p):
+                        continue
+                    name = self.roles.get(p) if field else self.known.get(p[0])
+                    rec = self.memory.lookup(p, field, name)
+                    if "權貴之甲" not in rec.gear and rec.slots < 3:
+                        self.memory.put(p, field, replace(rec,gear=(*rec.gear,"權貴之甲"),
+                                                         equipped=monotonic(),gear_source="icon"))
+                        print(f"[黃金巨龍] {stage} 權貴之甲 場上={field} 格位={p} 額外人口={int(field)}")
+        for pos,name in prior_gear:
+            match = self.same_tile(pos, board)
+            if not match or not self.memory.lookup(match, True, name).slots:
+                self.gear_caution[pos] = (name,self.observed_stage)
+                print(f"[裝備保護] {self.observed_stage} {name} 原格={pos} 持裝證據中斷，暫緩換下或加裝")
         tiles = {(round(x/40),round(y/40)) for x,y in board}
         for cache in (self.board_unknown_misses, self.board_inspected):
             for tile in set(cache) - tiles:
@@ -540,6 +652,10 @@ class BoardPlan:
         """Replace all keys for one verified slot. None invalidates it for reinspection."""
         x, y = pos
         prior = self.memory.lookup(pos, field, name)
+        if field and name:
+            for old, (holder, _) in list(self.gear_caution.items()):
+                if self.same_tile(pos, [old]) and name != holder:
+                    del self.gear_caution[old]
         if field and (not name or any(n != name for p,n in self.roles.items()
                                       if self.same_tile(pos, [p]))):
             self.equipment_slots.pop(self.same_tile(pos, self.equipment_slots), None)
@@ -619,16 +735,24 @@ class BoardPlan:
 
     def pressure_inspection(self, bench, stage, used, protected=(), failed=()):
         """Spend at most two extra reads when a full bench has too few sale candidates."""
-        if len(bench) != 9 or used.count("FULL_INSPECT") >= 2 or used.count("SELL_MISS") >= 2:
+        if len(bench)+len(self.anvil_slots) != 9 or used.count("FULL_INSPECT") >= 2 or used.count("SELL_MISS") >= 2:
             return None
         occupied = {bench_slot(x) for x, _ in bench}
-        if len(occupied) != 9:
+        if occupied | self.anvil_slots != set(range(9)):
             return None
         blocked = set(failed) | self.ghost_bench_slots
         choices = [(x, y) for x, y in bench if bench_slot(x) not in blocked]
-        available = {self.known[x] for x, _ in choices
-                     if self.known.get(x) and self.known[x] not in protected and self.known[x] not in self.held}
-        if len(available) >= 2 and (len(available) >= 5 or used.count("FULL_INSPECT") >= 1):
+        copies = Counter(self.roles.values())
+        copies.update(self.known[x] for x, _ in bench if x in self.known)
+        available = 0
+        for x, y in choices:
+            name = self.known.get(x)
+            if not name or copies[name] > 1 or name in protected or name in self.held or name in self.targets:
+                continue
+            evidence = self.memory.lookup((x,y), False, name)
+            if evidence.star < 2 and not evidence.gear:
+                available += 1
+        if available >= 5 or (available >= 2 and "FULL_INSPECT" in used):
             return None
         return self.next_inspection(choices, stage)
 
@@ -641,7 +765,10 @@ class BoardPlan:
             and self.bench_unknown_misses.get(bench_slot(x), 0) < 2
         ]
         if unknown:
-            pos = min(unknown,key=lambda p:self.inspected.get(bench_slot(p[0]),""))
+            # Identity invalidation clears inspected[slot]. A separate cursor
+            # prevents recycled slots on the left from starving the right end.
+            pos = min(unknown,key=lambda p:(bench_slot(p[0])-self.inspection_cursor) % 9)
+            self.inspection_cursor = (bench_slot(pos[0])+1) % 9
             self.inspected[bench_slot(pos[0])] = stage
             return pos
 
@@ -656,6 +783,20 @@ class BoardPlan:
             pos = min(unknown, key=lambda p: (self.board_inspected.get((round(p[0]/40), round(p[1]/40)), ""), p[1], p[0]))
             self.board_inspected[(round(pos[0]/40), round(pos[1]/40))] = stage
             return pos
+
+    def sale_veto(self, x, expected, observed):
+        """Consume the fresh details panel before authorizing E."""
+        pos = (x, None)
+        if not observed or observed != expected:
+            self.remember_panel(pos, observed)
+            return "原格棋名未確認"
+        prior = self.memory.lookup(pos, False, observed)
+        if prior.star >= 2 or prior.gear:
+            self.panel_star = None
+            return "原格已有高星或裝備紀錄"
+        self.remember_panel(pos, observed)
+        if self.memory.lookup(pos, False, observed).star >= 2:
+            return "詳情確認為高星棋"
 
     def verify_sale(self,frame,x,expected_len=8):
         board,bench = roster(frame)
@@ -698,6 +839,8 @@ class BoardPlan:
 
     def can_fit(self, name, level, board):
         occupied = sum(self.stats.get(self.roles.get(p),{}).get("slots",1) for p in board)
+        if self.golden_dragon:
+            occupied += sum("權貴之甲" in self.memory.lookup(p, True, self.roles.get(p)).gear for p in board)
         return occupied+self.stats.get(name,{}).get("slots",1)<=level
 
     def replaceable(self,frame,shop,gold,blocked_orb=False):
@@ -810,6 +953,18 @@ class BoardPlan:
                    for row, _, icon in self.special_item_slots(frame))
 
     @staticmethod
+    def upgrade_icon(sig):
+        # Gold diagonal shard on blue. A clipped title alone cannot authorize use.
+        ref = np.array([
+            [[231,179,139],[240,168,134],[228,163,130],[236,169,137]],
+            [[234,158,112],[154,154,143],[82,197,225],[243,175,146]],
+            [[183,98,67],[60,172,208],[97,194,204],[240,133,96]],
+            [[185,77,38],[126,151,136],[195,123,91],[204,106,71]]],np.float32)
+        grid = cv2.resize(sig.reshape(6,6,3).astype(np.float32),(4,4),interpolation=cv2.INTER_AREA)
+        diff = np.abs(grid-ref)
+        return diff.mean()<13 and diff.max()<50
+
+    @staticmethod
     def adaptive_chest(sig):
         # The bright diagonal buckle distinguishes the chest from hammer and reforger icons.
         pattern = np.array([[80,45,55,46,112,129],[171,117,139,87,128,61],
@@ -826,7 +981,8 @@ class BoardPlan:
         if len(slots) >= 3:
             # 保留同批額度，包含可能混在三件徽章中的拆卸器。
             self.special_scan_limit = max(self.special_scan_limit, min(4, len(slots)))
-        for y, point, sig in sorted(slots, key=lambda row: not self.adaptive_chest(row[2])):
+        for y, point, sig in sorted(slots, key=lambda row: not (
+                self.adaptive_chest(row[2]) or self.upgrade_icon(row[2]))):
             if any(self.same_special_icon(sig, old) for old in self.emblem_unconfirmed):
                 continue
             if self.adaptive_chest(sig):
@@ -863,6 +1019,8 @@ class BoardPlan:
         if retry["kind"] == "ignore":
             return retry
         name = first["name"].replace("／", "/")
+        if retry["kind"] == "masterwork" and name in retry["name"]:
+            return retry
         if retry.get("emblem") and name in retry["name"]:
             return retry
         if first["kind"] == "boost" and (
@@ -885,7 +1043,7 @@ class BoardPlan:
                 result.append((text,box,score))
         return result
 
-    def classify_special_tooltip(self, ocr_rows):
+    def classify_special_tooltip(self, ocr_rows, *, icon=None):
         """由懸停提示 OCR 判斷該特殊道具應略過（拆卸／重鑄）還是穿給主力／坦克。"""
         from tft_strategy import clean
         lines = [(normalize(t), p) for t, _, p in ocr_rows if p >= .45 and normalize(t)]
@@ -899,6 +1057,9 @@ class BoardPlan:
         compact = "".join(texts)
         if any(kw in compact for kw in ignore_kws):
             return {"kind": "ignore", "name": texts[0], "role": "none"}
+        if (lines[0][1] >= .75 and (texts[0] == "傑作升級道具" or
+                (texts[0] == "作升級道具" and icon is not None and self.upgrade_icon(icon)))):
+            return {"kind":"masterwork", "name":"傑作升級道具", "role":"carry"}
         if any(k in compact for k in ("寶箱", "道具箱", "裝備箱")):
             if (any(k in compact for k in ("適合", "推薦", "適用", "量身", "最適"))
                     and any(k in compact for k in ("英雄", "持有者", "攜帶者", "裝備者"))
@@ -977,8 +1138,48 @@ class BoardPlan:
             return {"kind": "boost", "name": texts[0] or "特殊道具", "role": infer_role(joined)}
         return {"kind": "unknown", "name": texts[0], "role": "carry"}
 
+    def returned_upgrade(self, item, board):
+        """Only remove the original once the chosen radiant item is seen in the tray."""
+        if not self.upgrade_holder or self.upgrade_holder[3] != item:
+            return
+        _, old, holder, _ = self.upgrade_holder
+        pos = self.same_tile(old, board)
+        if not pos or self.roles.get(pos) != holder or self.missing_gear_evidence(pos,holder):
+            return
+        rec = self.memory.lookup(pos, True, holder)
+        original = item.removeprefix("聖光")
+        if original == item or original not in rec.gear:
+            return
+        gear = list(rec.gear)
+        gear.remove(original)
+        self.memory.put(pos, True, replace(rec,gear=tuple(gear)))
+        key = self.same_tile(pos, self.equipment_slots)
+        used = self.equipment_slots.pop(key,rec.slots)
+        if used > 1:
+            self.equipment_slots[pos] = used-1
+        else:
+            self.itemized.discard(self.same_tile(pos, self.itemized))
+        self.upgrade_holder = None
+        print(f"[傑作升級] 道具欄確認={item} 原持有人={holder} 解除原裝備占位")
+        return pos
+
     def pick_special_target(self, info, board, exclude=()):
         """依道具類型與攻略契合度挑選場上最佳配戴單位。"""
+        if info.get("kind") == "masterwork":
+            craftable = {r[3] for r in self.recipes}
+            eligible = {}
+            for pos in board:
+                name = self.roles.get(pos)
+                if not name or pos in exclude or self.missing_gear_evidence(pos,name):
+                    continue
+                rec = self.memory.lookup(pos,True,name)
+                gear = craftable.intersection(rec.gear)
+                if not gear or rec.part or not rec.gear_source:
+                    continue
+                eligible[pos] = (name in self.targets, rec.star or 1,
+                                 max(self.guide.fit(g,name) for g in gear),
+                                 len(rec.gear),self.priority(name))
+            return max(eligible,key=eligible.get,default=None)
         if info.get("kind") == "chest":
             candidates = [p for p in board if p not in exclude and self.roles.get(p)
                           and not self._is_equip_blacklisted(p)
@@ -1133,8 +1334,12 @@ class BoardPlan:
             previous = frame
         return False if unchanged >= 3 and not changed else None
 
+    def missing_gear_evidence(self, pos, name):
+        return any((not name or name == holder) and self.same_tile(pos, [p]) is not None
+                   for p,(holder,_) in self.gear_caution.items())
+
     def _is_equip_blacklisted(self, pos):
-        return self.equipment_full(pos) or any(
+        return self.equipment_full(pos) or self.missing_gear_evidence(pos,self.roles.get(pos)) or any(
             abs(pos[0] - bx) < 35 and abs(pos[1] - by) < 35 for bx, by in self.equip_failed_targets
         )
 
@@ -1170,6 +1375,13 @@ class BoardPlan:
         if not avail_board:
             return
         policy = getattr(self, "equipment_learner", None)
+        coach = getattr(self, "formation_coach", None)
+        if coach and coach.primary:
+            # A misplaced frontliner is still a tank. Do not give the first
+            # component to an unknown holder merely because of its current row.
+            known = [p for p in avail_board if self.roles.get(p) in self.stats]
+            if known:
+                avail_board = known
         fallback, candidates = None, []
         for a,b,front,result in sorted(self.recipes,key=lambda t:(-self.guide.fit(t[3]), -(t[3] in UNIVERSAL_SLAM_ITEMS))):
             if strict:
@@ -1191,6 +1403,10 @@ class BoardPlan:
                 continue
             guide_targets = [p for p in avail_board if p in self.roles and self.guide.fit(result,self.roles[p])>0]
             row_targets = [p for p in avail_board if (p[1]<475)==front]
+            if coach and coach.primary:
+                role_targets = [p for p in avail_board
+                                if (self.stats.get(self.roles.get(p), {}).get("range", 4) <= 2) == front]
+                row_targets = role_targets or row_targets
             targets = guide_targets or row_targets or avail_board
             if targets:
                 def role_rank(p):
@@ -1214,6 +1430,7 @@ class BoardPlan:
                 if fallback is None:
                     x,y = max(sorted(targets),key=lambda p:(self.guide.fit(result,self.roles[p]) if p in self.roles else 0,
                                                             role_rank(p),
+                                                            self.memory.lookup(p,True,self.roles.get(p)).star if coach else 0,
                                                             holder_rank(p),
                                                             self.priority(self.roles.get(p))))
                     fallback = "EQUIP",src,(x,y+48),key
@@ -1307,6 +1524,8 @@ class BoardPlan:
                 or len(board) != len(old_board) or any(not self.same_tile(p, board) for p in old_board)):
             return "棋盤或候補變動"
         if code == "BENCH":
+            if not has_space(before) or not has_space(latest):
+                return "未連續確認藍色人口空位"
             origin = self.same_tile((sx, sy-47), bench)
             if (not origin or abs(origin[0]-sx) > 8 or abs(origin[1]+47-sy) > 8
                     or len(board) != key or sum(bench_slot(x) == bench_slot(sx) for x,_ in bench) != 1):
@@ -1776,6 +1995,49 @@ class BoardPlan:
             if moved(pos):
                 self.pending_pair = (need, dest, result)
 
+    def review_swap_slots(self, frame, stage, inspect_slot, current, used, budget):
+        """Read current occupants once after a lost exchange. No replay or retrospective credit."""
+        if not self.swap_review or budget <= 0:
+            return False
+        old_stage, tile, slot = self.swap_review
+        self.swap_review = None
+        board, bench = roster(frame)
+        target = self.same_tile(tile, board)
+        reserve = [p for p in bench if bench_slot(p[0]) == slot]
+        if not target or len(reserve) != 1 or self.collapsed(bench):
+            return False
+        if old_stage == stage:
+            self.swap_failed.add((slot, round(tile[0]/40), round(tile[1]/40)))
+        reads = []
+        for field, pos in ((True, target), (False, reserve[0])):
+            if len(reads) >= budget:
+                break
+            if (field and pos in self.roles) or (not field and pos[0] in self.known):
+                continue
+            used.append("FIELD_INFO" if field else "INSPECT")
+            name = inspect_slot(pos[0], pos[1]+48, field=field, verify_only=True)
+            reads.append((field, name, getattr(self, "panel_star", None)))
+            self.panel_star = None
+        if not reads:
+            return False
+        latest = current()
+        if latest is None:
+            return True
+        field_bars, bench_bars = roster(latest)
+        now = self.same_tile(target, field_bars)
+        matches = [p for p in bench_bars if bench_slot(p[0]) == slot]
+        if (not now or len(matches) != 1 or self.collapsed(bench_bars)
+                or not self.same_tile(reserve[0], matches) or len(board) != len(field_bars)
+                or len(bench) != len(bench_bars)):
+            return True
+        for field, name, star in reads:
+            pos = now if field else matches[0]
+            if name:
+                self.panel_star = star
+                self.remember_panel(pos, name, field=field)
+            print(f"[交換補認] {old_stage}→{stage} 場上={field} 位置={pos} 現在棋名={name} 不回填上次結果")
+        return True
+
     def confirm_swap_pair(self, plan, before, inspect_slot, current):
         """只確認指定配對。兩次規劃可能使用同一筆舊棋名，必須另讀兩格詳情。"""
         board_pos, bench_x, bench_name, board_name = plan[3]
@@ -1815,9 +2077,12 @@ class BoardPlan:
         if (reserve, field) != (bench_name, board_name):
             # 只校正看見的身分，絕不把新棋名代入這筆交換指令。
             return None, f"棋名不符或未讀到 候補={reserve} 場上={field}"
+        if self.missing_gear_evidence(latest[0], field):
+            return None, "原格持裝證據中斷"
         return latest, "通過"
 
-    def verify_swap_frames(self, plan, frames, inspect_slot, current, *, retry_drag=None, before=None):
+    def verify_swap_frames(self, plan, frames, inspect_slot, current, *, retry_drag=None, before=None,
+                           recheck_missing=False):
         """核對原交換格。血條只用來定位，交換結果以詳情面板的棋名為準。"""
         board_pos, bench_x, bench_name, board_name = plan[3]
         slot = bench_slot(bench_x)
@@ -1892,6 +2157,20 @@ class BoardPlan:
             # One readable name cannot establish the identity of the other occupant.
             shifted = not self.same_tile(board_pos, [(fx, fy)])
             field_read = inspect_slot(fx, fy + 48, field=True, verify_only=True)
+            # One missing label after an otherwise consistent exchange. Only
+            # reopen that panel, between two checked frames, never drag again.
+            if recheck_missing and ((bench_read == board_name and not field_read)
+                                    or (field_read == bench_name and not bench_read)):
+                fresh = locate(current())
+                if not same_pair(pair, fresh):
+                    return None
+                if not field_read:
+                    x, y = fresh[0]
+                    field_read = inspect_slot(x, y + 48, field=True, verify_only=True)
+                else:
+                    x, y = fresh[1]
+                    bench_read = inspect_slot(x, y + 48, verify_only=True)
+                print(f"[交換覆核] 缺名補讀 候補={bench_read} 場上={field_read}")
             if not (bench_read and field_read):
                 print(f"[交換覆核] 第{attempt+1}次 身分不足 候補={bench_read} 場上={field_read} 偏移={shifted}")
                 return None

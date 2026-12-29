@@ -259,6 +259,81 @@ class IdentityTests(unittest.TestCase):
         retry.assert_not_called()
         self.assertFalse(self.b.roles or self.b.known)
 
+    def test_lost_swap_only_refreshes_current_occupants_within_budget(self):
+        self.b.swap_review = ("2-6",self.dst,self.slot)
+        self.b.known.clear()
+        self.b.roles.clear()
+        used = []
+        reader = Mock(side_effect=["納瑟斯","歐拉夫"])
+        self.assertTrue(self.b.review_swap_slots(1,"2-7",reader,lambda:2,used,2))
+        self.assertEqual(used,["FIELD_INFO","INSPECT"])
+        self.assertEqual(self.b.known[642],"歐拉夫")
+        self.assertEqual(self.b.roles[self.dst],"納瑟斯")
+        self.assertFalse(self.b.review_swap_slots(1,"2-7",reader,lambda:2,used,2))
+        self.assertEqual(reader.call_count,2)
+
+    def test_lost_holder_cannot_be_swapped_as_naked_on_reidentification(self):
+        self.b.observed_stage = "5-1"
+        self.b.record_completed_item(self.dst,"史特拉克手套")
+        self.b.record_completed_item(self.dst,"水銀兜帽")
+        self.roster.return_value = ([(940,390)],[self.src])
+        self.b.observe(1,"5-1")
+        self.roster.return_value = ([self.dst],[self.src])
+        self.b.observe(2,"5-2")
+        pair,reason = self.b.confirm_swap_pair(
+            self.plan,2,Mock(side_effect=["納瑟斯","歐拉夫"]),lambda:3)
+        self.assertIsNone(pair)
+        self.assertIn("持裝",reason)
+        self.assertTrue(self.b._is_equip_blacklisted(self.dst))
+        self.assertFalse(self.b.memory.lookup(self.dst,True,"歐拉夫").gear)
+        self.b.remember_unit(self.dst,"剎雅",field=True)
+        self.assertFalse(self.b._is_equip_blacklisted(self.dst))
+
+    def test_lost_holder_guard_expires_after_recovery_round(self):
+        self.b.gear_caution[self.dst] = ("歐拉夫","5-1")
+        self.b.observed_stage = "5-1"
+        self.b.observe(2,"5-2")
+        self.assertTrue(self.b.missing_gear_evidence(self.dst,"歐拉夫"))
+        self.b.observe(3,"5-3")
+        self.assertFalse(self.b.missing_gear_evidence(self.dst,"歐拉夫"))
+
+    def test_lost_swap_does_not_guess_or_replay_after_transition(self):
+        self.b.swap_review = ("2-6",self.dst,self.slot)
+        self.b.known.clear()
+        self.b.roles.clear()
+        reader = Mock(return_value="納瑟斯")
+        self.assertTrue(self.b.review_swap_slots(1,"2-6",reader,lambda:None,[],1))
+        self.assertEqual(reader.call_count,1)
+        self.assertFalse(self.b.known or self.b.roles)
+        self.assertIn((self.slot,*self.tile),self.b.swap_failed)
+
+    def test_reopen_only_the_missing_label_after_verified_exchange(self):
+        read = Mock(side_effect=["歐拉夫",None,"納瑟斯"])
+        retry = Mock()
+        self.assertTrue(self.b.verify_swap_frames(
+            self.plan,[1,2],read,lambda: 3,retry_drag=retry,before=0,recheck_missing=True))
+        self.assertEqual(read.call_count,3)
+        self.assertTrue(read.call_args.kwargs["field"])
+        self.assertEqual(self.b.roles[self.dst],"納瑟斯")
+        self.assertEqual(self.b.known[642],"歐拉夫")
+        retry.assert_not_called()
+
+    def test_missing_swap_label_does_not_reopen_after_stage_change(self):
+        read = Mock(side_effect=["歐拉夫",None])
+        self.assertIsNone(self.b.verify_swap_frames(
+            self.plan,[1,2],read,lambda: None,before=0,recheck_missing=True))
+        self.assertEqual(read.call_count,2)
+        self.assertFalse(self.b.roles or self.b.known)
+
+    def test_recycled_slots_cannot_starve_the_last_slot(self):
+        self.b.known.clear()
+        bars = [(408+121*i,690) for i in range(9)]
+        for i in range(9):
+            pos = self.b.next_inspection(bars,str(i))
+            self.assertEqual(pos,bars[i])
+            self.b.remember_unit(pos,None)
+        self.assertEqual(self.b.next_inspection(bars,"next"),bars[0])
+
     def test_panel_closing_needs_two_recovered_frames(self):
         self.roster.side_effect = lambda i: ([], []) if i == 2 else ([self.dst], [self.src])
         for frames, allowed in [([2,3,4],True), ([2,None],False), ([2,3,None],False)]:

@@ -506,7 +506,11 @@ class ActionCandidate:
 # =========================================================
 def unit_slots(unit: UnitState, catalog: Catalog) -> int:
     info = catalog.get(unit.name) if unit.name else None
-    return info.slots if info else 1
+    slots = info.slots if info else 1
+    if "權貴之甲" in unit.item_names and "DA_TheGoldenDragon" in getattr(
+            getattr(catalog, "combat_context", None), "cards", ()):
+        slots += 1
+    return slots
 
 
 def unit_cost(unit: UnitState, catalog: Catalog) -> int:

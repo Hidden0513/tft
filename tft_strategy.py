@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import re
 
+MAX_LEVEL_KEYS_PER_BURST = 4
+
 
 @lru_cache(maxsize=1)
 def source():

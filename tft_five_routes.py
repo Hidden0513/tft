@@ -223,6 +223,33 @@ class FiveCoach:
         chase = (r["target"] == 6 and name == r["carry"]) or (self.chasing and name == r["tank"])
         return self.copies[name] + pending < (9 if chase else 3)
 
+    def formation_trace(self, state):
+        """Snapshot only. Purchased copies, duplicates and shop offers are not deployed cores."""
+        field = {u.name for u in state.board if u.name}
+        reserve = {u.name for u in state.bench if u.name} - field
+        rows = []
+        for route in self.routes:
+            core = route["core"]
+            waiting = [n for n in core if n in reserve]
+            unseen = [n for n in core if n not in field and n not in reserve]
+            deployed = sum(n in field for n in core)
+            rows.append(f"{route['name']}={deployed}/{len(core)} 候補={'、'.join(waiting) or '-'} "
+                        f"未見={'、'.join(unseen) or '-'}")
+        return f"五陣場上核心=[{' | '.join(rows)}] 未知場上={sum(not u.name for u in state.board)}"
+
+    def reserve_role(self, name, level):
+        """Only the current route and its active transition justify holding a reserve."""
+        r = self.primary
+        if not r or not name:
+            return ""
+        if name in r["core"] or name in (r["carry"], r["tank"]):
+            return "主陣核心"
+        if self.bonus.get(name, 0.) >= 2.:
+            return "解鎖或成型"
+        if self.profiles[r["name"],level].get(name, 0.) >= .28:
+            return "當前陣容"
+        return ""
+
     def swap_score(self, incoming, outgoing, gain, duplicate):
         if self.learning and any(self.bonus.values()):
             margin=self.bonus.get(incoming,0.)-self.bonus.get(outgoing,0.)

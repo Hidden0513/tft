@@ -31,7 +31,7 @@ from tft_carousel import (
     should_stop_carousel, angle, delta,
 )
 from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match, recheck_replay, lobby_requires_restart
-from tft_strategy import reserve as bank_reserve
+from tft_strategy import reserve as bank_reserve, MAX_LEVEL_KEYS_PER_BURST
 from tft_fly_learning import NormalSessionLearner, resting_pn
 from tft_flylock_ui import ReadoutMonitor, measured_activity
 
@@ -537,10 +537,67 @@ def orb_segment_reaches(route, target, tolerance=12):
 
 def verified_population_gap(plan, level, board, check_board, check_bench):
     """補判藍字漏讀。場上格須一對一對應，兩人口棋不能當作空位。"""
-    if not board or not level or len(check_board) != len(board) or plan.collapsed(check_bench):
+    if (not board or not level or len(check_board) != len(board)
+            or not check_bench or plan.collapsed(check_bench)):
         return False
     matched = {plan.same_tile(p, check_board) for p in board}
     return None not in matched and len(matched) == len(board) and plan.can_fit(None, level, board)
+
+
+def economy_preparation(plan, level, board, bench, blue_gap):
+    # One or two reserves can disappear together at combat start without
+    # crossing collapsed()'s tolerance. Survivors are not population evidence.
+    if not board or plan.collapsed(bench):
+        return False
+    return bool(bench or blue_gap or (not plan.capacity and level and len(board) == level))
+
+
+def burst_expired(index, elapsed):
+    return index > 0 and elapsed >= 7.
+
+
+# 6 x 9 monochrome clock glyphs from the calibrated 1920x1057 HUD.
+# Only a veto for slow operations. Never use the clock to authorize input.
+_CLOCK_GLYPHS = {
+    0:(0xc5a38e38f3c9c,0xe7f3cf3cf37de,0x4493c71c5148c,0x4693c71c714ce),
+    1:(0x67ae18e38e38f,0x67be38e38e39f,0x77ff1c71c71cf,0x23b61861861cf),
+    2:(0x1cfb3cc638c6ff,0xcdb3cc610863f),
+    3:(0x1f18430e0c3cde,0x1f78430e0c3cde),
+    4:(0xe38e7b6fbf186,0x638e596dbf186,0x638e796fff1c7),
+    5:(0x1e41041e0c3cde,0x1f79061e0c3cde), 6:(0x43187b3c714ce,),
+    7:(0x3f8c218430c218,), 8:(0xc4b349e5b3c9c,0xccb249ece3cde), 9:(0x44f1c737c219c,),
+}
+
+
+def short_countdown(frame, stage):
+    if frame.shape[:2] != (1057,1920):
+        return None
+    # Opening rounds have a shorter stage ribbon.
+    left = 1079 if stage.startswith("1-") else 1135
+    mask = np.min(frame[6:28,left:left+26], axis=2) > 108
+    y,x = np.where(mask)
+    if not x.size or not (4 <= x.max()-x.min() <= 11 and 13 <= y.max()-y.min() <= 15):
+        return None
+    crop = mask[y.min():y.max()+1,x.min():x.max()+1].astype(np.float32)
+    bits = cv2.resize(crop,(6,9),interpolation=cv2.INTER_AREA) > .45
+    code = int.from_bytes(np.packbits(bits).tobytes(), "big") >> 2
+    distances = sorted((min((code ^ g).bit_count() for g in glyphs), digit)
+                       for digit,glyphs in _CLOCK_GLYPHS.items())
+    error, digit = distances[0]
+    if error <= 4 and distances[1][0] >= error+2:
+        return digit
+
+
+def board_time_short(plan, seconds, *, pair_checked=False):
+    if not plan or seconds is None:
+        return False
+    # Pair inspection (~3.5s), drag, two names and postflight (~4s).
+    # The second component needs just one drag and verification.
+    if plan[0] == "SWAP":
+        return seconds <= (4 if pair_checked else 8)
+    if plan[0] == "EQUIP":
+        return seconds <= (5 if plan[3][1] is not None else 2)
+    return plan[0] == "POSITION" and seconds <= 3
 
 
 def tactician(frame):
@@ -702,12 +759,14 @@ class ShopTurns:
         self.checked = False
         self.replanned = False
         self.after_level = False
+        self.after_purchase = False
 
     def check_deploy(self, used, visible_gap, eligible):
         """One fresh board review before shopping, never consume a pending orb retry."""
-        if not eligible or not (self.after_level or visible_gap and "GAP_CHECK" not in used):
+        if not eligible or not (self.after_level or self.after_purchase or visible_gap and "GAP_CHECK" not in used):
             return False
         self.after_level = False
+        self.after_purchase = False
         used.append("GAP_CHECK")
         return True
 
@@ -846,6 +905,54 @@ def observed_bench_slots(bars):
     from tft_board import bench_slot
     slots = {bench_slot(x) for x, _ in bars}
     return slots if len(slots) == len(bars) and slots <= set(range(9)) else None
+
+
+def bench_anvil_slots(frame, bars):
+    from tft_board import bench_slot, steel_anvils
+    if not bars or len(bars) >= 9 or observed_bench_slots(bars) is None:
+        return set()
+    slots = {bench_slot(x) for x,_ in steel_anvils(frame, bars)}
+    gold = gold_anvil(frame, bars)
+    if gold:
+        slots.add(bench_slot(gold[0]))
+    return slots
+
+
+def confirm_bench_sale(plan, before_bars, x, current, safe, used, *, sent):
+    """E may be delayed, ignored, or followed by an immediate refill."""
+    from tft_board import bench_slot, roster
+    plan.remember_unit((x, None), None)
+    slot = bench_slot(x)
+    before = observed_bench_slots(before_bars)
+    streak = 0
+    readings = []
+    if not sent:
+        readings.append("按鍵未完整送出")
+    elif before and slot in before:
+        expected = before - {slot}
+        for delay in (.28, .15, .15, .15):
+            time.sleep(delay)
+            if not safe():
+                break
+            frame = current()
+            board, bars = roster(frame)
+            slots = observed_bench_slots(bars)
+            if not board or plan.collapsed(bars):
+                readings.append("畫面切換")
+                break
+            if slots == expected and (anvils := bench_anvil_slots(frame, bars)) and (
+                    slot in anvils or len(bars)+len(anvils) >= 9):
+                readings.append("鐵砧占格")
+                break
+            readings.append(sorted(slots) if slots is not None else "格位重疊")
+            streak = streak + 1 if slots == expected else 0
+            if streak == 2 and safe() and plan.observe(frame):
+                plan.blocked = False
+                plan.blocked_reason = ""
+                return True
+    used.append("SELL_UNCONFIRMED")
+    print(f"[賣出覆核] 格號從0起 目標={slot} 原格={before} 讀值={readings} 清除舊名，本回合停止賣出")
+    return False
 
 
 def bench_tooltip(frame):
@@ -1026,9 +1133,16 @@ class OrbSpace:
     def near(a, b):
         return abs(a[0]-b[0]) < .026 and abs(a[1]-b[1]) < .046
 
-    def observe_stuck(self, ball, bars, candidates):
+    @staticmethod
+    def occupied(frame, bars):
+        slots = observed_bench_slots(bars)
+        if slots is not None and frame is not None and len(slots)<9:
+            slots |= bench_anvil_slots(frame, bars)
+        return slots
+
+    def observe_stuck(self, ball, bars, candidates, frame=None):
         if (self.blocked is not None or any(self.near(ball, p) for p in self.serviced)
-                or observed_bench_slots(bars) != set(range(9))
+                or self.occupied(frame, bars) != set(range(9))
                 or not loot_target_present(ball, candidates, self.near, self.threshold)):
             return False
         self.blocked = ball
@@ -1037,7 +1151,7 @@ class OrbSpace:
     def still_blocked(self, frame, bars, detector):
         if self.blocked is None:
             return False
-        if (observed_bench_slots(bars) == set(range(9))
+        if (self.occupied(frame, bars) == set(range(9))
                 and loot_target_present(self.blocked, detector.find(frame), self.near, self.threshold)):
             return True
         self.blocked = None
@@ -1048,9 +1162,9 @@ class OrbSpace:
         self.serviced.append(self.retry)
         turns.pending = False
 
-    def take_retry(self, candidates, bars):
+    def take_retry(self, candidates, bars, frame=None):
         target, self.retry = self.retry, None
-        slots = observed_bench_slots(bars)
+        slots = self.occupied(frame, bars)
         if (target is not None and slots is not None and len(slots) == 8
                 and loot_target_present(target, candidates, self.near, self.threshold)):
             return next(p for p in candidates if self.near(target, p))
@@ -4439,10 +4553,11 @@ def main():
                         time.sleep(.15)
                         continue
                     selected = None
-                    if playing and not shop_open and (anvil_pending is True or (
+                    if playing and not shop_open and (anvil_pending in (True, "masterwork") or (
                             not anvil_pending and "AUGMENT" in used and "BONUS_CHOICE" not in used)):
                         try:
-                            selected = anvil_choice(frame, frame_engine, board_plan.guide)
+                            selected = anvil_choice(frame, frame_engine, board_plan.guide,
+                                                    masterwork=anvil_pending == "masterwork")
                         except MatchFrameExpired:
                             continue
                         if selected and not anvil_pending:
@@ -4455,7 +4570,8 @@ def main():
                                 (name,x,y),cards = selected
                                 fresh = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
                                 try:
-                                    confirmed = anvil_choice(fresh, frame_engine, board_plan.guide)
+                                    confirmed = anvil_choice(fresh, frame_engine, board_plan.guide,
+                                                             masterwork=anvil_pending == "masterwork")
                                 except MatchFrameExpired:
                                     continue
                                 def choice_safe():
@@ -4463,6 +4579,9 @@ def main():
                                             and time.monotonic() < min(stop_at, last_hud+6))
                                 if (confirmed == selected and choice_safe()
                                         and move_and_click(mon_left+x,mon_top+y,guard=choice_safe)):
+                                    if anvil_pending == "masterwork" and board_plan.upgrade_holder:
+                                        board_plan.upgrade_holder = (*board_plan.upgrade_holder[:3], name)
+                                        print(f"[傑作升級] 已選={name} 等待道具欄覆核")
                                     anvil_pending = "clicked"
                                     print(f"[鐵砧] 候選={cards} 已選={name}")
                                     time.sleep(.65)
@@ -4606,8 +4725,17 @@ def main():
                             if not inspect_return or not home or not preparation(frame):
                                 continue
                         scan_cap = scan_budget_for_round(stage, gold, hp)
+                        # One field identity and one reserve identity can both be
+                        # required for a swap. Neither may be crowded out by a tooltip.
+                        review_unknown = (live_bridge is not None and live_bridge.think_engine.power_search
+                                          and board and bench and not board_plan.collapsed(bench)
+                                          and ("FIELD_INFO" in used or any(p not in board_plan.roles for p in board))
+                                          and any(x not in board_plan.known for x, _ in bench))
+                        if review_unknown:
+                            scan_cap = max(2, scan_cap)
                         def scans_done():
-                            return used.count("INSPECT") + used.count("FIELD_INFO") + used.count("SPECIAL_SCAN")
+                            return (used.count("INSPECT") + used.count("FIELD_INFO")
+                                    + (0 if review_unknown else used.count("SPECIAL_SCAN")))
 
                         def sale_bar(img, x, y):
                             field_bars, bench_bars = roster(img)
@@ -4775,11 +4903,13 @@ def main():
                                 if not special:
                                     special = steel_anvil(frame, bench)
                                     detector, style = steel_anvil, "灰色"
-                            if special and "GOLD_ANVIL_CHECK" not in used:
+                            check_key = f"ANVIL_CHECK_{bench_slot(special[0])}" if special else None
+                            if special and check_key not in used:
                                 chk = current()
                                 if (safe() and preparation(chk) and detector(chk, roster(chk)[1]) == special):
                                     print(f"[鐵砧] {stage} {style}鐵砧占位，英雄={len(bench)} 格位={bench_slot(special[0])+1}")
                                     used.append("GOLD_ANVIL_CHECK")
+                                    used.append(check_key)
                                     sent_a, opened_a = _sell_bench_anvil(*special, style+"三幀確認", detector=detector)
                                     if sent_a and opened_a:
                                         anvil_pending = True
@@ -4864,7 +4994,7 @@ def main():
                                 found_orbs = orbs.find(frame)
                                 orb_sizes = orbs.sizes.copy()
                                 if orb_space.retry is not None:
-                                    target = orb_space.take_retry(found_orbs, bench)
+                                    target = orb_space.take_retry(found_orbs, bench, frame)
                                     print(f"[晶球騰位] {stage} 候補={len(bench)} 原球重新定位={target} 未確認入帳")
                                     loot = [("晶球", target, orbs.find)] if target is not None else []
                                     if target is not None:
@@ -4971,7 +5101,7 @@ def main():
                                     if can_collect(after) and same_loot_stage(after):
                                         if not board_plan.blocked:
                                             orb_backoff.visible_after_move((x, y, orb_sizes[ball]), stage, time.monotonic())
-                                        elif orb_space.observe_stuck(ball, roster(after)[1], remaining_loot):
+                                        elif orb_space.observe_stuck(ball, roster(after)[1], remaining_loot, after):
                                             shop_turns.pending = True
                                             print(f"[晶球騰位] {stage} ({x},{y}) 移動後原球仍在且九格全滿，交回經濟決策")
                                     print(f"[晶球覆核] {stage} ({x},{y}) 仍可見 次數={orb_tries[key]}/2 "
@@ -5046,12 +5176,22 @@ def main():
                                             core_names=_core_now, shop_names=shop_names,
                                         )
                                     return board_plan.plan(img, level, used, allow_swap=True)
+                                remaining = short_countdown(frame, stage)
+                                if (board_plan.swap_review and not check_deploy and not board_plan.pending_pair
+                                        and (remaining is None or remaining > 5)
+                                        and scans_done() < scan_cap and level and len(board) <= level
+                                        and not board_plan.collapsed(bench) and safe()):
+                                    if board_plan.review_swap_slots(frame, stage, inspect_slot,
+                                                                    verified_board_frame, used,
+                                                                    scan_cap - scans_done()):
+                                        continue
                                 # 上棋前優先認名，避免未知棋亂擺角落或上重複棋（受單回合總掃描上限約束）
                                 known_fit = check_deploy and level and any(
                                     board_plan.known.get(x) and board_plan.can_fit(board_plan.known[x], level, board)
                                     for x, _ in bench)
-                                if (level and not known_fit and board_plan.can_fit(None, level, board) and scans_done() < scan_cap
-                                        and safe() and (live_bridge is not None or has_space(frame))):
+                                if (level and not known_fit and (remaining is None or remaining > 4)
+                                        and board_plan.can_fit(None, level, board) and scans_done() < scan_cap
+                                        and safe() and has_space(frame)):
                                     pre_unknown = board_plan.next_inspection(bench, stage)
                                     if pre_unknown:
                                         ux, uy = pre_unknown
@@ -5068,6 +5208,9 @@ def main():
                                             inspect_slot(ux, uy+48, True)
                                             continue
                                 plan = _pick_board_plan(frame)
+                                if board_time_short(plan, remaining):
+                                    print(f"[備戰倒數] {stage} 取幀剩{remaining}秒，略過耗時操作 {plan[0]}")
+                                    plan = None
                                 # 同一筆送出前攔截後讓出一輪，避免一直重讀同一格擋住其他操作。
                                 if deferred_drag is not None:
                                     if plan == deferred_drag:
@@ -5082,6 +5225,9 @@ def main():
                                 if plan and safe():
                                     fresh = current()
                                     if plan != _pick_board_plan(fresh) or not safe():
+                                        continue
+                                    if board_time_short(plan, short_countdown(fresh, stage)):
+                                        print(f"[備戰倒數] {stage} 新幀時間不足，不送出 {plan[0]}")
                                         continue
                                     code,(x,y),(tx,ty),key = plan
                                     if code in ("POSITION","BENCH") and live_bridge is not None and live_bridge.position_model:
@@ -5111,6 +5257,12 @@ def main():
                                         print(f"[交換覆核] {stage} 送出前{'通過' if pair else '取消'} "
                                               f"耗時={time.monotonic()-swap_start:.2f}s 配對={key} 結果={reason}")
                                         if not pair:
+                                            continue
+                                        if not safe():
+                                            continue
+                                        left = short_countdown(current(), stage)
+                                        if board_time_short(plan, left, pair_checked=True):
+                                            print(f"[備戰倒數] {stage} 兩格覆核後剩{left}秒，取消交換")
                                             continue
                                         # 只使用兩格詳情剛確認的棋身，保留原計畫供事後核對。
                                         (x, grab_y), (tx, ty) = swap_drag_points(pair[1], pair[0])
@@ -5188,6 +5340,7 @@ def main():
                                             retry_drag=None if bench_slot(x) in bench_retries else retry_bench,
                                         )
                                         if ok is not True:
+                                            board_plan.bench_failed_slots.add(bench_slot(x))
                                             reason = "原備戰格未移動" if ok is False else "原格與落點無法確認"
                                             print(f"[棋盤] {stage} {label} {plan} 變化符合={ok} 原因={reason}")
                                             continue
@@ -5210,9 +5363,10 @@ def main():
                                         ok = board_plan.verify_swap_frames(
                                             plan, drag_frames(bench_drop=True, deploying=True, swapping=True), inspect_slot,
                                             verified_board_frame,
-                                            retry_drag=retry_swap, before=fresh,
+                                            retry_drag=retry_swap, before=fresh, recheck_missing=True,
                                         )
                                         if ok is None:
+                                            board_plan.swap_review = (stage,key[0],bench_slot(key[1]))
                                             print(f"[棋盤] {stage} {label} {plan} 變化符合=None 原因=兩格位置或棋名無法確認")
                                             continue
                                         if ok and live_bridge is not None:
@@ -5244,7 +5398,10 @@ def main():
                                             continue
                                     print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                     continue
-                                if used.count("SPECIAL_EQUIP") < 4 and board and preparation(frame) and not board_plan.collapsed(bench) and safe():
+                                if remaining is not None and remaining <= 4:
+                                    # Do not spend the last seconds opening additional detail panels.
+                                    scan_cap = 0
+                                if (remaining is None or remaining > 4) and used.count("SPECIAL_EQUIP") < 4 and board and preparation(frame) and not board_plan.collapsed(bench) and safe():
                                     special_acted = False
                                     for sy, (sx, sy_c), ssig, sinfo in board_plan.special_candidates(
                                             frame, scans_done() < scan_cap):
@@ -5274,7 +5431,7 @@ def main():
                                             try:
                                                 ocr_rows = read_ocr(tooltip_engine, tip_crop) if opened and safe() else []
                                                 ocr_rows = board_plan.new_tooltip_rows(frame[tip_roi], tip_crop, ocr_rows)
-                                                sinfo = board_plan.classify_special_tooltip(ocr_rows)
+                                                sinfo = board_plan.classify_special_tooltip(ocr_rows, icon=ssig)
                                                 if (opened and safe() and board_plan.special_scan_limit > 1
                                                         and sinfo["kind"] in ("unknown", "boost")):
                                                     # 小字徽章可能只讀到屬性。限同次提示補讀，不再移動滑鼠。
@@ -5282,7 +5439,7 @@ def main():
                                                                        interpolation=cv2.INTER_CUBIC)
                                                     enlarged_rows = board_plan.new_tooltip_rows(
                                                         frame[tip_roi], tip_crop, read_ocr(tooltip_engine, large), 1.5)
-                                                    retry = board_plan.classify_special_tooltip(enlarged_rows)
+                                                    retry = board_plan.classify_special_tooltip(enlarged_rows, icon=ssig)
                                                     sinfo = board_plan.resolve_special_retry(sinfo, retry)
                                             except MatchFrameExpired:
                                                 print(f"[特殊道具] {stage} 格y={sy} 提示辨識中止，未登記名稱")
@@ -5302,24 +5459,40 @@ def main():
                                                 print(f"[鐵砧] {stage} 裝備欄左鍵開啟 {sinfo['name']} y={sy}")
                                                 special_acted = True
                                                 break
-                                        if sinfo["kind"] not in ("equip", "boost", "chest"):
+                                        if sinfo["kind"] not in ("equip", "boost", "chest", "masterwork"):
                                             continue
                                         chest = sinfo["kind"] == "chest"
+                                        upgrade = sinfo["kind"] == "masterwork"
                                         tried_targets = {t for (fy, t) in board_plan.special_failed if fy == sy}
-                                        target_u = board_plan.pick_special_target(sinfo, board, exclude=tried_targets)
+                                        target_u = None
+                                        if (sinfo["kind"] == "equip" and board_plan.upgrade_holder
+                                                and safe() and board_plan.special_icon_at(current(), sy, ssig)):
+                                            target_u = board_plan.returned_upgrade(sinfo["name"],board)
+                                        if target_u is None:
+                                            target_u = board_plan.pick_special_target(sinfo, board, exclude=tried_targets)
                                         if target_u is None:
                                             if chest and "CHEST_WAIT" not in used:
                                                 used.append("CHEST_WAIT")
                                                 print(f"[裝備寶箱] {stage} 沒有已認名且可裝備的目標，保留原格 y={sy}")
                                             continue
                                         tx, ty = target_u
+                                        if upgrade:
+                                            if "MASTERWORK" in used or (remaining is not None and remaining <= 8):
+                                                continue
+                                            used.append("MASTERWORK")
+                                            holder = board_plan.roles[target_u]
+                                            if inspect_slot(tx,ty+48,field=True,verify_only=True) != holder:
+                                                print(f"[傑作升級] {stage} 目標身分未確認，保留道具")
+                                                special_acted = True
+                                                break
                                         before_sp = verified_board_frame()
                                         bars, reserves = roster(before_sp) if before_sp is not None else ([], [])
                                         wearable = sinfo["kind"] == "equip"
                                         if (not reserves or board_plan.collapsed(reserves)
                                                 or board_plan.same_tile(target_u, bars) != target_u
                                                 or ((wearable or chest) and board_plan.equipment_full(target_u))
-                                                or not board_plan.special_icon_at(before_sp, sy, ssig) or not safe()):
+                                                or not board_plan.special_icon_at(before_sp, sy, ssig) or not safe()
+                                                or (upgrade and short_countdown(before_sp, stage) in range(7))):
                                             print(f"[特殊道具] {stage} 格y={sy} 回合、原格或目標未確認，取消拖曳")
                                             special_acted = True
                                             break
@@ -5327,6 +5500,13 @@ def main():
                                         used.append("SPECIAL_EQUIP")
                                         ok_sp = None
                                         if drag_unit(*screen(sx, sy_c), *screen(tx, ty + 48), guard=safe, check_cursor=True):
+                                            if upgrade:
+                                                board_plan.upgrade_holder = (stage,target_u,holder,None)
+                                                anvil_pending = "masterwork"
+                                                print(f"[傑作升級] {stage} 已拖至={holder} 等待聖光裝備選單，未記入穿裝")
+                                                time.sleep(.75)
+                                                special_acted = True
+                                                break
                                             ok_sp = board_plan.verify_emblem_frames(
                                                 target_u, sinfo["name"], sy, before_sp, drag_frames(equipping=True),
                                                 record_item=wearable)
@@ -5350,7 +5530,10 @@ def main():
                                     if special_acted:
                                         continue
                                 _urgent_econ = (hp is not None and hp <= 30) or (gold is not None and gold >= 70)
-                                if not _urgent_econ and scans_done() < scan_cap and used.count("FIELD_INFO") < (1 if recycle and recycle.state=="search" else 2) and not board_plan.collapsed(bench) and safe():
+                                field_limit = 1 if review_unknown or (recycle and recycle.state=="search") else 2
+                                if ((not _urgent_econ or review_unknown or shop_turns.checked)
+                                        and scans_done() < scan_cap and used.count("FIELD_INFO") < field_limit
+                                        and not board_plan.collapsed(bench) and safe()):
                                     if recycle and recycle.state=="search":
                                         unscanned = [p for p in board if p not in board_plan.roles]
                                         if unscanned:
@@ -5837,7 +6020,7 @@ def main():
                             if burst_idx > 0:
                                 # 一拍可能包含多次 OCR 和兩幀結果確認。保留單筆覆核，
                                 # 連發已耗時時交回外層取新幀，避免延用十多秒前的操作環境。
-                                if time.monotonic() - last_hud >= 7.:
+                                if burst_expired(burst_idx, time.monotonic() - last_hud):
                                     burst_consumed = True
                                     print(f"[經濟診斷] {stage} 已耗時 {time.monotonic()-last_hud:.2f}s，結束連發並重新觀察")
                                     break
@@ -5876,33 +6059,43 @@ def main():
                                 burst_consumed = True
                                 break
                             live_bridge.sync_level(cur_lv, len(cur_board), seen_xp, seen_need)
-                            # Absence of blue text is not positive evidence of a full board.
-                            # Use actual slot costs. Require a fresh level and a second roster
-                            # before allowing a missing hint to override the old full-board path.
+                            # Two identical missed bars can still describe a full board.
                             has_open_now = has_space(canon_now)
-                            if (not has_open_now and cur_lv and cur_board and cur_lv == live_bridge.last_level
+                            if (not has_open_now and cur_lv and cur_board and cur_bench and cur_lv == live_bridge.last_level
                                     and board_plan.can_fit(None, cur_lv, cur_board) and buy_guard()):
                                 check_frame = capture_shop()
                                 if check_frame is not None:
-                                    check_board, check_bench = roster(canonical(check_frame))
-                                    if verified_population_gap(board_plan, cur_lv, cur_board, check_board, check_bench):
+                                    second = canonical(check_frame)
+                                    check_board, check_bench = roster(second)
+                                    if (has_space(second) and observed_bench_slots(cur_bench) is not None
+                                            and observed_bench_slots(cur_bench) == observed_bench_slots(check_bench)
+                                            and verified_population_gap(board_plan, cur_lv, cur_board, check_board, check_bench)):
                                         has_open_now = True
-                                        print(f"[人口覆核] {stage} 藍字缺失，兩幀場上={len(cur_board)} 等級={cur_lv}")
-                            in_prep_now = bool(cur_board and not board_plan.collapsed(cur_bench))
-                            if (in_prep_now and len(cur_bench) == 8 and
-                                    (gold_anvil(canon_now, cur_bench) or steel_anvil(canon_now, cur_bench))):
+                                        print(f"[人口覆核] {stage} 新幀確認藍字，兩幀場上={len(cur_board)} 等級={cur_lv}")
+                            in_prep_now = economy_preparation(board_plan, cur_lv, cur_board, cur_bench, has_open_now)
+                            # OCR can use up the remaining burst budget after the loop-entry check.
+                            if burst_expired(burst_idx, time.monotonic() - last_hud):
+                                burst_consumed = True
+                                print(f"[經濟診斷] {stage} 商店重讀後已耗時 {time.monotonic()-last_hud:.2f}s，交回新幀")
+                                break
+                            board_plan.anvil_slots = bench_anvil_slots(canon_now, cur_bench) if in_prep_now else set()
+                            if board_plan.anvil_slots and len(cur_bench) + len(board_plan.anvil_slots) >= 9:
                                 board_plan.blocked = True
-                                board_plan.blocked_reason = "8名英雄與鐵砧占滿候補"
+                                board_plan.blocked_reason = f"{len(cur_bench)}名英雄與{len(board_plan.anvil_slots)}個鐵砧占滿候補"
                             blocked_orb = orb_space.still_blocked(canon_now, cur_bench, orbs)
+                            seconds = short_countdown(canon_now, stage)
                             allow_sell = bool(
                                 in_prep_now
+                                and (seconds is None or seconds > 3)
                                 and safe()
                                 and (not recycle or recycle.state in ("stop", "done", "search"))
                             )
                             # Normal inspection shares a tight budget with items and field OCR.
                             # A full bench can otherwise have no identifiable sale target at all.
                             if (live_bridge.think_mode and live_bridge.think_engine.power_search
-                                    and allow_sell and not board_plan.recovery and not has_open_now
+                                    and allow_sell and (seconds is None or seconds > 5)
+                                    and not board_plan.recovery and not has_open_now
+                                    and "SELL_UNCONFIRMED" not in used
                                     and used.count("SELL") < 2 and burst_idx + 1 < MAX_ECON_BURST
                                     and buy_guard() and time.monotonic() + 1.5 < buy_deadline):
                                 probe = board_plan.pressure_inspection(
@@ -5929,12 +6122,21 @@ def main():
                                 shop_turns.observed()
                             print(f"[經濟診斷] {stage} 第{burst_idx+1}拍 金幣={gold} 血量={hp} 等級={cur_lv} "
                                   f"備戰判定={in_prep_now} 上場={len(cur_board)} 候補血條={len(cur_bench)} "
+                                  f"鐵砧格={sorted(i+1 for i in board_plan.anvil_slots)} 缺人口={has_open_now} "
                                   f"記憶格數={board_plan.capacity} 已認名={len(board_plan.known)} "
                                   f"滿席鎖定={board_plan.blocked} 連續有空位={board_plan.free_reads} "
                                   f"鎖定來源={board_plan.blocked_reason if board_plan.blocked else '無'} "
                                   f"晶球受阻={blocked_orb} 畫面已過={time.monotonic()-last_hud:.2f}s "
                                   f"{live_bridge.economy_trace} 決策={live_decision.act_code} 說明={live_decision.summary}")
                             if not in_prep_now:
+                                break
+                            if seconds is not None and seconds <= 3 and live_decision.act_code != "WAIT":
+                                burst_consumed = True
+                                print(f"[備戰倒數] {stage} 商店只剩{seconds}秒，取消 {live_decision.act_code} 並重讀")
+                                break
+                            if burst_expired(burst_idx, time.monotonic() - last_hud):
+                                burst_consumed = True
+                                print(f"[經濟診斷] {stage} 推演後超出連發時間，本拍不送出")
                                 break
 
                             # A. 備戰席賣牌，滿席也須確認原格棋名。
@@ -5947,12 +6149,12 @@ def main():
                                 if not safe() or not preparation(current()):
                                     print(f"[經濟執行] {stage} SELL 未送出 重認後控制或備戰結束")
                                     break
-                                if not v_name or v_name != sname:
+                                veto = board_plan.sale_veto(sx, sname, v_name)
+                                if veto:
                                     bslot_err = bench_slot(sx)
-                                    board_plan.remember_unit((sx, None), v_name)
                                     used.append("SELL_MISS")
                                     live_bridge.sell_failed_slots.add(bslot_err)
-                                    print(f"[賣出] {sname} 本格身分重認為 {v_name!r}，略過本格（{sreason}）")
+                                    print(f"[賣出] {sname} 本格身分重認為 {v_name!r}，略過本格（{veto}，{sreason}）")
                                     if used.count("SELL_MISS") < 2:
                                         continue
                                     break
@@ -5963,7 +6165,7 @@ def main():
                                 before_sale = current() if safe() else None
                                 live_bench_bars = roster(before_sale)[1] if before_sale is not None else []
                                 live_bar = sale_bar(before_sale, sx, sy) if before_sale is not None else None
-                                if live_bar is None or not safe():
+                                if live_bar is None or observed_bench_slots(live_bench_bars) is None or not safe():
                                     print(f"[經濟執行] {stage} SELL 未送出 原格血條或控制未確認")
                                     break
                                 tx_s, ty_s = live_bar[0], live_bar[1] + 48
@@ -5978,44 +6180,34 @@ def main():
                                     break
                                 if (user32.GetCursorPos(ctypes.byref(cursor))
                                         and (cursor.x, cursor.y) == screen(tx_s, ty_s) and safe()
-                                        and last_sale is not None and sale_bar(last_sale, sx, sy) is not None and safe()):
+                                        and last_sale is not None and sale_bar(last_sale, sx, sy) is not None
+                                        and observed_bench_slots(roster(last_sale)[1]) == observed_bench_slots(live_bench_bars)
+                                        and safe()):
                                     used.append("SELL")
-                                    tap_key("e")
-                                    print(f"[經濟執行] {stage} SELL 已按鍵 {sname} 候補血條={before_bench_len}")
-                                    time.sleep(.28)
+                                    sent = tap_key("e")
+                                    print(f"[經濟執行] {stage} SELL {'已按鍵' if sent else '按鍵失敗'} {sname} 候補血條={before_bench_len}")
+                                    freed = confirm_bench_sale(board_plan, live_bench_bars, tx_s, current, safe, used, sent=sent)
+                                    print(f"[經濟執行] {stage} SELL 空位確認={freed} 預期剩餘={before_bench_len-1}")
+                                    print(f"[賣出][指揮官] {sname} 空位確認={freed} 原因={sreason}")
+                                    if not freed:
+                                        live_bridge.sell_failed_slots.add(bench_slot(tx_s))
+                                        break
                                     if safe():
-                                        after = current()
-                                        board_plan.observe(after)
-                                        exp_len = max(0, before_bench_len - 1)
-                                        freed = board_plan.verify_sale(after, tx_s, expected_len=exp_len)
-                                        print(f"[經濟執行] {stage} SELL 空位確認={freed} 預期剩餘={exp_len}")
-                                        if freed:
-                                            time.sleep(.15)
-                                            freed = safe() and board_plan.verify_sale(current(), tx_s, expected_len=exp_len)
-                                        print(f"[賣出][指揮官] {sname} 空位確認={freed} 原因={sreason}")
-                                        if freed:
-                                            if safe():
-                                                from tft_recycle import RecycleTrial
-                                                refreshed = current()
-                                                changes = board_plan.returned_slots(before_sale, refreshed)
-                                                if changes:
-                                                    board_plan.recovery = RecycleTrial.from_sale(
-                                                        board_plan, inspect_slot.panel, before_sale, refreshed
-                                                    )
-                                                print(f"[賣出] 裝備欄新增候選格={changes}")
-                                            board_plan.blocked = False
-                                            board_plan.blocked_reason = ""
-                                            live_bridge.confirmed_sale(sname)
-                                            bslot_freed = bench_slot(tx_s)
-                                            board_plan.remember_unit((tx_s, None), None)
-                                            burst_actions_done += 1
-                                            if blocked_orb:
-                                                orb_space.released(shop_turns)
-                                                print(f"[晶球騰位] {stage} 已確認空位，停止商店連發，下一幀先覆核原球")
-                                                break
-                                            continue
-                                    else:
-                                        print(f"[經濟執行] {stage} SELL 送出後控制中斷，空位未確認")
+                                        from tft_recycle import RecycleTrial
+                                        refreshed = current()
+                                        changes = board_plan.returned_slots(before_sale, refreshed)
+                                        if changes:
+                                            board_plan.recovery = RecycleTrial.from_sale(
+                                                board_plan, inspect_slot.panel, before_sale, refreshed
+                                            )
+                                        print(f"[賣出] 裝備欄新增候選格={changes}")
+                                    live_bridge.confirmed_sale(sname)
+                                    burst_actions_done += 1
+                                    if blocked_orb:
+                                        orb_space.released(shop_turns)
+                                        print(f"[晶球騰位] {stage} 已確認空位，停止商店連發，下一幀先覆核原球")
+                                        break
+                                    continue
                                 else:
                                     print(f"[經濟執行] {stage} SELL 未送出 滑鼠、血條或控制未通過")
                                 break
@@ -6068,7 +6260,7 @@ def main():
                                 planned_f = live_decision.level_clicks or afford_f
                                 # Send verified chunks instead of a ten-key burst.
                                 # This avoids flooding the game input queue.
-                                n_f = min(want_f, planned_f, gold // 4, 4)
+                                n_f = min(want_f, planned_f, gold // 4, MAX_LEVEL_KEYS_PER_BURST)
                                 if n_f <= 0:
                                     break
                                 print(f"[指揮官][速射x{n_f}] {stage} {live_decision.summary}")
@@ -6118,8 +6310,10 @@ def main():
                             if burst_buy_checked:
                                 if not confirm_purchase_result(cur_raw, b_code, .16):
                                     break
-                                if live_bridge.think_engine.power_search and has_open_now:
-                                    print(f"[戰力推演] {stage} 空位買入，先複核上棋")
+                                if live_bridge.think_engine.power_search and (
+                                        has_open_now or getattr(live_decision,"review_board",False)):
+                                    shop_turns.after_purchase = True
+                                    print(f"[戰力推演] {stage} 買入已確認，重讀人口、合星與換人機會")
                                     break
                                 continue
                             time.sleep(.16)
@@ -6153,11 +6347,10 @@ def main():
                             verified_name = inspect_slot(x, y, verify_only=True)
                             if not safe():
                                 continue
-                            if not verified_name or verified_name != name:
-                                if verified_name:
-                                    board_plan.remember_unit((x, None), verified_name)
+                            veto = board_plan.sale_veto(x, name, verified_name)
+                            if veto:
                                 used.append("SELL")
-                                print(f"[賣出] 本格身分無法重認，取消 x={x} 預期={name!r} 實讀={verified_name!r}")
+                                print(f"[賣出] {veto}，取消 x={x} 預期={name!r} 實讀={verified_name!r}")
                                 continue
                             time.sleep(.15)
                             if not safe() or match_stage(current(),ocr_engine)!=stage or not safe():
@@ -6168,32 +6361,23 @@ def main():
                             user32.GetCursorPos(ctypes.byref(cursor))
                             before_sale = current() if safe() else None
                             if (before_sale is not None and (cursor.x,cursor.y)==screen(x,y)
+                                    and observed_bench_slots(roster(before_sale)[1]) == set(range(9))
                                     and (not blocked_orb or orb_space.still_blocked(before_sale, roster(before_sale)[1], orbs))
                                     and sale==board_plan.replaceable(before_sale,shop_names,budget,blocked_orb) and safe()):
                                 used.append("SELL")
-                                tap_key("e")
-                                time.sleep(.5)
-                                if safe():
-                                    after=current()
-                                    board_plan.observe(after)
-                                    freed = board_plan.verify_sale(after,x)
-                                    if freed:
-                                        time.sleep(.35)
-                                        freed = safe() and board_plan.verify_sale(current(),x)
-                                    print(f"[賣出] {name} 空位確認={freed} 原因={'晶球' if blocked_orb else '目標牌'}")
-                                    if freed:
-                                        if safe():
-                                            from tft_recycle import RecycleTrial
-                                            refreshed=current()
-                                            changes = board_plan.returned_slots(before_sale,refreshed)
-                                            if changes:
-                                                board_plan.recovery=RecycleTrial.from_sale(board_plan,inspect_slot.panel,before_sale,refreshed)
-                                            print(f"[賣出] 裝備欄新增候選格={changes}")
-                                        board_plan.blocked = False
-                                        board_plan.blocked_reason = ""
-                                        board_plan.remember_unit((x, None), None)
-                                        if blocked_orb:
-                                            orb_space.released(shop_turns)
+                                sent = tap_key("e")
+                                freed = confirm_bench_sale(board_plan, roster(before_sale)[1], x, current, safe, used, sent=sent)
+                                print(f"[賣出] {name} 空位確認={freed} 原因={'晶球' if blocked_orb else '目標牌'}")
+                                if freed:
+                                    if safe():
+                                        from tft_recycle import RecycleTrial
+                                        refreshed=current()
+                                        changes = board_plan.returned_slots(before_sale,refreshed)
+                                        if changes:
+                                            board_plan.recovery=RecycleTrial.from_sale(board_plan,inspect_slot.panel,before_sale,refreshed)
+                                        print(f"[賣出] 裝備欄新增候選格={changes}")
+                                    if blocked_orb:
+                                        orb_space.released(shop_turns)
                                 continue
                 if resumed_stage==stage:
                     # 無法復原舊程序已執行次數，接回的同一回合不重複花費。
@@ -6297,6 +6481,8 @@ def main():
                                     print(f"[海克斯] 選擇後商店恢復={recovered}")
                                     if recovered and live_bridge is not None and 0 <= aug_idx < len(labels):
                                         live_bridge.confirm_augment(labels[aug_idx])
+                                        if labels[aug_idx] == "黃金巨龍":
+                                            board_plan.golden_dragon = True
                                 elif shop_visible(after,ocr_engine):
                                     _,_,balance = parse_shop_and_hud(after,ocr_engine,None,None)
                                     ok = balance is not None and gold is not None and balance<gold

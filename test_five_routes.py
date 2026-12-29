@@ -7,7 +7,7 @@ import numpy as np
 from tft_board import BoardPlan
 from tft_evaluator import GameState, UnitState
 from tft_five_routes import BOOK, ROUTES, equipment_fit
-from tft_ppo_env import Shared, N_ACTIONS, A_END, A_BUY, A_REROLL
+from tft_ppo_env import Shared, N_ACTIONS, A_END, A_BUY, A_REROLL, A_LEVEL, A_SELL_BENCH
 from tft_think_engine import ThinkEngine
 from train_five_routes import fit
 
@@ -46,6 +46,14 @@ class FiveRoutesTests(unittest.TestCase):
             for lv,line in route["lineups"].items():
                 self.assertLessEqual(len(line),int(lv))
                 self.assertTrue(all(self.cat.get(n) for n in line))
+
+    def test_formation_trace_excludes_duplicates_and_shop_offers(self):
+        a,b,c = self.kayle["core"]
+        state = GameState(level=8,gold=149,board=units([a,a,None]),bench=units([b]),shop=(c,))
+        trace = self.coach.formation_trace(state)
+        self.assertIn(f"迅捷凱爾=1/3 候補={b} 未見={c}",trace)
+        self.assertIn("未知場上=1",trace)
+        self.assertIn("迅捷凱爾=3/3", self.coach.formation_trace(replace(state,board=units([a,b,c]))))
 
     def test_each_final_line_is_selectable_and_guides_equipment(self):
         for r in self.coach.routes:
@@ -176,3 +184,55 @@ class FiveRoutesTests(unittest.TestCase):
         self.engine.update_comp_routes(enriched)
         self.assertTrue(self.coach.stable)
         self.assertEqual(state.board[0].items,1)
+
+    def test_no_off_route_pair_if_two_stars_still_cannot_play(self):
+        board = tuple(UnitState(n,2) for n in self.jhin["lineups"]["8"])
+        state = GameState(8,83,board=board,bench=units(["塔里克"]),
+                          shop=("塔里克",),stage="4-5",hp=86)
+        self.assertEqual(self.decide(state,A_BUY).act_code,"WAIT")
+        self.assertIn("略過塔里克",self.engine.economy_trace)
+        full = replace(state,bench=units(["塔里克"]*2+[None]*7),shop=())
+        self.assertEqual(self.decide(full,A_SELL_BENCH).act_code,"SELL")
+        for pair in (units(["燼"]*2), (UnitState("塔里克",items=1),UnitState("塔里克")),
+                     (UnitState("塔里克",star_source="unknown"),UnitState("塔里克"))):
+            self.assertEqual(self.decide(replace(full,bench=pair+full.bench[2:]),A_SELL_BENCH).act_code,"WAIT")
+
+    def test_stage_5_1_keep_transition_when_other_safe_discards_exist(self):
+        self.coach.primary = self.jhin
+        u = UnitState
+        state = GameState(7,73,stage="5-1",hp=97,
+            board=(u("李星"),u("塔里克",2,2),u(None),u("馬爾札哈",1,2),
+                   u("睿娜妲．格萊斯克",2,3),u("剎雅",1,2),u("奈德麗")),
+            bench=(u("雷尼克頓"),u("約瑞科"),u("希格斯",2),u("馬爾札哈"),u("雷尼克頓"),
+                   u("洛克"),u(None,2),u("卡桑帝"),u("加里歐")),
+            shop=("凱莎","達瑞文","卡桑帝","姬亞娜","拉克絲"))
+        result = self.decide(state,A_LEVEL,A_REROLL,*(A_SELL_BENCH+i for i in (0,1,3,4,5,7,8)))
+        self.assertEqual(self.coach.primary["name"],"古典")
+        self.assertIn(result.sell_bench_idx,(1,5),self.engine.economy_trace)
+        self.assertIn("優先出售陣外牌",self.engine.economy_trace)
+
+    def test_immediate_merge_beats_reroll_and_schedules_review(self):
+        state = GameState(4,26,board=units(["賽特","歐拉夫","塔里克","尤娜拉"]),
+                          bench=units(["歐拉夫"]),shop=("歐拉夫",),stage="2-2")
+        rec = self.decide(state,A_BUY,A_LEVEL,A_REROLL)
+        self.assertEqual(rec.act_code,"SHOP_1")
+        self.assertIn("三合一",rec.reason)
+        self.assertTrue(rec.review_board)
+
+    def test_breakpoint_purchase_triggers_full_board_review(self):
+        s = GameState(3,22,board=units(["伊莉絲","歐拉夫","吶兒"]),
+                      shop=("塔里克",),stage="2-2",hp=90)
+        rec = self.decide(s,A_BUY)
+        self.assertEqual(rec.act_code,"SHOP_1")
+        self.assertIn("Juggernaut×2",rec.reason)
+        self.assertTrue(rec.review_board)
+
+    def test_defensive_recipe_uses_known_melee_even_when_rows_are_reversed(self):
+        plan = BoardPlan(0)
+        self.coach.primary = self.jhin
+        self.coach.bind(plan)
+        plan.guide.fit = lambda *args: 0
+        plan.roles = {(715,400):"燼",(920,600):"卡桑帝"}
+        plan.components = lambda frame: [(3,(32,277)),(3,(32,330))]
+        result = plan.equip(None,list(plan.roles))
+        self.assertEqual(result[2],(920,648))

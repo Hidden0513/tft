@@ -13,6 +13,39 @@ from tft_board import BoardPlan
 
 
 class LiveReviewTests(unittest.TestCase):
+    def test_clock_filters_late_starts_and_allows_finishing_recipe(self):
+        frame = np.zeros((1057,1920,3),np.uint8)
+        self.assertIsNone(game.short_countdown(frame,"4-1"))
+        # Canonical 2-6 countdown, sampled as a binary mask.
+        glyph = np.array([[int(c) for c in row] for row in (
+            "01111111111","11111111110","11000001110","00000001110","00000001100",
+            "00000011100","00000011000","00000111000","00000110000","00001110000",
+            "00001110000","00001100000","00011100000","00011100000","00111100000"
+        )],np.uint8)
+        frame[10:25,1142:1153] = glyph[:,:,None]*210
+        self.assertEqual(game.short_countdown(frame,"3-5"),7)
+        self.assertIsNone(game.short_countdown(frame,"1-3"))
+        frame[10:25,1135:1140] = 210
+        self.assertIsNone(game.short_countdown(frame,"3-5"))
+        self.assertFalse(game.board_time_short(("SWAP",),None))
+        self.assertFalse(game.board_time_short(("SWAP",),9))
+        self.assertTrue(game.board_time_short(("SWAP",),7))
+        self.assertFalse(game.board_time_short(("SWAP",),5,pair_checked=True))
+        self.assertTrue(game.board_time_short(("SWAP",),4,pair_checked=True))
+        self.assertFalse(game.board_time_short(("BENCH",),3))
+        self.assertTrue(game.board_time_short(("POSITION",),2))
+        self.assertTrue(game.board_time_short(("EQUIP",None,None,(4,2)),4))
+        self.assertFalse(game.board_time_short(("EQUIP",None,None,(2,None)),4))
+
+    def test_clock_recognizes_white_zero_at_round_boundary(self):
+        frame = np.zeros((1057,1920,3),np.uint8)
+        rows = ("0000010000","0001111100","0011001110","0110000111","0110000111",
+                "1110000011","1110000011","1110000011","1110000011","1110000011",
+                "0110000011","0110000111","0111000110","0011111100","0001111000")
+        frame[10:25,1143:1153] = np.array([[int(c) for c in row] for row in rows])[:,:,None]*225
+        self.assertEqual(game.short_countdown(frame,"3-4"),0)
+        self.assertTrue(game.board_time_short(("EQUIP",None,None,(2,None)),0))
+
     def test_swap_identity_matching_tolerates_vertical_bar_drift(self):
         from pc_tft_fly_v3_yolo import match_roster_slot
         self.assertEqual(match_roster_slot(963, 562, [(964, 590)], field=True), (964, 590))
@@ -467,6 +500,24 @@ class LiveReviewTests(unittest.TestCase):
         plan.stats = {"double": {"slots":2}}
         plan.roles = {board[0]: "double"}
         self.assertFalse(gap(board))
+
+    def test_combat_survivor_does_not_trigger_buy_with_hidden_small_bench(self):
+        plan = BoardPlan(0)
+        survivor = [(960,440)]
+        for level in (3,4):
+            plan.capacity = 2
+            self.assertFalse(game.verified_population_gap(plan,level,survivor,survivor,[]))
+            self.assertFalse(game.economy_preparation(plan,level,survivor,[],False))
+            self.assertTrue(game.economy_preparation(plan,level,survivor,[(406,690)],False))
+        plan.capacity = 0
+        self.assertTrue(game.economy_preparation(plan,3,survivor,[],True))
+        self.assertTrue(game.economy_preparation(plan,1,survivor,[],False))
+        self.assertFalse(game.economy_preparation(plan,3,survivor,[],False))
+
+    def test_shop_read_consumes_burst_budget(self):
+        self.assertFalse(game.burst_expired(0,8.69))
+        self.assertFalse(game.burst_expired(2,6.9))
+        self.assertTrue(game.burst_expired(2,8.69))
 
     def test_unconfirmed_orb_only_yields_after_retry_or_full_bench(self):
         for confirmed, attempts, blocked, pending in (

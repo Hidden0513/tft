@@ -1,5 +1,6 @@
 """離線測試。只使用陣列與本機分類器，不送出鍵鼠輸入。"""
 import unittest
+from unittest.mock import patch
 import tft_runtime
 import numpy as np
 from tft_board import BoardPlan, preparation, has_space, find_anvil, anvil_choice, roster
@@ -36,6 +37,50 @@ class BoardTest(unittest.TestCase):
         self.assertFalse(self.plan.verify_sale(after,529))
         self.assertEqual(self.plan.returned_slots(self.frame,after),[4])
         self.assertIsNone(self.plan.replaceable(after,[],0,True))
+
+    def test_sale_recheck_protects_upgraded_or_replaced_unit(self):
+        self.plan.panel_star = ("莉莉亞", 2)
+        self.assertTrue(self.plan.sale_veto(408, "莉莉亞", "莉莉亞"))
+        self.assertEqual(self.plan.memory.reserve[0].star, 2)
+        self.assertTrue(self.plan.sale_veto(408, "莉莉亞", "婕莉"))
+        self.assertEqual(self.plan.known[408], "婕莉")
+        self.assertIsNone(self.plan.sale_veto(408, "婕莉", "婕莉"))
+
+    def sale_sequence(self, frames, *, anvil=False, sent=True):
+        import pc_tft_fly_v3_yolo as game
+        def make(missing):
+            img = self.frame.copy()
+            for i in range(9):
+                if i != missing:
+                    x = 408+121*i
+                    img[687:693,x-31:x+31] = (0,200,0)
+            return img
+        before = make(None)
+        self.plan.observe(before)
+        self.plan.known = {408:"莉莉亞",529:"婕莉"}
+        self.plan.inspected[0] = "4-5"
+        used = ["SELL"]
+        stream = iter(make(i) for i in frames)
+        with patch.object(game.time, "sleep"), patch("tft_board.steel_anvils",return_value=[(414,750)] if anvil else []):
+            freed = game.confirm_bench_sale(self.plan, roster(before)[1], 408, stream.__next__,
+                                           lambda: True, used, sent=sent)
+        self.assertEqual(self.plan.known, {529:"婕莉"})
+        self.assertNotIn(0, self.plan.inspected)
+        self.assertEqual("SELL_UNCONFIRMED" in used, not freed)
+        self.assertEqual(self.plan.blocked, not freed)
+        return freed
+
+    def test_slow_sale_needs_two_matching_frames(self):
+        self.assertTrue(self.sale_sequence([None,None,0,0]))
+
+    def test_failed_key_is_not_a_sale(self):
+        self.assertFalse(self.sale_sequence([], sent=False))
+
+    def test_refill_and_wrong_slot_do_not_confirm_sale_or_keep_old_name(self):
+        self.assertFalse(self.sale_sequence([0,None,1,1]))
+
+    def test_anvil_without_health_bar_is_not_free_space(self):
+        self.assertFalse(self.sale_sequence([0], anvil=True))
 
     def test_inspect_again_when_slot_reused(self):
         self.assertEqual(self.plan.next_inspection([(408,700)],"2-5"),(408,700))
