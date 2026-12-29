@@ -22,6 +22,27 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(queue, "_queue_lines", side_effect=[buttons or [self.replay], header]):
             return queue.recover_post_match(self.frame, None, queue_mode="ranked", pending=True)
 
+    def test_update_notice_blocks_start_and_post_result_fallback(self):
+        self.frame[:, :, 0] = 100
+        self.frame[1300:1340:3, 1800:2090] = (8, 12, 203)
+        lobby = ("TFT 積分對戰配對大廳", [], {"開始": (2300, 1330)}, None)
+        with patch.object(agent, "match_stage", return_value=None), \
+             patch.object(agent, "observe_lobby", return_value=lobby) as scan, \
+             patch.object(agent, "recover_post_match", return_value=lobby), \
+             patch.object(queue, "read_ocr", return_value=[
+                 ("有可用更新，請重啟遊戲以套用新", None, .85), ("版本", None, .75)]) as ocr:
+            for fallback in (False, True):
+                scan.return_value = ("未辨識", [], {}, None) if fallback else lobby
+                result = agent.classify_client(self.frame, None, "ranked", fallback, False)
+                self.assertEqual(result, (None, "TFT 更新待重啟", {}, None))
+            ocr.return_value = [("更新公告", None, .99)]
+            scan.return_value = lobby
+            self.assertEqual(agent.classify_client(self.frame, None, "ranked", False, False)[2], lobby[2])
+            ocr.reset_mock()
+            self.frame[:, :, 2] = 0
+            self.assertFalse(queue.lobby_requires_restart(self.frame, None))
+            ocr.assert_not_called()
+
     def test_closed_shop_skips_six_discarded_reads_and_keeps_hp(self):
         box = np.array([[4, 10], [48, 10], [48, 84], [4, 84]])
         engine = Mock(return_value=([(box, "87", .99)], None))
@@ -40,6 +61,33 @@ class RecoveryTests(unittest.TestCase):
                              (["甲", "", "丙", "丁", "戊"], 94, 23))
             self.assertEqual(run.call_count, 7)
             self.assertIs(run.call_args.args[0], agent._read_match_tile)
+            self.assertEqual([call.args[1][2:] for call in run.call_args_list],
+                             [()] * 5 + [(192,), (160,)])
+
+    def test_stage_strip_uses_small_reader_without_changing_lobby_ocr(self):
+        self.frame[:, :, 2] = 100
+        ocr = Mock()
+        with patch.object(agent, "_client_engine", return_value=ocr), \
+             patch.object(agent, "_small_text_ocr", return_value=(None, None)) as strip, \
+             patch.object(agent, "observe_lobby", return_value=("未辨識", [], {}, None)) as lobby:
+            agent._isolated_client_scan(self.frame, "ranked", False, False, "cuda")
+            self.assertEqual(strip.call_args.args[1], 192)
+            self.assertTrue(strip.call_args.kwargs["raw"])
+            self.assertIs(lobby.call_args.args[1], ocr)
+
+    def test_shop_buttons_use_cpu_at_full_size_and_cards_keep_gpu(self):
+        reader = agent.AugmentReader()
+        engine = reader.match_engine("3-2", "cuda", lambda: True, float("inf"))
+        with patch.object(reader, "_run", side_effect=[
+                [("購買經驗值", None, .96), ("重抽", None, .97)],
+                [("購買經驗值", None, .96)], []]) as run:
+            self.assertTrue(agent.shop_visible(self.frame, engine))
+            self.assertFalse(agent.shop_visible(self.frame, engine))
+            engine(self.frame[:40, :80])
+        shop, _, card = run.call_args_list
+        self.assertEqual(shop.args[1][0].shape[:2], (422, 404))
+        self.assertEqual(shop.args[1][1:], ("cpu",))
+        self.assertEqual(card.args[1][1:], ("cuda",))
 
     def test_match_ocr_hang_drops_frame_then_new_worker_recovers(self):
         reader = agent.AugmentReader()

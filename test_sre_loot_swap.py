@@ -105,6 +105,19 @@ class BoardActionTests(unittest.TestCase):
                   "occupied":[self.source,self.dest], "shifted":[(1238,585)]}
         self.enterContext(patch("tft_board.roster",side_effect=lambda f: (scenes[f],[(405,698)])))
 
+    def test_bench_conflict_invalidates_old_identity_even_without_space(self):
+        plan = ("BENCH", (405, 746), (1080, 635), 1)
+        retry = Mock()
+        for final, name in ((None, None), ("occupied", None), ("old", "卡爾瑟斯")):
+            self.b.remember_unit((405, 698), "希格斯")
+            with patch("tft_board.has_space", return_value=False):
+                self.assertIsNone(self.b.verify_bench_frames(
+                    plan, "old", ["old", "old"], inspect_slot=Mock(return_value="卡爾瑟斯"),
+                    current=lambda: final, retry_drag=retry))
+            self.assertEqual(self.b.known.get(405), name)
+            self.assertEqual(self.b.roles, {self.source: "布郎姆"})
+        retry.assert_not_called()
+
     def test_position_preflight_rejects_drift_or_occupied_destination(self):
         self.assertFalse(self.b.drag_ready(self.plan,"old","old"))
         self.assertTrue(self.b.drag_ready(self.plan,"old","shifted"))
@@ -148,6 +161,22 @@ class BoardActionTests(unittest.TestCase):
         self.assertIs(shop.args[0],game._read_match_tile)
         self.assertEqual(first.args[4],16.)
         self.assertEqual(shop.args[4],16.)
+
+    def test_failed_second_piece_cannot_start_a_different_pair_on_same_holder(self):
+        b, p = self.b, self.source
+        b.equipment_slots.clear()
+        b.record_completed_item(p, "精進之矛")
+        b.record_completed_item(p, "精進之矛")
+        b.record_component(p, 1, True)
+        b.pending_pair = (5, p, "鬼索的狂暴之刃")
+        with patch.object(b, "components", return_value=[(8, (32,436)), (5, (32,489))]):
+            plan = b.equip(None, [p])
+            self.assertEqual(plan[3], (5, None, 1, "鬼索的狂暴之刃"))
+            b.record_equip_failure(plan[2])
+            b.equip_failed_targets.clear()
+            b.recipes = [(8, 5, False, "寶石手套")]
+            self.assertIsNone(b.equip(None, [p]))
+            self.assertEqual(b.memory.lookup(p, True, "布郎姆").slots, 3)
 
     def test_equipment_cursor_mismatch_cancels_before_mouse_down(self):
         with patch.object(game,"user32") as user, patch.object(game.time,"sleep"):

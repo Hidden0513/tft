@@ -11,6 +11,22 @@ def orb(x=950, y=500, sim=.9):
     return x/1920, y/1057, sim
 
 
+class OrbBackoffTests(unittest.TestCase):
+    def test_cross_round_repeated_center_only(self):
+        cooldown = game.OrbBackoff()
+        key = (1100, 476, 72)
+        cooldown.visible_after_move(key, "4-7", 0)
+        cooldown.visible_after_move(key, "4-7", 8)
+        self.assertFalse(cooldown.paused(key, 9))
+        cooldown.visible_after_move(key, "5-1", 55)
+        self.assertTrue(cooldown.paused(key, 56))
+        self.assertFalse(cooldown.paused((1100, 476, 120), 56))
+        self.assertFalse(cooldown.paused((1120, 476, 72), 56))
+        self.assertFalse(cooldown.paused(key, 145))
+        cooldown.visible_after_move(key, "6-5", 300)
+        self.assertFalse(cooldown.paused(key, 301))
+
+
 def near(a, b):
     return abs(a[0]-b[0]) < .026 and abs(a[1]-b[1]) < .046
 

@@ -1052,6 +1052,12 @@ class BoardPlan:
                 if kind==need:
                     return "EQUIP",src,(pos[0],pos[1]+48),(kind,None,sum(k==kind for k,_ in parts),result)
             return
+        # 第二件未扣時，原持有人身上仍有散件。再送另一組的第一件會先與舊件合成。
+        # 既有合裝的第二件在上方獨立處理，不能因散件佔第三格而擋下。
+        avail_board = [p for p in avail_board
+                       if not self.memory.lookup(p, True, self.roles.get(p)).part]
+        if not avail_board:
+            return
         policy = getattr(self, "equipment_learner", None)
         fallback, candidates = None, []
         for a,b,front,result in sorted(self.recipes,key=lambda t:(-self.guide.fit(t[3]), -(t[3] in UNIVERSAL_SLAM_ITEMS))):
@@ -1497,16 +1503,25 @@ class BoardPlan:
                 if not observed:
                     print(f"[上棋覆核] 原格={slot} 原棋身分未確認，不補拖")
                     return None
+                if observed != name:
+                    # 關閉面板後已重認原格。末幀失效時不能保留衝突的舊身分或寫入新身分。
+                    self.remember_unit(source, None)
+                    print(f"[上棋覆核] 原格={slot} 記憶={name} 重讀={observed}，清除舊身分，不補拖")
                 final = current()
-                if final is None or not has_space(final):
+                if final is None:
+                    print(f"[上棋覆核] 原格={slot} 末幀回合或商店未確認，不補拖")
                     return None
                 latest, _, bar = observe_drop(final)
                 if latest != "unchanged" or not self.same_tile(source, [bar]):
+                    print(f"[上棋覆核] 原格={slot} 末幀位置變動 狀態={latest} 血條={bar}，不補拖")
                     return None
                 if observed != name:
                     # 原格已有不同棋子，更新觀察供下一次決策，禁止沿用舊指令。
                     replace_source((bar[0], observed))
                     print(f"[上棋覆核] 原格={slot} 棋名已變，已更新辨識，不補拖")
+                    return None
+                if not has_space(final):
+                    print(f"[上棋覆核] 原格={slot} 末幀未確認空位，不補拖")
                     return None
                 retry_frames = retry_drag(bar)
                 if retry_frames is None:

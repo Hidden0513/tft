@@ -187,6 +187,23 @@ def observe_mode_cards(frame, engine):
     return {name: matches[name] for row in rows for name in row if name in matches}
 
 
+def lobby_requires_restart(frame, engine):
+    """灰色開始鍵左側的更新通知。只在紅字存在時局部補讀。"""
+    h, w = frame.shape[:2]
+    notice = frame[round(.885*h):round(.96*h), round(.685*w):round(.822*w)]
+    if not notice.size:
+        return False
+    b, g, r = cv2.split(notice[:, :, :3].astype(np.int16))
+    red = r - np.maximum(b, g)
+    if np.mean(red > 55) < .008:
+        return False
+    ink = np.clip(red * 3, 0, 255).astype(np.uint8)
+    crop = cv2.resize(cv2.cvtColor(255 - ink, cv2.COLOR_GRAY2BGR), None, fx=2, fy=2)
+    msg = "".join(normalize(t) for t, _, p in read_ocr(engine, crop) if p >= .5)
+    return ("更新" in msg or "新版本" in msg) and any(
+        k in msg for k in ("重啟", "重新啟動", "重開", "重新開啟"))
+
+
 def observe_normal_lobby(frame, engine, *, queue_mode="normal"):
     """只有模式標題及右下角開始按鈕相符時，才回報一般對戰。"""
     h, w = frame.shape[:2]

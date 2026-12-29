@@ -304,6 +304,19 @@ class AugmentTargetTests(unittest.TestCase):
         img[27:32,235:248] = 235
         self.assertEqual(tft.visible_augment_tier("資本利得",img,known),"資本利得")
 
+    def test_prismatic_noise_requires_three_visible_bars_and_catalog(self):
+        stem = "潘朵拉的道具"
+        known = tft.augment_catalog_titles()
+        for noise in ("I川I", "！I", "!I"):
+            for bars in (0, 1, 2, 3, 4):
+                image = self.tier_image(bars)
+                for x in (62, 90):
+                    cv2.rectangle(image, (x,16), (x+24,43), (235,235,235), 2)
+                image = np.roll(image, 22, axis=1)
+                self.assertEqual(tft.visible_augment_tier(stem+noise, image, known),
+                                 stem+("III" if bars == 3 else noise))
+                self.assertEqual(tft.visible_augment_tier(stem+noise, image, set()), stem+noise)
+
     def test_tier_must_survive_fresh_and_final_frames(self):
         before = self.before.copy()
         crop = tft.augment_crop(before,*self.card[:2])

@@ -29,6 +29,16 @@ class ShopTurnTests(unittest.TestCase):
         self.turns.picked_up()
         self.assertFalse(self.turns.take(**self.prep))
 
+    def test_board_actions_yield_one_fresh_shop_without_replaying_clicks(self):
+        self.turns.request_observation()
+        self.assertFalse(self.turns.take(**dict(self.prep, transferring=True)))
+        self.assertFalse(self.turns.take(**dict(self.prep, home=False)))
+        self.assertTrue(self.turns.take(**self.prep))
+        self.assertFalse(self.turns.take(**self.prep))
+        self.turns.observed()
+        self.turns.request_observation()
+        self.assertFalse(self.turns.take(**self.prep))
+
     def test_missing_preparation_does_not_consume_pending_turn(self):
         self.turns.picked_up()
         for key, value in (("shop_open",False),("home",False),("board",[]),("bench",[]),

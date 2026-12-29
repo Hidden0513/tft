@@ -30,7 +30,7 @@ from tft_carousel import (
     carousel_visible, ring_units, intercept, tactician, contact, on_ring,
     should_stop_carousel, angle, delta,
 )
-from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match, recheck_replay
+from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match, recheck_replay, lobby_requires_restart
 from tft_strategy import reserve as bank_reserve
 from tft_fly_learning import NormalSessionLearner, resting_pn
 from tft_flylock_ui import ReadoutMonitor, measured_activity
@@ -177,6 +177,11 @@ def read_balance(frame,engine):
     return int(text) if text.isdecimal() and int(text)<=999 else None
 
 
+def _hud_reader(engine, name):
+    """只採用本幀明確註冊的裁切讀取器，其餘 OCR 保持一般呼叫介面。"""
+    return getattr(engine, "__dict__", {}).get(name, engine)
+
+
 def shop_visible(frame, engine, *, native=False):
     # 低解析度的「購買經驗值」容易缺字。先沿用棋盤的取樣網格，
     # 兩個按鈕仍須在同一次 OCR 完整命中，原尺寸重讀保持獨立。
@@ -189,7 +194,8 @@ def shop_visible(frame, engine, *, native=False):
         return False
     sc = _ocr_scale(w)
     tile = area if native else cv2.resize(area, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
-    labels = {normalize(t) for t, _, p in read_ocr(engine, tile) if p >= .75}
+    reader = _hud_reader(engine, "shop_reader")
+    labels = {normalize(t) for t, _, p in read_ocr(reader, tile) if p >= .75}
     return {"購買經驗值", "重抽"} <= labels
 
 
@@ -390,7 +396,7 @@ def observe_client(sct, hwnd, engine, queue_mode="normal", *, after_result=False
     return None, page, buttons, rank
 
 
-def classify_client(frame, engine, queue_mode, after_result, probe):
+def classify_client(frame, engine, queue_mode, after_result, probe, *, stage_engine=None):
     # 出局後上方仍保留回合，先判斷灰階結算遮罩。
     h,w = frame.shape[:2]
     field = frame[int(.19*h):int(.70*h):6,int(.25*w):int(.75*w):6]
@@ -401,7 +407,7 @@ def classify_client(frame, engine, queue_mode, after_result, probe):
         if not after_result and not probe:
             return None, "結算或等待載入", {}, None
     else:
-        stage = match_stage(frame, engine)
+        stage = match_stage(frame, stage_engine if stage_engine is not None else engine)
         if stage and (not after_result or stage.startswith("1-")):
             return stage, None, {}, None
     if probe and not after_result:
@@ -417,6 +423,8 @@ def classify_client(frame, engine, queue_mode, after_result, probe):
         if recovered:
             page, menu, buttons, rank = recovered
             print(f"[續排] 補讀辨識 {page} {list(buttons)}")
+    if "開始" in buttons and lobby_requires_restart(frame, engine):
+        return None, "TFT 更新待重啟", {}, None
     return None, page, buttons, rank
 
 
@@ -431,7 +439,8 @@ def _client_engine(device):
 def _isolated_client_scan(frame, queue_mode, after_result, probe, device, replay_check=False):
     if replay_check:
         return recheck_replay(frame, _client_engine(device), queue_mode)
-    return classify_client(frame, _client_engine(device), queue_mode, after_result, probe)
+    return classify_client(frame, _client_engine(device), queue_mode, after_result, probe,
+                           stage_engine=lambda tile: _small_text_ocr(tile, 192, raw=True))
 
 
 def _press_and_release(down, up, hold, label):
@@ -566,6 +575,24 @@ def carousel_contact_result(track, player, units, now):
     return 1. <= now - stamp <= 2.5 and all(abs(delta(angle(u), heading)) > .45 for u in units)
 
 
+class OrbBackoff:
+    """同尺寸、同中心連續跨回合仍存在時暫緩，保留新目標與稍後重試。"""
+    def __init__(self):
+        self.failed = {}
+
+    def visible_after_move(self, key, stage, now):
+        prev, first, until = self.failed.get(key, (None, now, 0))
+        if now - first > 180:
+            prev, first, until = None, now, 0
+        if prev and prev != stage:
+            first, until = now, now + 90
+            print(f"[晶球覆核] {stage} 中心及尺寸={key} 跨回合仍在，暫緩90秒")
+        self.failed[key] = stage, first, until
+
+    def paused(self, key, now):
+        return key in self.failed and self.failed[key][2] > now
+
+
 class ShopTurns:
     """One round of scheduling. Never store a shop image, action or click target."""
 
@@ -579,6 +606,10 @@ class ShopTurns:
         # pickup cannot be retried or the bench is full.
         if kind == "晶球" and not confirmed and attempts < 2 and not blocked:
             return
+        self.request_observation()
+
+    def request_observation(self):
+        """本回合尚未看過有效商店時，將下一個可用的備戰畫面交給經濟決策。"""
         if not self.checked:
             self.pending = True
 
@@ -1296,13 +1327,14 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=T
         for i in range(5):
             left = 0.250 + 0.105 * i
             shop_names[i] = normalize(extract_ocr_text(ocr_engine, crop(left, 0.958, left + 0.082, 0.999)))
-        gold_text = extract_ocr_text(ocr_engine, crop(0.493, 0.812, 0.519, 0.851)).strip()
+        gold_text = extract_ocr_text(_hud_reader(ocr_engine, "balance_reader"),
+                                     crop(0.493, 0.812, 0.519, 0.851)).strip()
         gold = int(gold_text) if gold_text.isdecimal() and int(gold_text) <= 999 else prev_gold
 
     # 自身血量徽章會隨排行榜位置改變，但比對手的數字更靠左、字體更大。
     hp_area = crop(0.925, 0.145, 0.954, 0.765)
     hp_candidates = []
-    for text, box, score in read_ocr(ocr_engine, hp_area):
+    for text, box, score in read_ocr(_hud_reader(ocr_engine, "hp_reader"), hp_area):
         points = box.reshape(-1, 2)
         center_x = points[:, 0].mean()
         height = np.ptp(points[:, 1])
@@ -1691,6 +1723,9 @@ def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_
     # 保留原有失敗防重送。失焦、換回合或商店未確認時不更新棋盤狀態。
     if not guard():
         return None, None, None, "視窗、控制狀態或期限已變"
+    if visible and not unconfirmed_clear:
+        print(f"[買棋診斷] {stage} SHOP_{slot+1} 候補格={bench_slots(before)}→{bench_slots(frame)} "
+              f"原卡圖變動={replaced(frame, slot)} 其他變動格數={other_changes} 金幣={gold}→{balance}")
     return False if visible and not unconfirmed_clear else None, None, balance, "→".join(trace)
 
 
@@ -2355,7 +2390,7 @@ def augment_catalog_titles():
 
 def visible_augment_tier(label, tile, known):
     """Only restore a catalog II/III suffix with matching, isolated vertical strokes."""
-    match = re.fullmatch(r"([一-鿿]{2,10})([I1|l]{0,3})", label)
+    match = re.fullmatch(r"([一-鿿]{2,10})([I1|l]{0,3}|I川I|[！!]I)", label)
     if not match or not tile.size:
         return label
     stem, suffix = match.groups()
@@ -2387,6 +2422,9 @@ def visible_augment_tier(label, tile, known):
         bars.append((left, top, bw, bh))
         right = left
     count = len(bars)
+    # 稜彩尾碼可能被分成 I川I 或 ！I。只有原圖確實有三條獨立筆畫才能還原。
+    if suffix in ("I川I", "！I", "!I") and count != 3:
+        return label
     if count not in (2,3) or len(suffix) > count or stem + "i"*count not in known:
         return label
     # Require a gap to the last ideograph and a plausible width for the whole stem.
@@ -2816,7 +2854,9 @@ def _read_level_tile(image):
     return _small_text_ocr(image, 224)
 
 
-def _read_match_tile(image, device):
+def _read_match_tile(image, device, short_side=None):
+    if short_side is not None:
+        return _small_text_ocr(image, short_side)
     return read_ocr(_client_engine(device), image)
 
 
@@ -2902,13 +2942,19 @@ class AugmentReader:
 
     def match_engine(self, stage, device, safe, deadline):
         """沿用回合辨識子程序，只傳送裁切。保留 RapidOCR 的文字框與分數。"""
-        def engine(tile):
-            label = f"{stage} 對局OCR {tile.shape[1]}x{tile.shape[0]}"
-            rows = self._run(_read_match_tile, (tile, device), label, safe, deadline, 6.)
+        def engine(tile, *, short_side=None, field="對局", backend=device):
+            label = f"{stage} {field}OCR {tile.shape[1]}x{tile.shape[0]}"
+            args = (tile, backend) if short_side is None else (tile, backend, short_side)
+            rows = self._run(_read_match_tile, args, label, safe, deadline, 6.)
             if rows is None or time.monotonic() >= deadline or not safe():
                 print(f"[對局恢復] {time.strftime('%H:%M:%S')} {label} 中止，整幀作廢", flush=True)
                 raise MatchFrameExpired
             return [(box, text, score) for text, box, score in rows], None
+        # 2K 血量欄 111×1340 如按預設短邊 736 放大，長邊會接近 8900。
+        engine.hp_reader = lambda tile: engine(tile, short_side=160, field="血量", backend="cpu")
+        engine.balance_reader = lambda tile: engine(tile, short_side=192, field="金幣", backend="cpu")
+        # 兩個商店按鈕保留原尺寸、字串與門檻，和數字共用常駐雙執行緒 CPU 模型。
+        engine.shop_reader = lambda tile: engine(tile, field="商店按鈕", backend="cpu")
         return engine
 
     def board_engine(self, stage, device, safe, deadline):
@@ -3305,6 +3351,7 @@ def main():
     if args.wait_opening and not args.play_match:
         parser.error("--wait-opening 需搭配 --play-match")
     queue_mode = "ranked" if args.ranked else "normal"
+    mode_name = "積分" if args.ranked else "一般"
     session = NormalSession(queue_mode=queue_mode) if args.normal_session is not None else None
     if args.resume_stage and (not session or not re.fullmatch(r"[1-9]-[1-7]",args.resume_stage)):
         parser.error("--resume-stage 需搭配 --normal-session 並指定一般場回合")
@@ -3451,7 +3498,7 @@ def main():
     print(f"  族群資料夾：{meta_guard.pop_dir.name}/ | 第 {pop.gen} 代 Fly #{pop.current_idx + 1}")
     print("  快捷鍵：")
     if session:
-        print("    [一般連戰] 只配對一般對戰，切出暫停，F6 停止接管，F9 結束")
+        print(f"    [{mode_name}連戰] 只配對{mode_name}對戰，切出暫停，F6 停止接管，F9 結束")
     elif args.play_match:
         print("    [單場] 僅目前對局，F6 停止接管，F9 結束，不續排不學習")
     elif args.test_match:
@@ -3532,6 +3579,7 @@ def main():
         orb_deferred = {}
         orb_ignore = []
         orb_stuck = {}
+        orb_backoff = OrbBackoff()
         anvil_pending = False
         opening_hits = 0
         if args.wait_opening:
@@ -3625,7 +3673,7 @@ def main():
                 window_kind = tft_window_foreground(mon, hwnd)
                 if session:
                     if stopped.is_set() or not playing or not user32.IsWindow(args.play_match):
-                        print("[一般連戰] 已停止")
+                        print(f"[{mode_name}連戰] 已停止")
                         break
                     if hwnd!=args.play_match or window_kind!="tft":
                         session.last = None
@@ -3752,7 +3800,7 @@ def main():
                                 label,x,y = action
                                 if move_and_click(bounds["left"]+x,bounds["top"]+y,guard=menu_safe):
                                     session.sent(label,time.monotonic())
-                                    print(f"[一般連戰] {page} 已送出 {label} ({x},{y})")
+                                    print(f"[{mode_name}連戰] {page} 已送出 {label} ({x},{y})")
                                 else:
                                     session.until = time.monotonic()+10
                             label_text = f"{page}（確認名次中）" if waiting_rank else page
@@ -3779,7 +3827,7 @@ def main():
                             a,b = map(int,args.resume_stage.split("-"))
                             next_stage = f"{a}-{b+1}" if b<7 else f"{a+1}-1"
                             if stage not in (args.resume_stage,next_stage) or time.monotonic()-last_hud>60:
-                                print(f"[一般連戰] 回合不符，停止接回 {stage}")
+                                print(f"[{mode_name}連戰] 回合不符，停止接回 {stage}")
                                 break
                             if client_bounds(hwnd)!=region or match_stage(cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR),ocr_engine)!=stage:
                                 continue
@@ -3787,7 +3835,7 @@ def main():
                             resumed_stage = args.resume_stage
                             learner.begin(1, stage, resumed=True)
                             args.resume_stage = None
-                            print(f"[一般連戰] 已接回先前一般場 {stage}")
+                            print(f"[{mode_name}連戰] 已接回先前{mode_name}場 {stage}")
                         status = session.stage(stage)
                         if not status:
                             time.sleep(.4)
@@ -3806,6 +3854,7 @@ def main():
                             board_plan = BoardPlan(hwnd)
                             orb_ignore.clear()
                             orb_stuck.clear()
+                            orb_backoff = OrbBackoff()
                             orb_deferred.clear()
                             if live_bridge is not None:
                                 live_bridge.reset_match()
@@ -3815,7 +3864,7 @@ def main():
                             meta_guard.reset_match()
                             anvil_pending = False
                             learner.begin(session.games, stage, resumed=mid_attach)
-                            print(f"[一般連戰] 第 {session.games} 場開始，回合 {stage}{'（中途自動接管）' if mid_attach else ''} "
+                            print(f"[{mode_name}連戰] 第 {session.games} 場開始，回合 {stage}{'（中途自動接管）' if mid_attach else ''} "
                                   f"時間={time.strftime('%H:%M:%S')}", flush=True)
                         progress.observed(session.games, stage, observed_at, time.monotonic())
                     if previous_stage and stage < previous_stage:
@@ -4292,7 +4341,9 @@ def main():
                                 min_sim = 0.0 if is_pve_stage else 0.62
                                 found_orbs = orbs.find(frame)
                                 orb_sizes = orbs.sizes.copy()
-                                loot.extend(("晶球",p,orbs.find) for p in found_orbs if p[2] >= min_sim)
+                                loot.extend(("晶球",p,orbs.find) for p in found_orbs if p[2] >= min_sim
+                                            and not orb_backoff.paused(
+                                                (round(p[0]*1920), round(p[1]*1057), orb_sizes[p]), time.monotonic()))
                                 if found_orbs:
                                     print(f"[晶球掃描] {stage} 門檻={min_sim} 中心/模板像素/相似度="
                                           f"{[(round(p[0]*1920),round(p[1]*1057),orb_sizes[p],round(p[2],3)) for p in found_orbs]}")
@@ -4372,6 +4423,8 @@ def main():
                                             and same_loot_stage(confirm)):
                                         print(f"[{kind}] {stage} ({x},{y}) 同回合連續兩幀消失")
                                         orb_confirmed = kind == "晶球"
+                                        if orb_confirmed:
+                                            orb_backoff.failed.pop((x, y, orb_sizes[ball]), None)
                                         if kind=="金幣" and safe() and shop_open:
                                             ending = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
                                             try:
@@ -4382,6 +4435,8 @@ def main():
                                             print(f"[金幣] {stage} 餘額 {before_gold}→{balance} 增加確認={gain}")
                                         orb_tries[key] = 2
                                 elif not missing and kind == "晶球":
+                                    if not board_plan.blocked and can_collect(after) and same_loot_stage(after):
+                                        orb_backoff.visible_after_move((x, y, orb_sizes[ball]), stage, time.monotonic())
                                     print(f"[晶球覆核] {stage} ({x},{y}) 仍可見 次數={orb_tries[key]}/2 "
                                           f"滿席鎖定={board_plan.blocked} " +
                                           ("下拍重新辨識" if orb_tries[key] < 2 else "本回合已達重試上限"))
@@ -4539,6 +4594,11 @@ def main():
                                                         bench_retry=code in ("POSITION", "SWAP"),
                                                         check_cursor=code in ("EQUIP", "BENCH"))
                                     dropped_at = time.monotonic()
+                                    # 連續整理棋盤可能耗完整個備戰期。只交出新幀，不沿用拖曳前的商店。
+                                    # 首件合裝尚有第二件待處理時保留原流程。
+                                    if (dragged and live_bridge is not None and live_bridge.think_engine.power_search
+                                            and (code != "EQUIP" or key[1] is None)):
+                                        shop_turns.request_observation()
                                     if code == "EQUIP":
                                         if not dragged:
                                             if board_plan.equipment_learner is not None:
