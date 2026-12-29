@@ -59,7 +59,9 @@ class LiveReviewTests(unittest.TestCase):
             return "18" if tile.shape[1] < 90 else "b"
         with patch.object(game,"match_stage",return_value="2-3"), patch.object(game,"shop_visible",return_value=True), \
              patch.object(game,"extract_ocr_text",side_effect=read):
-            self.assertEqual(game.verify_reroll_frames(before,[after,after],object(),"2-3",names,20),(True,18,5))
+            self.assertEqual(game.verify_reroll_frames(before,[after,after],object(),"2-3",names,20),(True,18,1))
+            self.assertEqual(game.verify_reroll_frames(before,[after,after],object(),"2-3",names,18),(True,18,3))
+            self.assertFalse(game.verify_reroll_frames(before,[after,after],object(),"2-3",["a","a","b","b","b"],18)[0])
             self.assertFalse(game.verify_reroll_frames(before,[after],object(),"2-3",names,20)[0])
             self.assertFalse(game.verify_reroll_frames(before,[after,after],object(),"2-3",["b"]*5,20)[0])
 
@@ -76,6 +78,62 @@ class LiveReviewTests(unittest.TestCase):
         self.assertIsNone(detect(new, overflow))
         self.assertIsNone(detect(new, (board[1:], new[1], None)))
         self.assertIsNone(detect(new, (board, bench + [(770,690)], None)))
+
+    def test_reached_glove_is_not_overwritten_by_retarget_or_failed_read(self):
+        track = game.DraftEvidence()
+        target = (.397,.367,.6)
+        track.clicked(target, .10, (8,True))
+        self.assertFalse(track.arrive((.6,.4),.5,-2.8,[]))
+        self.assertTrue(track.arrive((.409,.371),.9,-2.8,[]))
+        track.clicked((.59,.33,.6),1.2,(2,True))
+        self.assertFalse(track.arrive((.59,.33),2.,-.38,[]))
+        track.clicked((.58,.48,.6),2.2,(None,False))
+        self.assertEqual(track.reference(),(8,True))
+        self.assertEqual(game.DraftEvidence().reference(),(None,False))
+
+    def test_steel_anvil_at_third_slot_between_previous_sample_points(self):
+        from tft_board import steel_anvil, _STEEL_PROFILE
+        im = np.zeros((1057,1920,3),np.uint8)
+        im[713:797,634:682] = game.cv2.resize(_STEEL_PROFILE, (48,84), interpolation=game.cv2.INTER_NEAREST)
+        bars = [(408+121*i,689) for i in range(9) if i != 2]
+        self.assertEqual(steel_anvil(im,bars),(656,750))
+        self.assertIsNone(steel_anvil(im,bars+[(647,700)]))
+        self.assertIsNone(steel_anvil(im,bars+bars[:1]))
+
+    def test_field_bar_joined_to_grass_requires_border_and_star(self):
+        import tft_board
+        im = np.zeros((1057,1920,3), np.uint8)
+        im[690:696,378:439] = (0,204,0)
+        im[344:348,1233:1296] = (0,204,0)
+        im[297:344,1233:1238] = (30,112,30)
+        with patch.object(tft_board, "badge",return_value=1):
+            self.assertEqual(tft_board.roster(im)[0],[(1264,346)])
+            im[340:344,1240:1289] = 200
+            self.assertFalse(tft_board.roster(im)[0])
+        im[340:344,1240:1289] = 0
+        self.assertFalse(tft_board.roster(im)[0])
+
+    def test_low_memory_session_only_offloads_parent_ocr(self):
+        with patch.object(game.torch.cuda,'get_device_properties',return_value=Mock(total_memory=8*1024**3)), \
+             patch.object(game,'_augment_cpu_engine',return_value="parent") as cpu, \
+             patch.object(game,'load_ocr_engine',return_value="independent"):
+            self.assertEqual(game.session_parent_ocr("cuda:0","cuda",True),"parent")
+            self.assertEqual(game.session_parent_ocr("cuda:0","cuda",False),"independent")
+            cpu.assert_called_once()
+
+    def test_trait_overlapping_special_tooltip_is_not_a_boost(self):
+        p = BoardPlan(0)
+        old = np.full((100,320,3),50,np.uint8)
+        new = old.copy()
+        new[10:30,180:275] = 190
+        for scale in (1,1.5):
+            static = [("情搖滾",np.array([[0,10],[90,30]])*scale,.94),
+                      ("攻擊速度",np.array([[0,60],[90,80]])*scale,.95)]
+            dynamic = [("裝備寶箱 賦予英雄一件最適合的道具",np.array([[180,10],[275,30]])*scale,.98)]
+            self.assertEqual(p.new_tooltip_rows(old,new,static,scale),[])
+            keep = p.new_tooltip_rows(old,new,static+dynamic,scale)
+            self.assertEqual(p.classify_special_tooltip(keep)["kind"], "chest")
+
 
     def test_level_review_keeps_pending_shop_and_does_not_starve_loot(self):
         turns = game.ShopTurns()

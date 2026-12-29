@@ -884,6 +884,38 @@ def draft_item(frame, heading, refs):
     return None, False
 
 
+class DraftEvidence:
+    """Separate a released click, arrival at its position and the actual return."""
+    def __init__(self):
+        self.initial = self.arrival = self.pending = None
+        self.pause_used = False
+
+    def clicked(self, target, stamp, item):
+        if self.initial is None:
+            self.initial = item
+        self.pending = target, stamp, item
+
+    def arrive(self, player, stamp, old_heading, units):
+        if self.pending is None or player is None:
+            return False
+        target, sent, item = self.pending
+        if not .08 <= stamp-sent <= 1.6 or not contact(player, [target]):
+            return False
+        self.pending = None
+        if self.arrival is None and item[0] is not None:
+            self.arrival = item
+        # When the original unit has vanished on arrival, wait one fresh pair
+        # before allowing a new target. Never infer a pickup from proximity.
+        if (not self.pause_used and old_heading is not None and item[0] is not None
+                and not any(abs(delta(angle(u), old_heading)) <= .45 for u in units)):
+            self.pause_used = True
+            return True
+        return False
+
+    def reference(self):
+        return self.arrival or self.initial or (None, False)
+
+
 def draft_new_unit(baseline, frames, same_tile):
     """Return a single stable addition, including full-bench overflow to the field."""
     from tft_board import bench_slot
@@ -896,11 +928,12 @@ def draft_new_unit(baseline, frames, same_tile):
     for board, bench, _ in frames:
         current_slots = observed_bench_slots(bench)
         matches = {same_tile(pos, board) for pos in field}
-        if current_slots is None or None in matches or len(matches) != len(field):
+        if current_slots is None:
             return
         if len(board) == len(field) and slots < current_slots and len(current_slots) == len(slots)+1:
             added.append((False, next(p for p in bench if bench_slot(p[0]) not in slots)))
-        elif len(board) == len(field)+1 and slots == current_slots:
+        elif (len(board) == len(field)+1 and slots == current_slots
+              and None not in matches and len(matches) == len(field)):
             added.append((True, next(p for p in board if p not in matches)))
         else:
             return
@@ -1569,7 +1602,7 @@ def push_flylock(action_code: str, action_label: str, neural_24: list, hp, gold,
     threading.Thread(target=_send, daemon=True).start()
 
 
-def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=True, read_hp=True):
+def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=True):
     h, w = frame_bgr.shape[:2]
     shop_names = [""] * 5
 
@@ -1591,8 +1624,6 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=T
                                      crop(0.493, 0.812, 0.519, 0.851)).strip()
         gold = int(gold_text) if gold_text.isdecimal() and int(gold_text) <= 999 else prev_gold
 
-    if not read_hp:
-        return shop_names, prev_hp, gold
     # 自身血量徽章會隨排行榜位置改變，但比對手的數字更靠左、字體更大。
     hp_area = crop(0.925, 0.145, 0.954, 0.765)
     hp_candidates = []
@@ -1648,11 +1679,12 @@ def shop_round_box(frame, roi, stage, engine):
     return np.s_[roi[0], roi[1].start+max(0, left-4):roi[1].start+right+4]
 
 
-def shop_text_boxes(frame, roi, labels, engine, *, native=False):
+def shop_text_boxes(frame, roi, labels, engine, *, native=False, rows=None):
     """只收同一區內完整、唯一的文字。兩個商店按鈕分別定位，不跨格搜尋。"""
     tile = frame[roi]
     sc = 1 if native else _ocr_scale(frame.shape[1])
-    rows = read_ocr(engine, tile if native else cv2.resize(tile, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC))
+    if rows is None:
+        rows = read_ocr(engine, tile if native else cv2.resize(tile, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC))
     if len(labels) == 1 and not native and not rows:
         # 只在放大圖零框時回到原尺寸，不能藉此忽略不同棋名或重複文字。
         return shop_text_boxes(frame, roi, labels, engine, native=True)
@@ -1792,10 +1824,12 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
                 continue
             if balance != gold:
                 return "金幣已變"
+        title_rows = None
         if not similar(before, current, title):
             sc = _ocr_scale(w)
             tile = cv2.resize(current[title], None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
-            if normalize(extract_ocr_text(engine, tile)) != normalize(name):
+            title_rows = read_ocr(engine, tile)
+            if normalize(" ".join(t for t, _, p in title_rows if p >= .55)) != normalize(name):
                 reason = "目標格牌名不符"
                 continue
         # 只有末幀的大框反覆變動時，才用補看幀的精確文字位置排除周邊動畫。
@@ -1808,7 +1842,7 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
                 if box is not None:
                     anchors["回合"] = [box]
             if "牌名" in changed:
-                anchors["牌名"] = shop_text_boxes(current, title, (name,), engine)
+                anchors["牌名"] = shop_text_boxes(current, title, (name,), engine, rows=title_rows)
         # OCR 期間可能刷新商店，不能只憑較早那一幀按下去。
         if time.monotonic() >= expires:
             return "畫面已過期"
@@ -2290,12 +2324,23 @@ def verify_reroll_frames(before, frames, engine, stage, shop_names, gold):
                       if cv2.absdiff(old, last).mean() >= 10 and cv2.absdiff(old, now).mean() >= 10
                       and cv2.absdiff(last, now).mean() < 6]
             if stable:
-                names, _, balance = parse_shop_and_hud(frame, engine, None, None, read_hp=False)
-                changed = sum(bool(names[i]) and names[i] != shop_names[i] for i in stable)
-                if balance is not None and gold is not None and (
-                    (balance < gold and changed >= 1) or (balance == gold and changed >= 3)
-                ):
-                    return True, balance, changed
+                # Verify only stable changed portraits. With payment one fresh
+                # name suffices, without payment at least three must differ.
+                balance = read_balance(frame, _hud_reader(engine, "digit_reader"))
+                changed = 0
+                if balance is not None and gold is not None and balance <= gold:
+                    required = 1 if balance < gold else 3
+                    h,w = frame.shape[:2]
+                    sc = _ocr_scale(w)
+                    for i in stable:
+                        left = .250 + .105*i
+                        tile = frame[int(.958*h):int(.999*h), int(left*w):int((left+.082)*w)]
+                        tile = cv2.resize(tile, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+                        name = normalize(extract_ocr_text(engine, tile))
+                        if name and name != shop_names[i]:
+                            changed += 1
+                            if changed == required:
+                                return True, balance, changed
             else:
                 balance = read_balance(frame, engine)
                 changed = 0
@@ -3614,6 +3659,16 @@ def decide_augment_action(
     return "PICK", best_i, scores
 
 
+def session_parent_ocr(device, backend, session):
+    """Keep one full CUDA OCR copy in the match worker on small GPUs."""
+    if session and str(device).startswith("cuda"):
+        total = torch.cuda.get_device_properties(device).total_memory
+        if total <= 8 * 1024**3:
+            print("[OCR] 顯存不超過 8 GiB，對局子程序保留 GPU，主程序輔助讀取用兩執行緒 CPU")
+            return _augment_cpu_engine()
+    return load_ocr_engine(backend)
+
+
 def main():
     parser = argparse.ArgumentParser(description="TFT 果蠅代理 v3")
     mode = parser.add_mutually_exclusive_group()
@@ -3689,7 +3744,7 @@ def main():
     device = resolve_device(args.device)
     yolo = YOLO(str(BEST_PT))
     carousel_cpu = None
-    ocr_engine = load_ocr_engine(args.device)
+    ocr_engine = session_parent_ocr(device, args.device, session)
     if ocr_engine is None:
         raise RuntimeError("無法載入 RapidOCR")
     meta_guard = ChokoMetaGuard(None if args.baseline else META_FILE)
@@ -3912,7 +3967,7 @@ def main():
                 if getattr(live_bridge, "unlocks", None) is not None:
                     if live_bridge.unlocks.reroll(stage):
                         print(f"[解鎖追蹤] {stage} 早期重抽覆核達標，瑟菈紛待商店確認")
-            print(f"[驗證] D_REROLL 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity} 穩定換牌={changed}")
+            print(f"[驗證] D_REROLL 畫面符合={ok} 金幣={gold}→{balance} 候補={board_plan.capacity} 已驗換牌數={changed}")
             return ok
 
         # OCR and board verification can span several seconds. Keep the UI
@@ -4223,7 +4278,7 @@ def main():
                         if pending_carousel is None or pending_carousel[0] != stage:
                             baseline = prior_bench[1] if prior_bench and prior_bench[0] == stage[:-1]+"3" else None
                             pending_carousel = stage, baseline
-                            tracked_item = (None, False)
+                            draft_evidence = DraftEvidence()
                         waiting = carousel_wait(used)
                         if waiting:
                             emit_flylock("WAIT", stage + " " + waiting,
@@ -4277,6 +4332,10 @@ def main():
                                 carousel_fail_since = time.monotonic()
                         else:
                             carousel_fail_since = None
+                        if released and draft_evidence.arrive(player, second, carousel_heading, now):
+                            print(f"[選秀] {stage} 到達原落點，目標離圈或遮擋，等下一幀再追，未確認拿牌")
+                            time.sleep(.15)
+                            continue
                         picked = carousel_contact_result(carousel_contact, player, now, second)
                         if (not picked and carousel_contact is None and released and "CAROUSEL" in used
                                 and carousel_heading is not None and 0 <= second-last_carousel < 1.2):
@@ -4330,7 +4389,9 @@ def main():
                                     motion = ring_motion(before, now, dt)
                                     # The click heading predicts 750 ms ahead of the paired frame.
                                     observed_angle = heading - motion[1]*(.75-draft_age) if motion else None
-                                    tracked_item = draft_item(last_frame, observed_angle, board_plan.refs)
+                                    item = draft_item(last_frame, observed_angle, board_plan.refs)
+                                    draft_evidence.clicked(target, last_carousel, item)
+                                    print(f"[選秀目標] {stage} 落點={(px,py)} 組件={item[0]} 可見唯一={item[1]}")
                                 used.append("CAROUSEL" if released else "APPROACH")
                                 label = "選秀移動"
                                 print(f"[選秀] {stage} 執行=CAROUSEL 右鍵=({px},{py}) 信心={target[2]:.2f} 已解鎖={released} 第{used.count('CAROUSEL' if released else 'APPROACH')}次")
@@ -4476,7 +4537,7 @@ def main():
                             if stage == draft[:-1]+"5" and shop_open and safe():
                                 first, second, field_count = carousel_return_frames(
                                     frame, current, safe, roster, preparation, observations=snapshots)
-                            target_kind, unique = tracked_item
+                            target_kind, unique = draft_evidence.reference()
                             extra_item = False
                             if first is not None and baseline:
                                 inspect_return = draft_new_unit(baseline, snapshots, board_plan.same_tile)
@@ -4485,7 +4546,8 @@ def main():
                                     for _,_,img in snapshots)
                             evidence = carousel_receipt(before_slots, first, second)
                             print(f"[選秀回場] {draft}→{stage} 前={before_slots} 回場={first}/{second} 場上={field_count} "
-                                  f"{evidence} 目標組件={target_kind} 可見唯一={unique} 庫存吻合={extra_item}，未確認拿到指定棋子")
+                                  f"{evidence} 初次={draft_evidence.initial} 首次抵達={draft_evidence.arrival} "
+                                  f"目標組件={target_kind} 可見唯一={unique} 庫存吻合={extra_item}，未確認拿到指定棋子")
                             # 轉場觀察可能跨過數百毫秒，後續操作必須從新幀開始。
                             if not inspect_return or not home or not preparation(frame):
                                 continue
@@ -5147,13 +5209,16 @@ def main():
                                                 stage, args.device, safe, min(stop_at, last_hud+25, time.monotonic()+6.))
                                             try:
                                                 ocr_rows = read_ocr(tooltip_engine, tip_crop) if opened and safe() else []
+                                                ocr_rows = board_plan.new_tooltip_rows(frame[tip_roi], tip_crop, ocr_rows)
                                                 sinfo = board_plan.classify_special_tooltip(ocr_rows)
                                                 if (opened and safe() and board_plan.special_scan_limit > 1
                                                         and sinfo["kind"] in ("unknown", "boost")):
                                                     # 小字徽章可能只讀到屬性。限同次提示補讀，不再移動滑鼠。
                                                     large = cv2.resize(tip_crop, None, fx=1.5, fy=1.5,
                                                                        interpolation=cv2.INTER_CUBIC)
-                                                    retry = board_plan.classify_special_tooltip(read_ocr(tooltip_engine, large))
+                                                    enlarged_rows = board_plan.new_tooltip_rows(
+                                                        frame[tip_roi], tip_crop, read_ocr(tooltip_engine, large), 1.5)
+                                                    retry = board_plan.classify_special_tooltip(enlarged_rows)
                                                     sinfo = board_plan.resolve_special_retry(sinfo, retry)
                                             except MatchFrameExpired:
                                                 print(f"[特殊道具] {stage} 格y={sy} 提示辨識中止，未登記名稱")

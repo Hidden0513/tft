@@ -176,6 +176,24 @@ def roster(frame):
                 if w < 59 or h < 5 or n < .62*w*h or not badge(frame[y-10:y+12,x-56:x-33]):
                     continue
             board.append((x,y))
+    # A green terrain patch can join the entire bar to the scenery. Isolate
+    # horizontal strokes, then require the rank badge and both black borders.
+    if bench:
+        bright = cv2.inRange(hsv[:336], (45,145,125), (78,255,255))
+        bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((1,7), np.uint8))
+        bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((1,47), np.uint8))
+        for x,y,w,h,n in cv2.connectedComponentsWithStats(bright)[2][1:]:
+            if not (58 <= w <= 68 and 3 <= h <= 7 and n >= .88*w*h):
+                continue
+            x,y = int(x+340+w//2), int(y+296+h//2)
+            if not (490 <= x <= 1440 and 300 <= y <= 627):
+                continue
+            if any(abs(x-a) < 35 and abs(y-b) < 30 for a,b in board):
+                continue
+            strip = frame[y-6:y+7,x-25:x+25].max(axis=2) < 82
+            if (strip[:4].sum(axis=1).max() >= 42 and strip[-4:].sum(axis=1).max() >= 42
+                    and badge(frame[y-10:y+12,x-56:x-33])):
+                board.append((x,y))
     return sorted(board, key=lambda p:p[1]), sorted(bench)
 
 
@@ -236,7 +254,7 @@ def steel_anvil(frame, bench):
         if i in occupied:
             continue
         cx = 408 + 121*i
-        for x in (cx+11, cx+5, cx-1, cx-7, cx-13):
+        for x in range(cx+11, cx-14, -3):
             tile = frame[713:797,x-24:x+24]
             grid = cv2.resize(tile, (4,7), interpolation=cv2.INTER_AREA)
             error = cv2.absdiff(grid, _STEEL_PROFILE)
@@ -845,6 +863,20 @@ class BoardPlan:
                 or not any(k in name for k in ("強化", "增幅", "藥劑", "消耗品", "提升", "加成"))):
             return {"kind": "unknown", "name": name, "role": "carry"}
         return first
+
+    @staticmethod
+    def new_tooltip_rows(before, after, rows, scale=1.0):
+        """Ignore persistent sidebar text occupying the same pixels before hover."""
+        changed = cv2.absdiff(before, after).max(axis=2)
+        result = []
+        for text,box,score in rows:
+            if box is None or not np.asarray(box).size:
+                continue
+            x,y,w,h = cv2.boundingRect(np.asarray(box,dtype=np.float32).reshape(-1,2)/scale)
+            delta = changed[max(0,y):y+h, max(0,x):x+w]
+            if x >= 0 and y >= 0 and delta.size and (delta >= 32).mean() >= .08:
+                result.append((text,box,score))
+        return result
 
     def classify_special_tooltip(self, ocr_rows):
         """由懸停提示 OCR 判斷該特殊道具應略過（拆卸／重鑄）還是穿給主力／坦克。"""
