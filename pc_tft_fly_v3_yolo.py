@@ -4623,7 +4623,10 @@ def main():
                                     return sale_bar(img, x, y)
                                 field_bars, bench_bars = roster(img)
                                 if bench_bars and not board_plan.collapsed(bench_bars):
-                                    return board_plan.same_tile((x, y - 48), field_bars)
+                                    # Field bars can move vertically during the swap animation.
+                                    # Use the same bounded matcher as the preflight path instead
+                                    # of exact-tile equality, while still requiring one unique bar.
+                                    return match_roster_slot(x, y - 48, field_bars, field=True)
 
                             img = current()
                             bar = locate(img)

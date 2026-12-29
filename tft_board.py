@@ -1852,7 +1852,7 @@ class BoardPlan:
 
         def stable_pair(samples):
             previous = None
-            seen = located = 0
+            seen = located = gaps = 0
             counts = []
             for frame in samples:
                 if frame is None:
@@ -1860,7 +1860,13 @@ class BoardPlan:
                     return None
                 pair = locate(frame, counts)
                 seen += 1
-                located += int(pair is not None)
+                if pair is None:
+                    gaps += 1
+                    if gaps >= 3:
+                        previous = None
+                    continue
+                located += 1
+                gaps = 0
                 if same_pair(previous, pair):
                     return pair
                 previous = pair

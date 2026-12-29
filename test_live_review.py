@@ -13,6 +13,42 @@ from tft_board import BoardPlan
 
 
 class LiveReviewTests(unittest.TestCase):
+    def test_swap_identity_matching_tolerates_vertical_bar_drift(self):
+        from pc_tft_fly_v3_yolo import match_roster_slot
+        self.assertEqual(match_roster_slot(963, 562, [(964, 590)], field=True), (964, 590))
+        self.assertIsNone(match_roster_slot(963, 562, [(1030, 590)], field=True))
+
+    def test_swap_verification_survives_one_transient_missing_frame(self):
+        import tft_board
+        plan = BoardPlan(0)
+        plan.remember_unit((963, 562), "舊棋", field=True)
+        plan.remember_unit((408, 690), "新棋")
+        before = "before"
+        after = "after"
+        states = iter([
+            ([(963, 562)], [(408, 690)]),
+            None,
+            ([(963, 562)], [(408, 690)]),
+            ([(963, 562)], [(408, 690)]),
+            ([(963, 562)], [(408, 690)]),
+        ])
+        def read(frame):
+            if frame == before:
+                return [(963, 562)], [(408, 690)]
+            state = next(states)
+            if state is None:
+                return [], []
+            return state
+        with patch.object(tft_board, "roster", side_effect=read):
+            result = plan.verify_swap_frames(
+                ("SWAP", (408, 737), (963, 610), ((963, 562), 408, "新棋", "舊棋")),
+                [after, after, after, after],
+                inspect_slot=Mock(side_effect=["舊棋", "新棋"]),
+                current=lambda: after,
+                before=before,
+            )
+        self.assertTrue(result)
+
     def test_portal_over_slash_does_not_signal_an_open_slot(self):
         from tft_board import has_space
         f = np.zeros((1057,1920,3),np.uint8)
