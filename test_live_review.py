@@ -13,6 +13,96 @@ from tft_board import BoardPlan
 
 
 class LiveReviewTests(unittest.TestCase):
+    def test_hud_reuses_only_exact_same_round_pixels_until_expiry(self):
+        reader = game.AugmentReader()
+        safe = Mock(return_value=True)
+        a = np.zeros((88,314,3),np.uint8)
+        with patch.object(game.time,"monotonic",return_value=10.) as clock, \
+                patch.object(game,"extract_ocr_text",side_effect=["妮可","路西恩","希格斯","拉克絲","","巴德"]) as ocr:
+            engine = reader.match_engine("3-1","cuda",safe,25)
+            self.assertEqual(engine.shop_title(3,a),"妮可")
+            self.assertEqual(engine.shop_title(3,a.copy()),"妮可")
+            self.assertEqual(ocr.call_count,1)
+            a[0,0,0] = 1
+            self.assertEqual(engine.shop_title(3,a),"路西恩")
+            engine = reader.match_engine("3-2","cuda",safe,25)
+            self.assertEqual(engine.shop_title(3,a),"希格斯")
+            clock.return_value = 16.
+            self.assertEqual(engine.shop_title(3,a),"拉克絲")
+            self.assertEqual(engine.shop_title(2,a),"")
+            self.assertEqual(engine.shop_title(2,a),"巴德")
+            safe.return_value = False
+            with self.assertRaises(game.MatchFrameExpired):
+                engine.shop_title(2,a)
+            safe.return_value = True
+            clock.return_value = 25.
+            with self.assertRaises(game.MatchFrameExpired):
+                engine.shop_title(2,a)
+            reader.close()
+            self.assertFalse(reader.shop_titles)
+
+    def test_own_green_bar_not_teal_opponent(self):
+        frame = np.zeros((720,1280,3),np.uint8)
+        frame[125:133,578:645] = (154,180,53)
+        self.assertIsNone(game.tactician(frame))
+        frame[401:409,574:642] = (55,180,71)
+        player = game.tactician(frame)
+        self.assertEqual(player, (608/1280,461/720))
+        self.assertFalse(game.carousel_entered(None,player))
+        frame[215:223,648:671] = (55,180,71)
+        self.assertIsNone(game.tactician(frame))
+        frame[401:409,574:642] = 0
+        self.assertTrue(game.carousel_entered(None,game.tactician(frame)))
+
+    def test_badge_fallback_requires_item_match_and_two_frames(self):
+        def frame(x, flip=False):
+            a = np.full((720,1280,3),150,np.uint8)
+            tile = a[295:316,x:x+21]
+            game.cv2.fillConvexPoly(tile,np.array([(0,0),(20,0),(20,15),(10,20),(0,15)],np.int32),(10,10,10))
+            game.cv2.ellipse(tile,(10,9),(5,3),0,0,360,(88,90,60),-1)
+            game.cv2.circle(tile,(10,9),2,(10,10,10),-1)
+            a[320:341,x:x+21] = (30,40,240) if flip else (230,55,20)
+            return a
+        a,b = frame(626),frame(633)
+        old,new = game.carousel_badge_pairs(a,b,.16)
+        self.assertEqual((len(old),len(new)),(1,1))
+        self.assertIsNotNone(game.intercept(old,new,.16))
+        self.assertEqual(game.carousel_badge_pairs(a,frame(633,True),.16),([],[]))
+        self.assertEqual(game.carousel_badge_pairs(a,np.zeros_like(a),.16),([],[]))
+
+    def test_return_ignores_blackout_and_waits_for_stable_field(self):
+        frames = iter([9,10,10])
+        bars = [(408+121*i,690) for i in range(1,9)]
+        with patch.object(game.time,"sleep"):
+            first,second,count = game.carousel_return_frames(
+                0, frames.__next__, lambda:True, lambda n:([1]*n,bars), bool)
+            self.assertEqual((first,second,count),(set(range(1,9)),set(range(1,9)),10))
+            self.assertEqual(game.carousel_return_frames(
+                0, frames.__next__, lambda:False, lambda n:([1]*n,bars), bool),(None,None,None))
+
+    def test_tooltip_needs_bright_text_and_visible_bench_edge(self):
+        frame = np.full((1057,1920,3),110,np.uint8)
+        frame[660:800,635:1260] = 12
+        self.assertFalse(game.bench_tooltip(frame))
+        frame[690:765:7,690:1200:4] = 200
+        self.assertTrue(game.bench_tooltip(frame))
+        frame[680:800,380:560] = 0
+        self.assertFalse(game.bench_tooltip(frame))
+
+    def test_gold_anvil_requires_empty_slot_and_all_color_regions(self):
+        frame = np.zeros((1057,1920,3),np.uint8)
+        tile = frame[675:795,359:457]
+        tile[25:53,18:32] = tile[25:53,64:79] = tile[66:84,30:54] = (95,177,230)
+        tile[24:56,33:58] = (211,188,208)
+        bars = [(408+121*i,690) for i in range(1,9)]
+        self.assertIsNone(game.gold_anvil(frame,bars))
+        tile[67:116,50:78] = (115,69,119)
+        self.assertEqual(game.gold_anvil(frame,bars),(408,738))
+        self.assertIsNone(game.gold_anvil(frame,bars+[(404,690)]))
+        self.assertIsNone(game.gold_anvil(frame,bars+bars[:1]))
+        tile[25:53,18:32] = 0
+        self.assertIsNone(game.gold_anvil(frame,bars))
+
     def pair(self, cost, visible=(True, True)):
         frame = np.zeros((64, 64, 3), np.uint8)
         order = []

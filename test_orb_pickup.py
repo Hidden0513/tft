@@ -39,6 +39,18 @@ def scene(*bodies, color=(0, 220, 0)):
 
 
 class OrbRouteTests(unittest.TestCase):
+    def test_dark_leaves_only_ignored_along_upper_edge(self):
+        for x,y in ((576,132),(640,144),(668,132),(792,132)):
+            a = scene()
+            a[82:89,x-13:x+13] = (47,88,48)
+            self.assertEqual(game.orb_route(a,a,orb(x,y),False,crossing),((x,y),))
+            for color in [(0,200,0),(0,0,110)]:
+                a[82:89,x-13:x+13] = color
+                self.assertTrue(game.orb_point_blocked(a,(x,y)))
+        self.assertTrue(game.orb_point_blocked(scene((640,144),color=(47,88,48)),(640,144)))
+        a[438:443,930:952] = (47,88,48)
+        self.assertTrue(game.orb_point_blocked(a,(950,500)))
+
     def test_direct_and_retry(self):
         img = scene((950, 330))
         self.assertEqual(game.orb_route(img, img, orb(), False, crossing), ((950, 500),))

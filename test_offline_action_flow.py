@@ -267,6 +267,48 @@ class OfflineActionFlow(unittest.TestCase):
         evidence = self.board.memory.lookup(self.front,True,"布郎姆")
         self.assertEqual((evidence.star,evidence.gear),(1,("藍Buff",)))
 
+    def test_gilded_anvil_verified_before_buy_or_loot(self):
+        self.tick = 3
+        base_frame = self.frame
+        def frame():
+            img = base_frame()
+            tile = img[675:795,359:457]
+            tile[25:53,18:32] = tile[25:53,64:79] = tile[66:84,30:54] = (95,177,230)
+            tile[24:56,33:58] = (211,188,208)
+            tile[67:116,50:78] = (115,69,119)
+            for i in range(3,9):
+                x = 408+121*i
+                img[687:693,x-31:x+31] = (0,200,0)
+            return img
+        self.frame = frame
+        def opened(key):
+            self.events.append((key,self.xy))
+            self.stop = True
+            return True
+        with patch.object(game,"tap_key",side_effect=opened):
+            self.run_loop()
+        self.assertEqual(self.events,[("e",(408,738))])
+        self.bridge.confirmed_sale.assert_not_called()
+
+    def test_gilded_anvil_cancelled_when_hero_appears_under_cursor(self):
+        self.tick = 3
+        base_frame = self.frame
+        def frame():
+            img = base_frame()
+            tile = img[675:795,359:457]
+            tile[25:53,18:32] = tile[25:53,64:79] = tile[66:84,30:54] = (95,177,230)
+            tile[24:56,33:58] = (211,188,208)
+            tile[67:116,50:78] = (115,69,119)
+            if getattr(self,"xy",None) == (408,738):
+                img[687:693,377:439] = (0,200,0)
+                self.stop = True
+            return img
+        self.frame = frame
+        with patch.object(game,"tap_key") as press:
+            self.run_loop()
+        press.assert_not_called()
+        self.assertIn("取消開啟",self.output.getvalue())
+
     def test_full_bench_sale_returns_to_orb_before_next_economy_decision(self):
         self.tick = 3
         self.board.known[408] = "布郎姆"

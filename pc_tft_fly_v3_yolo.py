@@ -27,7 +27,7 @@ from ultralytics import YOLO
 
 from tft_auto_queue import AutoQueueManager, load_ocr_engine, normalize, observe_lobby, read_ocr, select_monitor
 from tft_carousel import (
-    carousel_visible, ring_units, intercept, tactician, contact, on_ring,
+    carousel_visible, ring_units, intercept, contact, on_ring,
     should_stop_carousel, angle, delta,
 )
 from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match, recheck_replay, lobby_requires_restart
@@ -502,13 +502,21 @@ def orb_point_blocked(frame, point):
     if frame.shape[:2] != (1057, 1920) or not (0 <= x < 1920 and 0 <= y < 1057):
         return True
     left, top = max(0, x - 100), max(0, y - 128)
-    bars = orb_bar_mask(frame[top:y+24, left:x+101])
+    tile = frame[top:y+24, left:x+101]
+    bars = orb_bar_mask(tile)
     for contour in cv2.findContours(bars, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         bx, by, w, h = cv2.boundingRect(contour)
         if w >= 21 and 3 <= h <= 10 and -12 <= y - (top + by) <= 116:
             # 相接的血條會合成寬框，整段都不能作為落點。
             reach = 46 + max(0, 60-w)/2 if w <= 84 else w/2 + 16
             if abs(x - (left + bx + w / 2)) <= reach:
+                # 場地上緣樹葉常形成短暗綠條。只排除暗綠碎片，保留暗紅、
+                # 完整長條、短亮血條及其他位置的原有判定。
+                if top + by < 118 and w < 48:
+                    patch = tile[by:by+h, bx:bx+w]
+                    if (patch[:, :, 1].max() < 128
+                            and np.mean(patch[:, :, 1] > patch[:, :, 2]) > .85):
+                        continue
                 return True
     return False
 
@@ -535,6 +543,69 @@ def verified_population_gap(plan, level, board, check_board, check_bench):
     return None not in matched and len(matched) == len(board) and plan.can_fit(None, level, board)
 
 
+def tactician(frame):
+    """選秀己方血條是亮綠色。另一位玩家的青色條不能作為自己的位置。"""
+    small = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small[66:575, 230:1060], cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (50, 125, 120), (64, 240, 245))
+    # 固定寬度的血槽隨血量從右側縮短。腳下位置從左端推算。
+    candidates = [(int(x)+230+34, int(y)+66+60)
+                  for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:]
+                  if 7 <= h <= 10 and 7 <= w <= 71 and n > .78*w*h]
+    if len(candidates) == 1:
+        x,y = candidates[0]
+        return x/1280, y/720
+
+
+def carousel_badges(frame):
+    """選秀棋頭頂的黑色眼睛標記，下方必須同時有裝備圖示。"""
+    small = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
+    tile = small[60:400, 400:880]
+    dark = cv2.inRange(tile, (0,0,0), (40,40,40))
+    icon = np.zeros((21,21),np.uint8)
+    cv2.fillConvexPoly(icon,np.array([(0,0),(20,0),(20,15),(10,20),(0,15)],np.int32),255)
+    cv2.ellipse(icon,(10,9),(5,3),0,0,360,0,-1)
+    cv2.circle(icon,(10,9),2,255,-1)
+    response = cv2.matchTemplate(dark,icon,cv2.TM_CCOEFF_NORMED)
+    ys,xs = np.where((response >= .64) & (response == cv2.dilate(response,np.ones((13,13),np.uint8))))
+    hits = []
+    for x,y in zip(xs.tolist(),ys.tolist()):
+        center = x+410, y+60+9
+        # 1280x720 下眼睛中心約在棋子腳下 74 像素上方。
+        u,v = center[0]/1280, (center[1]+74)/720
+        radius = math.hypot((u-.5)/.111, (v-.397)/.132)
+        item = tile[y+25:y+46,x:x+21]
+        eye = tile[y+6:y+12,x+5:x+16]
+        if (.81 < radius < 1.16 and item.shape[:2] == (21,21)
+                and item.std() >= 23 and (eye[:,:,1] > 55).sum() >= 12
+                and (dark[y:y+5,x:x+21] > 0).mean() >= .70):
+            if all(math.hypot((u-a)*1280,(v-b)*720)>20 for a,b,_ in hits):
+                hits.append((u,v,.60))
+    return hits
+
+
+def carousel_badge_pairs(first, second, dt):
+    """只補兩幀都找到、且裝備小圖相符的圈內棋子，不沿用離圈目標。"""
+    def signatures(frame):
+        small = cv2.resize(frame, (1280,720), interpolation=cv2.INTER_AREA)
+        for p in carousel_badges(small):
+            x, y = round(p[0]*1280), round(p[1]*720)-48
+            yield p, small[y-8:y+8,x-8:x+8]
+
+    old = list(signatures(first))
+    before, now = [], []
+    for target, icon in signatures(second):
+        matches = [(p, tile) for p,tile in old
+                   if abs(delta(angle(p), angle(target))) <= min(.35, .12+dt*1.3)
+                   and cv2.absdiff(icon, tile).mean() <= 25]
+        if len(matches) == 1:
+            before.append(matches[0][0])
+            now.append(target)
+    if len(set(before)) != len(before):
+        return [], []
+    return before, now
+
+
 def carousel_pair(capture, predict, safe, heading):
     """先取兩幀再整批推論。時間戳記是截圖開始時間，不用推論結束時間冒充新幀。"""
     frames = []
@@ -550,6 +621,7 @@ def carousel_pair(capture, predict, safe, heading):
             return None
         if len(stamps) == 1:
             first_player = tactician(raw)
+            first_raw = raw
         frames.append(cv2.resize(raw, (YOLO_INPUT_SIZE, YOLO_INPUT_SIZE), interpolation=cv2.INTER_AREA))
     player = tactician(raw)
     dt = stamps[1] - stamps[0]
@@ -559,6 +631,13 @@ def carousel_pair(capture, predict, safe, heading):
     elapsed = time.monotonic() - start
     age = time.monotonic() - stamps[1]
     pick = intercept(before, now, dt, heading) if age < .55 and safe() else None
+    if pick is None and age < .5 and .045 <= dt <= .85 and player is not None and safe():
+        a,b = carousel_badge_pairs(first_raw, raw, dt)
+        extra = intercept(a, b, dt, heading)
+        age = time.monotonic() - stamps[1]
+        if extra is not None and age < .55 and safe():
+            before, now, pick = a, b, extra
+            print(f"[選秀補讀] 兩幀眼睛標記與裝備吻合={len(b)} 末幀年齡={age:.2f}s")
     return before, now, stamps[1], dt, age, elapsed, player, pick, results[1], first_player
 
 
@@ -738,6 +817,57 @@ def observed_bench_slots(bars):
     from tft_board import bench_slot
     slots = {bench_slot(x) for x, _ in bars}
     return slots if len(slots) == len(bars) and slots <= set(range(9)) else None
+
+
+def bench_tooltip(frame):
+    """商店技能說明橫跨候補中央。避免把正常戰鬥、轉場黑幕當成提示框。"""
+    if frame.shape[:2] != (1057, 1920):
+        return False
+    panel = frame[689:780, 670:1250]
+    dark = (panel.max(axis=2) < 54).mean()
+    text = (panel.min(axis=2) > 135).mean()
+    return dark > .65 and text > .003 and frame[689:780, 390:540].mean() > 55
+
+
+def gold_anvil(frame, bench):
+    """金邊鐵砧沒有英雄血條。要求兩側金框、銀面、金扣和紫色底座同時存在。"""
+    slots = observed_bench_slots(bench)
+    if frame.shape[:2] != (1057, 1920) or slots is None:
+        return None
+    for slot in sorted(set(range(9)) - slots):
+        cx = 408 + 121*slot
+        tile = frame[675:795, cx-49:cx+49]
+        hsv = cv2.cvtColor(tile, cv2.COLOR_BGR2HSV)
+        gold = cv2.inRange(hsv, (9,105,165), (28,220,255)) > 0
+        if min(gold[25:53,18:32].mean(), gold[25:53,64:79].mean(),
+               gold[66:84,30:54].mean()) < .36:
+            continue
+        silver = cv2.inRange(hsv[24:56,33:58], (0,0,167), (179,62,255))
+        base = cv2.inRange(hsv[67:116,50:78], (125,34,65), (178,205,200))
+        if (silver > 0).mean() >= .65 and (base > 0).mean() >= .32:
+            return cx, 738
+
+
+def carousel_return_frames(frame, capture, safe, roster, preparation):
+    """回場黑幕或棋子尚未載入時，限時等兩幀場上與候補一致，期間不送出輸入。"""
+    last = None
+    for i in range(6):
+        if i:
+            time.sleep(.15)
+            if not safe():
+                break
+            frame = capture()
+        if frame is None or not safe():
+            break
+        units, bars = roster(frame)
+        slots = observed_bench_slots(bars)
+        if not units or slots is None or not preparation(frame):
+            last = None
+            continue
+        if last == (slots, len(units)):
+            return last[0], slots, len(units)
+        last = slots, len(units)
+    return None, None, None
 
 
 def carousel_receipt(before, first, second):
@@ -1389,9 +1519,11 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=T
     # 現有 1280×720 原始圖是等比例縮放自 2K；文字位於每格底端。
     gold = prev_gold
     if read_shop:
+        read_title = getattr(ocr_engine, "__dict__", {}).get("shop_title")
         for i in range(5):
             left = 0.250 + 0.105 * i
-            shop_names[i] = normalize(extract_ocr_text(ocr_engine, crop(left, 0.958, left + 0.082, 0.999)))
+            tile = crop(left, 0.958, left + 0.082, 0.999)
+            shop_names[i] = read_title(i,tile) if read_title else normalize(extract_ocr_text(ocr_engine,tile))
         gold_text = extract_ocr_text(_hud_reader(ocr_engine, "balance_reader"),
                                      crop(0.493, 0.812, 0.519, 0.851)).strip()
         gold = int(gold_text) if gold_text.isdecimal() and int(gold_text) <= 999 else prev_gold
@@ -2115,7 +2247,15 @@ def execute_action(action_code: str, dets: dict, mon_left: int, mon_top: int, sc
     shop_xs = [0.302, 0.407, 0.512, 0.617, 0.722]
     if action_code.startswith("SHOP_"):
         idx = int(action_code.split("_")[1]) - 1
-        return bool(move_and_click(*to_xy(shop_xs[idx], 0.905), guard=guard))
+        target = to_xy(shop_xs[idx], 0.905)
+        if not move_and_click(*target, guard=guard):
+            return False
+        # 買入失敗時卡片仍在。懸停技能說明會遮住多格候補，讓下一輪誤判為戰鬥。
+        cursor = wintypes.POINT()
+        if (guard() and user32.GetCursorPos(ctypes.byref(cursor))
+                and (cursor.x, cursor.y) == target and guard()):
+            user32.SetCursorPos(*to_xy(.497, .222))
+        return True
     elif action_code == "D_REROLL":
         return bool(guard() and tap_key("d"))
     elif action_code == "F_LEVEL":
@@ -2978,11 +3118,13 @@ class AugmentReader:
 
     def __init__(self):
         self.pool = None
+        self.shop_titles = {}
         # The live loop supplies a lightweight progress callback. It only
         # refreshes the dashboard while isolated OCR is running.
         self.heartbeat = None
 
     def close(self):
+        self.shop_titles.clear()
         if self.pool is not None:
             self.pool.terminate()
             self.pool = None
@@ -3028,6 +3170,23 @@ class AugmentReader:
         engine.balance_reader = lambda tile: engine(tile, short_side=192, field="金幣", backend="cpu")
         # 兩個商店按鈕保留原尺寸、字串與門檻，和數字共用常駐雙執行緒 CPU 模型。
         engine.shop_reader = lambda tile: engine(tile, field="商店按鈕", backend="cpu")
+        def shop_title(slot, tile):
+            # 只給 HUD 初讀去重。送出前、買入結果、卡圖與金幣仍獨立核對。
+            now = time.monotonic()
+            if now >= deadline or not safe():
+                raise MatchFrameExpired
+            prior = self.shop_titles.get(slot)
+            if prior is not None:
+                old_stage, at, image, text = prior
+                if old_stage == stage and 0 <= now-at < 6 and np.array_equal(image,tile):
+                    return text
+            text = normalize(extract_ocr_text(engine, tile))
+            if text:
+                self.shop_titles[slot] = stage, now, tile.copy(), text
+            else:
+                self.shop_titles.pop(slot, None)
+            return text
+        engine.shop_title = shop_title
         return engine
 
     def board_engine(self, stage, device, safe, deadline):
@@ -4218,24 +4377,32 @@ def main():
                             emit_flylock(code, stage+" "+label, None, hp, gold, controlling=True)
 
                         board, bench = roster(frame)
+                        if (shop_open and board and "HIDE_SHOP_HINT" not in used
+                                and board_plan.collapsed(bench) and bench_tooltip(frame) and safe()):
+                            cursor = wintypes.POINT()
+                            if (user32.GetCursorPos(ctypes.byref(cursor))
+                                    and .25 < (cursor.x - mon_left)/scr_w < .78
+                                    and .84 < (cursor.y - mon_top)/scr_h < 1. and safe()):
+                                used.append("HIDE_SHOP_HINT")
+                                user32.SetCursorPos(*screen(955, 235))
+                                print(f"[備戰覆核] {stage} 商店說明遮住候補，移開游標後重新取幀")
+                                time.sleep(.15)
+                                continue
                         home = board_plan.observe(frame,stage)
-                        if home and shop_open and stage.endswith("-3"):
+                        if home and shop_open and stage.endswith("-3") and preparation(frame):
                             prior_bench = stage, observed_bench_slots(bench)
                         if pending_carousel and stage != pending_carousel[0]:
                             draft, before_slots = pending_carousel
                             pending_carousel = None
-                            first = second = None
-                            if stage == draft[:-1]+"5" and home and shop_open and safe() and preparation(frame):
-                                first = observed_bench_slots(bench)
-                                time.sleep(.12)
-                                if safe():
-                                    check = current()
-                                    units, bars = roster(check)
-                                    if units and preparation(check) and safe():
-                                        second = observed_bench_slots(bars)
+                            first = second = field_count = None
+                            if stage == draft[:-1]+"5" and shop_open and safe():
+                                first, second, field_count = carousel_return_frames(frame, current, safe, roster, preparation)
                             evidence = carousel_receipt(before_slots, first, second)
-                            print(f"[選秀回場] {draft}→{stage} 前={before_slots} 回場={first}/{second} "
+                            print(f"[選秀回場] {draft}→{stage} 前={before_slots} 回場={first}/{second} 場上={field_count} "
                                   f"{evidence}，未確認拿到指定棋子")
+                            # 轉場觀察可能跨過數百毫秒，後續操作必須從新幀開始。
+                            if not home or not preparation(frame):
+                                continue
                         scan_cap = scan_budget_for_round(stage, gold, hp)
                         def scans_done():
                             return used.count("INSPECT") + used.count("FIELD_INFO") + used.count("SPECIAL_SCAN")
@@ -4348,16 +4515,26 @@ def main():
                                         else:
                                             board_plan.held.pop(name,None)
                                 return name
-                        def _sell_bench_anvil(ax, ay, reason):
+                        def _sell_bench_anvil(ax, ay, reason, *, gilded=False):
                             indicate("SELL", "開啟鐵砧")
                             user32.SetCursorPos(*screen(ax, ay))
                             time.sleep(.16)
+                            if not safe():
+                                return False, False
+                            last = current()
+                            last_board, last_bench = roster(last)
+                            if (not last_board or not preparation(last) or board_plan.collapsed(last_bench)
+                                    or any(bench_slot(x) == bench_slot(ax) for x,_ in last_bench)
+                                    or (gilded and gold_anvil(last, last_bench) != (ax,ay))):
+                                print(f"[鐵砧] {stage} 末幀位置、血條或備戰已變，取消開啟")
+                                return False, False
                             cursor = wintypes.POINT()
-                            user32.GetCursorPos(ctypes.byref(cursor))
-                            if not safe() or (cursor.x, cursor.y) != screen(ax, ay):
+                            if (not user32.GetCursorPos(ctypes.byref(cursor)) or not safe()
+                                    or (cursor.x, cursor.y) != screen(ax, ay)):
                                 return False, False
                             used.append("ANVIL")
-                            tap_key("e")
+                            if not tap_key("e"):
+                                return False, False
                             time.sleep(.80)
                             opened = False
                             if safe():
@@ -4367,6 +4544,17 @@ def main():
                             return True, opened
 
                         if shop_open and stage!=resumed_stage and used.count("ANVIL") < 3 and not board_plan.collapsed(bench) and safe():
+                            special = gold_anvil(frame, bench) if home and preparation(frame) else None
+                            if special and "GOLD_ANVIL_CHECK" not in used:
+                                chk = current()
+                                if (safe() and preparation(chk) and gold_anvil(chk, roster(chk)[1]) == special):
+                                    print(f"[鐵砧] {stage} 金邊鐵砧占位，英雄={len(bench)} 格位={bench_slot(special[0])+1}")
+                                    used.append("GOLD_ANVIL_CHECK")
+                                    sent_a, opened_a = _sell_bench_anvil(*special, "金邊三幀確認", gilded=True)
+                                    if sent_a and opened_a:
+                                        anvil_pending = True
+                                    # 移動游標後不能沿用舊幀買牌或再送一次 E。
+                                    continue
                             anvil = find_anvil(frame)
                             anvil2 = find_anvil(current()) if (anvil and safe()) else None
                             if anvil and anvil2 and abs(anvil[0]-anvil2[0]) <= 18 and abs(anvil[1]-anvil2[1]) <= 18:
@@ -4375,7 +4563,9 @@ def main():
                                     if opened_a:
                                         anvil_pending = True
                                     continue
-                            elif used.count("ANVIL_PROBE") < 1 and (stage.startswith(("1-", "2-")) or stage.endswith("-1")) and (hp is None or hp > 35):
+                            elif ("GOLD_ANVIL_CHECK" not in used and used.count("ANVIL_PROBE") < 1 and home and preparation(frame)
+                                  and (len(bench) == 8 or ((stage.startswith(("1-", "2-")) or stage.endswith("-1"))
+                                                          and (hp is None or hp > 35)))):
                                 probe_list = board_plan.anvil_probe_slots(frame, bench, stage)
                                 if probe_list:
                                     slot_i, px, py = probe_list[0]
@@ -5375,6 +5565,12 @@ def main():
                                 print(f"[經濟診斷] {stage} 第{burst_idx+1}拍停止 控制、視窗、期限或F9 畫面已過={time.monotonic()-last_hud:.2f}s")
                                 break
                             if burst_idx > 0:
+                                # 一拍可能包含多次 OCR 和兩幀結果確認。保留單筆覆核，
+                                # 連發已耗時時交回外層取新幀，避免延用十多秒前的操作環境。
+                                if time.monotonic() - last_hud >= 7.:
+                                    burst_consumed = True
+                                    print(f"[經濟診斷] {stage} 已耗時 {time.monotonic()-last_hud:.2f}s，結束連發並重新觀察")
+                                    break
                                 if tft_window_foreground(mon) != "tft":
                                     print(f"[經濟診斷] {stage} 連發中止 離開前景")
                                     break
