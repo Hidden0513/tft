@@ -5578,6 +5578,23 @@ def main():
                                                       economy_engine(code), capture_shop, buy_deadline)
                     except MatchFrameExpired:
                         reason = "覆核OCR中止，重新觀察"
+                    # Shop animations can briefly alter only the title or button ROI.  Keep
+                    # the original rejection as the safe default, then allow one fresh-frame
+                    # recheck.  The action is still sent only when the complete verifier passes.
+                    if (reason.startswith("覆核期間畫面變動(") and buy_guard()
+                            and time.monotonic() + 0.2 < buy_deadline):
+                        fresh = capture_shop()
+                        if fresh is not None and buy_guard():
+                            retry_start = time.monotonic()
+                            try:
+                                retry_reason = verify_shop_purchase(
+                                    fresh, slot, shop_names[slot], gold, stage,
+                                    economy_engine(code), capture_shop, buy_deadline)
+                            except MatchFrameExpired:
+                                retry_reason = "覆核OCR中止，重新觀察"
+                            print(f"[買棋覆核] {stage} {code} 新鮮幀重驗="
+                                  f"{time.monotonic()-retry_start:.2f}s 結果={retry_reason}")
+                            reason = retry_reason
                     now = time.monotonic()
                     print(f"[買棋覆核] {stage} {code} 目標={shop_names[slot]!r} 金幣={gold} "
                           f"覆核={now-start:.2f}s dt={now-last_hud:.2f}s 結果={reason}")
