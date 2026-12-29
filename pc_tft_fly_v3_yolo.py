@@ -428,7 +428,8 @@ def classify_client(frame, engine, queue_mode, after_result, probe, *, stage_eng
     return None, page, buttons, rank
 
 
-@lru_cache(maxsize=1)
+# 商店按鈕與其他裁切交替使用 CPU、CUDA，兩者都要保留到辨識程序結束。
+@lru_cache(maxsize=2)
 def _client_engine(device):
     if device == "cpu":
         return _augment_cpu_engine()

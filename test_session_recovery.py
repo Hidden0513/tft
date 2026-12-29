@@ -75,6 +75,18 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(strip.call_args.kwargs["raw"])
             self.assertIs(lobby.call_args.args[1], ocr)
 
+    def test_shop_and_card_alternation_does_not_reload_cuda(self):
+        agent._client_engine.cache_clear()
+        self.addCleanup(agent._client_engine.cache_clear)
+        gpu, cpu = object(), object()
+        with patch.object(agent, "load_ocr_engine", return_value=gpu) as load, \
+             patch.object(agent, "_augment_cpu_engine", return_value=cpu) as small:
+            for _ in range(4):
+                self.assertIs(agent._client_engine("cuda"), gpu)
+                self.assertIs(agent._client_engine("cpu"), cpu)
+            load.assert_called_once_with("cuda")
+            small.assert_called_once_with()
+
     def test_shop_buttons_use_cpu_at_full_size_and_cards_keep_gpu(self):
         reader = agent.AugmentReader()
         engine = reader.match_engine("3-2", "cuda", lambda: True, float("inf"))
