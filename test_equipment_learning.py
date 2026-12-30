@@ -32,6 +32,30 @@ class TestEquipmentLearning(unittest.TestCase):
     def choose(self):
         return self.board.equip(None, list(self.board.roles))
 
+    def test_sunfire_waits_for_identified_melee_even_when_draven_is_in_front(self):
+        b = self.board
+        b.roles = {(1096, 380): "達瑞文", (850, 540): "柔依"}
+        board = [*b.roles, (700, 390), (600, 415)]
+        self.parts = [(3,(32,330)), (7,(32,383))]
+        for learner in (self.policy, None):
+            b.equipment_learner = learner
+            self.assertIsNone(b.equip(None, board))
+            b.roles[(700,390)] = "卡桑帝"
+            plan = b.equip(None, board)
+            self.assertEqual((plan[2],plan[3][3]), ((700,438),"日炎斗篷"))
+            del b.roles[(700,390)]
+
+    def test_completed_items_also_check_range_and_occupied_slots(self):
+        b = self.board
+        back, front = (1096, 380), (850, 540)
+        b.roles = {back: "達瑞文", front: "卡桑帝"}
+        for item in ("日炎斗篷","聖光日炎斗篷","均等法衣","離子星火"):
+            info = dict(kind="equip",name=item,role="front")
+            self.assertIsNone(b.pick_special_target(info,[back]))
+            self.assertEqual(b.pick_special_target(info,[back,front]),front)
+        b.equipment_slots[front] = 1
+        self.assertIsNone(b.pick_special_target(dict(kind="equip",name="竊賊手套"),[front]))
+
     def verify_both(self):
         b = self.board
         first = self.choose()

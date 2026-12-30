@@ -218,6 +218,17 @@ class LevelTargetTests(unittest.TestCase):
 
 
 class LevelResultTests(unittest.TestCase):
+    def test_xp_change_can_reuse_only_both_unchanged_shop_labels(self):
+        raw = np.zeros((1057,1920,3),np.uint8)
+        raw[910:940,300:400:3] = 230
+        raw[997:1025,300:400:3] = 230
+        new = raw.copy()
+        new[875,400] = 222
+        self.assertTrue(tft.unchanged_shop_buttons(raw,new))
+        new[920,300] = 0
+        self.assertFalse(tft.unchanged_shop_buttons(raw,new))
+        self.assertFalse(tft.unchanged_shop_buttons(self.frame,self.frame))
+
     def setUp(self):
         self.before = np.zeros((720, 1280, 3), np.uint8)
         self.frame = self.before.copy()

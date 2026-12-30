@@ -12,6 +12,28 @@ from tft_evaluator import UnitState, unit_slots
 
 
 class RankedCapacityTests(unittest.TestCase):
+    def test_prepare_eighth_slot_once_without_selling_blind(self):
+        bars = [(408+121*i,690) for i in range(8)]
+        inspect = self.plan.pressure_inspection
+        self.assertIsNone(inspect(bars,"4-1",[]))
+        self.assertEqual(inspect(bars,"4-1",[],proactive=True), bars[0])
+        self.assertIsNone(inspect(bars,"4-1",["FULL_INSPECT"],proactive=True))
+        self.assertIsNone(inspect(bars,"4-1",["SELL"],proactive=True))
+        self.assertIsNone(inspect(bars[:-1]+[bars[0]],"4-1",[],proactive=True))
+
+    def test_refill_requires_two_balances_and_overflow_ending(self):
+        bench = [(408+121*i,690) for i in range(9)]
+        def check(balances, count=7, stage="4-5"):
+            with patch.object(board, "roster", side_effect=[([1]*8,bench)]+[([1]*count,bench)]*2), \
+                 patch.object(game, "shop_visible", return_value=True), \
+                 patch.object(game, "match_stage", return_value="4-5"), \
+                 patch.object(game, "read_balance", side_effect=balances):
+                return game.carousel_refill(stage,7,52,3,self.frame,lambda:self.frame,lambda:True,None)
+        self.assertTrue(check([55,55]))
+        self.assertFalse(check([55,52]))
+        self.assertFalse(check([55,55],count=8))
+        self.assertFalse(check([55,55],stage="4-6"))
+
     def setUp(self):
         self.plan = board.BoardPlan(0)
         self.frame = np.zeros((1057,1920,3), np.uint8)
@@ -65,6 +87,13 @@ class RankedCapacityTests(unittest.TestCase):
             self.assertFalse(p.blocked)
             self.assertFalse(p.merge_failed)
 
+    def test_full_bench_keeps_inspecting_unknown_slots_after_two_reads(self):
+        bars=[(408+121*i,693) for i in range(9)]
+        p=self.plan
+        p.known={bars[0][0]:"甲"}
+        self.assertIsNotNone(
+            p.pressure_inspection(bars,"6-1",["FULL_INSPECT","FULL_INSPECT"]))
+
     def test_hover_needs_two_blue_edges_and_unchanged_center(self):
         self.frame[713:797,516:564] = cv2.resize(board._STEEL_PROFILE,(48,84),interpolation=cv2.INTER_NEAREST)
         hovered = self.frame.copy()
@@ -103,6 +132,65 @@ class RankedCapacityTests(unittest.TestCase):
         self.plan.record_completed_item(pos,"權貴之甲")
         self.assertFalse(self.plan.can_fit(None,2,[pos]))
         self.assertTrue(self.plan.can_fit(None,2,[(603,349)]))
+
+    def test_loot_occlusion_with_full_bench_preserves_field_until_recovery(self):
+        p = self.plan
+        q, g, e = (903,342), (666,347), (592,425)
+        rest = [(1144,345),(698,559),(557,595),(962,447)]
+        bench = [(405+121*i,690) for i in range(9)]
+        p.roles = {q:"姬亞娜", g:"古拉格斯", e:"伊芙琳"}
+        p.observed_stage, p.last_field_size, p.capacity = "3-5", 7, 9
+        p.record_completed_item(g,"適性神盔")
+        with patch.object(board,"roster",return_value=(rest[:3],bench)):
+            self.assertFalse(p.observe(self.frame,"3-6"))
+            self.assertFalse(game.economy_preparation(p,6,rest[:3],bench,False))
+        full = [q,g,e,*rest]
+        with patch.object(board,"roster",return_value=(full,bench)):
+            self.assertTrue(p.observe(self.frame,"3-6"))
+        self.assertEqual(set(p.roles.values()), {"古拉格斯","姬亞娜","伊芙琳"})
+        self.assertEqual(p.memory.lookup(g,True,"古拉格斯").gear,("適性神盔",))
+        self.assertTrue(game.economy_preparation(p,6,rest[:3],bench,True))
+
+    def test_confirmed_pinata_and_carousel_overflow_are_separate(self):
+        p = self.plan
+        field = [(555+115*i,347) for i in range(8)]
+        bench = [(405+121*i,690) for i in range(9)]
+        p.roles = dict(zip(field,["姬亞娜","葛雷夫","伊芙琳","賽特","古拉格斯","安妮"]))
+        self.assertEqual(len(p.population_bars(field)),8)
+        p.pinata = True
+        self.assertEqual(len(p.population_bars(field[:6])),6)
+        self.assertEqual(len(p.population_bars(field)),7)
+        def check(count,gold):
+            with patch.object(board,"roster",side_effect=[(field,bench)]+[(field[:count],bench)]*2), \
+                 patch.object(game,"match_stage",return_value="3-5"), \
+                 patch.object(game,"shop_visible",return_value=True), \
+                 patch.object(game,"read_balance",side_effect=gold):
+                return game.carousel_refill("3-5",6,35,2,self.frame,lambda:self.frame,lambda:True,None,plan=p)
+        self.assertTrue(check(7,[37,37]))
+        self.assertFalse(check(8,[37,37]))
+        self.assertFalse(check(7,[37,35]))
+        self.assertFalse(check(6,[37,37]))
+
+    def test_dragon_claw_steers_away_from_melee_carry_when_frontliner_available(self):
+        p = self.plan
+        q,s,k = (903,342),(963,573),(698,559)
+        p.roles = {q:"姬亞娜",s:"賽特",k:"卡爾瑟斯"}
+        p.formation_coach = SimpleNamespace(primary={"carry":"姬亞娜","tank":"古拉格斯"})
+        self.assertEqual(p.gear_holders("龍之爪",[q,s,k]), [s])
+        self.assertIn(q,p.gear_holders("無盡之刃",[q,s,k]))
+        self.assertEqual(p.gear_holders("龍之爪",[q,k]), [q])
+        self.assertEqual(p.gear_holders("日炎斗篷",[k]), [])
+        with patch.object(p,"components",return_value=[(2,(32,330)),(2,(32,383))]):
+            self.assertEqual(p.equip(self.frame,[q,s,k])[2],(s[0],s[1]+48))
+
+    def test_damage_item_waits_when_only_frontliners_are_known(self):
+        p = self.plan
+        b, e, k = (903,342), (963,573), (698,559)
+        p.roles = {b:"布郎姆", e:"伊莉絲", k:"卡桑帝"}
+        p.formation_coach = SimpleNamespace(primary={"carry":"燼", "tank":"瑟雷西"})
+        self.assertEqual(p.gear_holders("海妖之怒", [b,e,k]), [])
+        p.roles[k] = "葛雷夫"
+        self.assertEqual(p.gear_holders("海妖之怒", [b,e,k]), [k])
 
     def test_two_identical_missed_bars_are_not_a_population_gap(self):
         action = ("BENCH",(408,737),(836,635),1)

@@ -8,6 +8,29 @@ import pc_tft_fly_v3_yolo as game
 
 
 class OrbSpaceTests(unittest.TestCase):
+    def test_bench_review_before_roll_is_bounded_and_resumes_fresh_shop(self):
+        from types import SimpleNamespace
+        turns = game.ShopTurns()
+        rec = SimpleNamespace(act_code="D_REROLL",review_board=True)
+        self.assertFalse(turns.before_refresh(rec, blocked=True))
+        self.assertTrue(turns.before_refresh(rec, blocked=False))
+        self.assertTrue(turns.check_deploy([],False,True))
+        self.assertFalse(turns.check_deploy([],False,True))
+        self.assertTrue(turns.take(shop_open=True,home=True,board=True,bench=True,
+                                   transferring=False,resumed=False))
+        self.assertFalse(turns.before_refresh(rec, blocked=False))
+
+    def test_orb_evidence_requires_route_and_records_two_frame_result(self):
+        key=self.space.located(self.ball,slots=set(range(8)),confidence=.83)
+        self.assertEqual(self.space.evidence[key]["disappear"],0)
+        self.space.routed(self.ball,((900,472),(1100,472)))
+        self.assertTrue(self.space.disappeared(self.ball,same_stage=True,confirmed=True))
+        self.assertTrue(self.space.reward(self.ball,True))
+        evidence=self.space.evidence_summary(self.ball)
+        self.assertEqual(evidence["route_points"],2)
+        self.assertEqual(evidence["disappear"],2)
+        self.assertTrue(evidence["disappear_confirmed"])
+
     def test_late_review_only_schedules_one_fresh_observation(self):
         turns = game.ShopTurns()
         self.assertFalse(turns.late_review("3-5",110,eligible=True))
@@ -95,6 +118,30 @@ class OrbSpaceTests(unittest.TestCase):
 
 
 class ShopTurnTests(unittest.TestCase):
+    def test_four_six_at_seven_hp_does_not_spend_first_turn_inspecting(self):
+        t = game.ShopTurns()
+        self.assertTrue(t.late_review("4-6",11,hp=7,eligible=True))
+        self.assertTrue(t.defer_inspection("4-6",7,19,7,False))
+        self.assertFalse(t.defer_inspection("4-6",7,19,7,True))
+        t.observed()
+        self.assertFalse(t.defer_inspection("4-6",7,19,7,False))
+        t.continue_xp("4-6",5,4)
+        self.assertTrue(t.defer_inspection("4-6",7,4,7,False))
+
+    def test_split_level_on_three_five_avoids_expiring_shop_read(self):
+        t = game.ShopTurns()
+        self.assertTrue(t.continue_xp("3-5",7,4))
+        self.assertTrue(t.pending)
+        self.assertTrue(game.burst_expired(1,5.21,7.97,before_read=True))
+        self.assertFalse(game.burst_expired(1,5.21,7.97))
+        self.assertFalse(game.burst_expired(1,1.,2.,before_read=True))
+
+    def test_emergency_economy_on_four_seven(self):
+        t = game.ShopTurns()
+        self.assertFalse(t.late_review("4-7",65,hp=10,eligible=False))
+        self.assertTrue(t.late_review("4-7",65,hp=10,eligible=True))
+        self.assertFalse(t.late_review("4-7",65,hp=10,eligible=True))
+
     def test_upgrade_reviews_full_board_once_without_stealing_orb_retry(self):
         turns = game.ShopTurns()
         turns.after_purchase = True

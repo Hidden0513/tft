@@ -36,7 +36,8 @@ def play(engine, shared, seed, scale, *, on_round=None, on_combat=None, environm
         mask = env.mask()
         engine.update_comp_routes(state)
         filled,_ = engine._simulate_best_board_fill(state.board,state.bench,state.level,
-                                                   allow_swap=used.count("SWAP") < 2)
+                                                   allow_swap=used.count("SWAP") < 2,
+                                                   plan_pair="SWAP" not in used)
         if len(filled) > len(state.board):
             # Add a single unit, then replan. A simulated swap can change this slot.
             order = [i for i,u in enumerate(state.bench) if mask[A_DEPLOY+i]]

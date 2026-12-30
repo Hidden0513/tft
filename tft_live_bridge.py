@@ -220,6 +220,7 @@ class LiveCommanderBridge:
         self.failed_shop_slots: set[int] = set()
         self.just_bought_this_stage: set[str] = set()
         self.swap_pair_cooldown: dict[frozenset[str], int] = {}
+        self.vayne_returns: dict[tuple[str,str],int] = {}
         self.total_sell_misses: int = 0
         self._round_sell_misses_seen: int = 0
         self.last_observed_gold: Optional[int] = None
@@ -386,6 +387,7 @@ class LiveCommanderBridge:
         self.failed_shop_slots.clear()
         self.just_bought_this_stage.clear()
         self.swap_pair_cooldown.clear()
+        self.vayne_returns.clear()
         self.total_sell_misses = 0
         self._round_sell_misses_seen = 0
         self.last_observed_gold = None
@@ -603,6 +605,24 @@ class LiveCommanderBridge:
             return
         cur_seq = stage_to_index(stage or (self.last_stage or "2-1"))[0]
         self.swap_pair_cooldown[frozenset((bench_name, board_name))] = cur_seq
+        self.vayne_returns.pop((bench_name,board_name),None)
+        self.vayne_returns.pop((board_name,bench_name),None)
+        coach = getattr(getattr(self,"think_engine",None),"five",None)
+        if (coach and coach.learning and coach.primary and coach.primary["name"]=="葛汎"
+                and "汎" in coach.missing and board_name not in coach.primary["core"]
+                and bench_name not in coach.primary["core"] and coach.finish_margin>3.
+                and any(stars and bench_name in members and board_name not in members
+                        for members,_,stars in coach.unlock_goals)):
+            # record_swap is called only after both ends of the drag were verified.
+            self.vayne_returns[board_name,bench_name] = cur_seq
+
+    def can_restore_after_vayne(self, incoming, outgoing, stage, gain):
+        """Allow a profitable reverse swap after the unlock, never within one round."""
+        previous = self.vayne_returns.get((incoming,outgoing))
+        return bool(previous is not None and stage and gain>=.5
+                    and 0 < stage_to_index(stage)[0]-previous <= SWAP_COOLDOWN_ROUNDS
+                    and self.unlocks and ("Vayne" in self.unlocks.opened or
+                                          "Vayne" in self.unlocks.observed))
 
     def is_swap_on_cooldown(self, bench_name: Optional[str], board_name: Optional[str], stage: str) -> bool:
         if not bench_name or not board_name:
@@ -700,8 +720,9 @@ class LiveCommanderBridge:
 
         if not bench or not board:
             return None
-        safe_level = self.sync_level(level, len(board))
-        if not level or len(board) > safe_level:
+        population = board_plan.population_bars(board) if getattr(board_plan,"pinata",False) is True else board
+        safe_level = self.sync_level(level, len(population))
+        if not level or len(population) > safe_level:
             return None
 
         if has_open_space is None:
@@ -713,7 +734,7 @@ class LiveCommanderBridge:
 
         state = GameState.from_board_plan(
             board_plan,
-            board_positions=board,
+            board_positions=population,
             bench_positions=bench,
             shop_names=shop_names,
             gold=gold,
@@ -837,6 +858,8 @@ class LiveCommanderBridge:
                             if self.think_engine.five:
                                 deploy_power[ak] += self.think_engine.five.strong.get(state.bench[idx].name,0.)
                                 deploy_power[ak] += self.think_engine.five.bonus.get(state.bench[idx].name,0.)
+                                if self.think_engine.five.smeech_finish(state.board,state.board+(state.bench[idx],)):
+                                    deploy_power[ak] += min(5.,.035*objective_combat_power(state.board,self.catalog))
                     # When filling a real gap, prefer a distinct final unlock
                     # helper over another already represented champion.
                     coach = self.think_engine.five
@@ -887,6 +910,8 @@ class LiveCommanderBridge:
                 sw_mask = np.zeros(N_ACTIONS, dtype=bool)
                 sw_mask[A_END] = True
                 swap_meta: dict[int, tuple[int, int, int, int, str, str, float]] = {}
+                pairs = (self.think_engine.lineup_pair_scores(state.board,state.bench,live=True)
+                         if search and self.think_engine.five and "SWAP" not in used else {})
                 for bi, bu in enumerate(state.bench[:MAX_BENCH]):
                     if bu.slot_key is None:
                         continue
@@ -912,10 +937,8 @@ class LiveCommanderBridge:
                             continue
                         equipped=((fx,fy) in board_plan.itemized or fu.items>0
                                   or (fx,fy) in getattr(board_plan,"visible_items",()))
-                        if equipped and not (search and self.think_engine.five and self.think_engine.five.learning
-                                and fu.items==1 and fu.item_names and fu.verified_completed_slots==1
-                                and fu.verified_live_star and bu.verified_live_star and fu.star==1 and bu.star>=2
-                                and fn not in self.think_engine.five.primary["core"]):
+                        floor = self.think_engine.equipped_swap_floor(bu,fu,live=True) if equipped and search else None
+                        if equipped and floor is None:
                             continue
                         if unit_slots(fu, self.catalog) != 1 or board_plan.stats.get(fn, {}).get("slots", 1) != 1:
                             continue
@@ -933,10 +956,16 @@ class LiveCommanderBridge:
                             continue
                         if (bu.star <= 1 or self.think_engine.power_search) and res_bn in other_board_names:
                             continue
-                        if self.is_swap_on_cooldown(res_bn, res_fn, stage):
+                        cooldown = self.is_swap_on_cooldown(res_bn,res_fn,stage)
+                        if cooldown and not (search and bu.verified_live_star and fu.verified_live_star):
                             continue
                         net_gain = self._swap_net_gain(state, bi, fj, res_bn, res_fn)
-                        if equipped and net_gain<2.:
+                        if cooldown and not self.can_restore_after_vayne(res_bn,res_fn,stage,net_gain):
+                            continue
+                        if equipped and net_gain<floor:
+                            continue
+                        if (search and net_gain < 0 and self.think_engine.five
+                                and (not fu.verified_live_star or not bu.verified_live_star)):
                             continue
                         val_diff = (
                             (bench_vals[bi].score if bi < len(bench_vals) else 0.0)
@@ -954,6 +983,8 @@ class LiveCommanderBridge:
                                 trial = state.board[:fj] + (bu,) + state.board[fj+1:]
                                 combined_gain = self.think_engine.transition_score(
                                     state.board,trial,res_bn,res_fn,net_gain,replaces_duplicate)
+                                if (bi,fj) in pairs and net_gain>=0 and not equipped:
+                                    combined_gain = max(combined_gain or 0.,pairs[bi,fj])
                                 if combined_gain is None:
                                     continue
                         elif net_gain < MIN_SWAP_HYSTERESIS:
@@ -983,6 +1014,14 @@ class LiveCommanderBridge:
                         key=lambda ak: swap_meta[ak][6] + (0.08 if search else 0.35) * max(-3.0, float(lp_sw[ak])),
                     )
                     bx, by, fx, fy, bn, fn, _ = swap_meta[best_a]
+                    if search and self.think_engine.five:
+                        bi,fj = divmod(best_a-A_SWAP,MAX_BOARD)
+                        coach = self.think_engine.five
+                        delta = self._swap_net_gain(state,bi,fj,bn,fn)
+                        gear = ",".join(state.board[fj].item_names) or "無"
+                        print(f"[換人推演] {stage} {coach.primary['name']} {bn}換下{fn} "
+                              f"戰力變化={delta:+.2f} 原棋帶回={gear} "
+                              f"解鎖上場前={coach.unlock_trace or '無'} 等待交換覆核")
                     if obs_np is not None and logits_1d is not None:
                         self._record_ppo_action(stage, len(used), obs_np, sw_mask, best_a, logits_1d, val_s)
                     return "SWAP", (bx, by + 47), (fx, fy + 48), ((fx, fy), bx, bn, fn)
@@ -1287,6 +1326,7 @@ class LiveCommanderBridge:
         blocked_orb: bool = False,
         allow_sell: bool = True,
         allow_reroll: bool = True,
+        prep_seconds: Optional[int] = None,
         in_prep: bool = True,
         board_full_ui: Optional[bool] = None,
     ) -> LiveDecision:
@@ -1299,10 +1339,11 @@ class LiveCommanderBridge:
         else:
             board, bench = list(board_positions), list(bench_positions)
 
-        safe_level = self.sync_level(level, len(board))
+        population = board_plan.population_bars(board) if getattr(board_plan,"pinata",False) is True else board
+        safe_level = self.sync_level(level, len(population))
         state = GameState.from_board_plan(
             board_plan,
-            board_positions=board,
+            board_positions=population,
             bench_positions=bench,
             shop_names=shop_names,
             gold=gold,
@@ -1457,7 +1498,14 @@ class LiveCommanderBridge:
             # Mirror the final input guard before scoring. A carousel overflow or
             # unreadable level must not win the same impossible XP action every tick.
             level_ok = level is not None and level == self.last_level and level >= occupied
-            if level_ok and gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
+            xp_time_ok = True
+            if search and level_ok and safe_level < MAX_LEVEL and prep_seconds is not None:
+                # The HUD only reports the final single-digit seconds. Budget for
+                # verified XP chunks and one deployment, leaving shop buys legal.
+                clicks = max(1, (self.catalog.xp_needed(safe_level) - state.xp + 3) // 4)
+                if clicks * 4 <= gold and prep_seconds < 5 + clicks:
+                    xp_time_ok = False
+            if level_ok and xp_time_ok and gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
                 m[A_LEVEL] = True
             overflow = search and level is not None and occupied > level
             if (allow_reroll and not overflow and gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND)
@@ -1500,7 +1548,8 @@ class LiveCommanderBridge:
                 f"買格=[{','.join(buy_trace)}] 賣出={sale_gate} 可賣={len(sell_meta)} "
                 f"候補索引=[{','.join(sale_trace)}] 刷新={roll_gate} 升等可用={bool(m[A_LEVEL])} "
                 f"等級核對={level}/{self.last_level} 上場={len(board)} 衝突={not level_ok} "
-                f"已辨人口={occupied} {formation} "
+                f"升等補人時間足夠={xp_time_ok} "
+                f"已辨人口={occupied} 皮納塔扣除={len(board)-len(population)} {formation} "
                 f"{getattr(self.think_engine, 'economy_trace', '')}"
             )
             out_neural = neural_ui if (self.active_brain == "ppo" and self.ppo_brain is not None) else fallback_neural
@@ -1584,6 +1633,7 @@ class LiveCommanderBridge:
                     weights=weights,
                     candidate=cand,
                     summary=f"THINK:D_REROLL({rec.reason})",
+                    review_board=rec.review_board,
                 )
 
             cand = ActionCandidate(kind="WAIT", score=rec.beam_score, delta=0.0, note="think_wait")
@@ -1593,6 +1643,7 @@ class LiveCommanderBridge:
                 weights=weights,
                 candidate=cand,
                 summary=f"THINK:WAIT({rec.reason})",
+                review_board=rec.review_board,
             )
 
         # ==============================================================

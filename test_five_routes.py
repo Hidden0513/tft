@@ -35,6 +35,103 @@ class FiveRoutesTests(unittest.TestCase):
         self.assertTrue(mask[rec.ppo_action])
         return rec
 
+    def test_level_six_graves_reserve_to_real_dual_unlock_and_pivot(self):
+        from tft_unlocks import UnlockTracker
+        from tft_evaluator import simulate_add_unit
+        tracker = self.engine.shop_tracker = UnlockTracker(self.cat)
+        field = tuple(UnitState(n,2) for n in ("塔里克","古拉格斯","歐拉夫","吶兒","約瑞科","凱莎"))
+        s = GameState(6,62,hp=75,stage="3-5",board=field,shop=("葛雷夫",))
+        self.assertEqual(self.decide(replace(s,gold=50),A_BUY).ppo_action,A_END)
+        self.assertEqual(self.decide(s,A_BUY).ppo_action,A_BUY)
+        self.assertEqual(self.coach.graves_progress,(5,4))
+        s = replace(s,bench=units(["葛雷夫"]),shop=(),gold=62-self.cat.get("葛雷夫").cost)
+        self.assertEqual(self.decide(s,A_SELL_BENCH).ppo_action,A_END)
+        self.assertIn("葛雷夫",self.coach.mid_holds)
+        self.assertFalse(tracker.opened)
+        s = replace(s,level=7,stage="4-1",gold=56)
+        self.engine.update_comp_routes(s)
+        field,bench = self.engine._simulate_best_board_fill(s.board,s.bench,7)
+        self.assertTrue({"Vayne","Zac"} <= tracker.board(field,7))
+        for name in ("汎","札克"):
+            s = replace(s,board=field,bench=bench,shop=(name,))
+            self.assertEqual(self.decide(s,A_BUY,A_REROLL).ppo_action,A_BUY)
+            field,bench,_ = simulate_add_unit(field,bench,UnitState(name),s.max_bench)
+            s = replace(s,board=field,bench=bench,shop=(),gold=s.gold-self.engine.shop_price(self.cat.get(name)))
+            self.engine.update_comp_routes(s)
+            field,bench = self.engine._simulate_best_board_fill(field,bench,7)
+        self.assertIs(self.coach.primary,self.vayne)
+        self.assertTrue(set(self.vayne["core"]) <= {u.name for u in field})
+        self.engine.update_comp_routes(replace(s,level=8))
+        self.assertFalse(self.coach.mid_entries or self.coach.mid_holds)
+
+    def test_graves_last_slot_needs_a_safe_sale(self):
+        from tft_unlocks import UnlockTracker
+        self.engine.shop_tracker = UnlockTracker(self.cat)
+        def roster(text):
+            return tuple(UnitState(n[:-1],int(n[-1])) for n in text.split())
+        s = GameState(7,18,hp=46,stage="4-4",shop=("葛雷夫",),
+                      board=roster("約瑞科1 安妮2 布蕾爾1 斯溫2 菲艾1 希瓦娜1 布郎姆2"),
+                      bench=roster("布蕾爾1 塔里克2 卡特蓮娜2 拉克絲2 希瓦娜1 慨影2 達瑞文1 歐拉夫2"))
+        sales = [A_SELL_BENCH+i for i in range(len(s.bench))]
+        self.assertEqual(self.decide(s,A_BUY,*sales).ppo_action,A_END)
+        self.assertEqual(self.coach.graves_progress,(5,5))
+        self.assertIn("達瑞文",self.coach.mid_holds)
+        self.assertFalse(self.engine.shop_tracker.opened)
+        safe = replace(s,bench=units(["莉莉亞"])+s.bench[1:])
+        self.assertEqual(self.decide(safe,A_BUY,*sales).ppo_action,A_BUY)
+        self.engine.update_comp_routes(replace(s,hp=24))
+        self.assertFalse(self.coach.mid_entries or self.coach.mid_holds)
+
+    def test_late_offer_rechecks_helpers_and_tracker_each_frame(self):
+        from tft_unlocks import UnlockTracker
+        self.engine.shop_tracker = UnlockTracker(self.cat)
+        field = tuple(UnitState(n,2) for n in ("葛雷夫","塔里克","古拉格斯","歐拉夫","吶兒"))
+        s = GameState(7,62,hp=75,stage="4-1",board=field,bench=units(["約瑞科","凱莎"]))
+        self.engine.update_comp_routes(s)
+        self.assertEqual(self.coach.graves_progress,(5,5))
+        offer = replace(s,level=8,shop=("札克",))
+        self.engine.update_comp_routes(offer)
+        self.assertEqual(self.coach.mid_entries,{"札克":"葛汎"})
+        self.engine.update_comp_routes(replace(offer,board=field[:3],bench=()))
+        self.assertFalse(self.coach.mid_entries or self.coach.graves_progress)
+        self.engine.update_comp_routes(offer)
+        self.assertEqual(self.coach.mid_entries,{"札克":"葛汎"})
+        self.engine.shop_tracker=None
+        self.engine.update_comp_routes(offer)
+        self.assertFalse(self.coach.mid_entries or self.coach.graves_progress)
+
+    def test_buy_visible_last_core_before_xp_consumes_its_budget(self):
+        from tft_unlocks import UnlockTracker
+        self.engine.shop_tracker = UnlockTracker(self.cat)
+        self.engine.shop_tracker.opened.update(("Zac","Vayne"))
+        board = (UnitState("札克"),UnitState("斯溫",2,1),UnitState("雷尼克頓",2),
+                 UnitState("卡爾瑟斯",1,2),UnitState("歐羅拉",2,3),UnitState("努努和威朗普"),
+                 UnitState("葛雷夫",1,2),UnitState("布郎姆",2))
+        bench = (UnitState("妮可",2),UnitState("賽特",2),UnitState("卡蜜兒"),UnitState("歐拉夫",2),
+                 *units(["達瑞文","卡蜜兒","達瑞文"]))
+        s = GameState(8,55,hp=47,stage="5-2",xp=self.cat.xp_needed(8)-44,
+                      board=board,bench=bench,shop=("汎",))
+        rec = self.decide(s,A_LEVEL,A_BUY,A_REROLL)
+        self.assertEqual(rec.ppo_action,A_BUY)
+        self.assertGreaterEqual(rec.expected_gold,44)
+        self.assertIn("先買後重算",self.engine.economy_trace)
+        self.assertNotEqual(self.decide(s,A_LEVEL,A_REROLL).ppo_action,A_BUY)
+
+    def test_unreachable_stars_cannot_undo_zac_progress(self):
+        from tft_unlocks import UnlockTracker
+        self.engine.shop_tracker = UnlockTracker(self.cat)
+        field = (UnitState("雷尼克頓",2),UnitState("斯溫",2),UnitState("布郎姆",2),
+                 *units(["卡爾瑟斯","歐羅拉","星朵拉","葛雷夫"]))
+        bench = units(["妮可","賽特","妮可","歐拉夫","歐拉夫","達瑞文","納瑟斯","達瑞文"])
+        s = GameState(7,23,hp=78,stage="3-5",board=field,bench=bench,shop=("卡蜜兒",))
+        self.coach.primary = self.vayne
+        self.engine.update_comp_routes(s)
+        self.assertEqual(self.coach.graves_progress,(4,5))
+        trial = (*field[:5],bench[5],field[6])
+        self.assertIsNone(self.engine.transition_score(field,trial,"達瑞文","星朵拉",.5,False))
+        self.assertEqual(self.decide(s,A_BUY,A_SELL_BENCH+6,A_REROLL).ppo_action,A_BUY)
+        self.assertFalse(self.engine.shop_tracker.opened)
+
     def test_data_scope_and_reconstruction(self):
         book = json.loads(BOOK.read_text(encoding="utf8"))
         self.assertEqual(tuple(r["name"] for r in book["routes"]),ROUTES)

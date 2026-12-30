@@ -729,9 +729,126 @@ class ThinkEngine:
         return {(trait, point) for trait, count in counts.items()
                 for point in self.catalog.trait_breakpoints.get(trait, ()) if count >= point}
 
+    def tier_coverage(self, board):
+        """Count distinct recipients per active tier. K/DA stars unlock a
+        tier, but a two-star member still only receives it once."""
+        active = Counter(t for t,_ in self.active_tiers(board))
+        members = trait_counts((u.name for u in board), self.catalog)
+        return sum(members[t]*k for t,k in active.items())
+
+    def lineup_finish(self, before, after):
+        names = {u.name for u in before}
+        trial = {u.name for u in after}
+        return any(goal <= trial and not goal <= names for goal in self.five.lineup_goals)
+
+    def safe_lineup_trade(self, before, after, gain):
+        # Do not replace combat strength with a template score. Only break a
+        # near tie when a new tier opens without reducing total coverage.
+        return (self._last_state and (self._last_state.hp or 0) >= 45
+                and gain >= -1.5 and self.lineup_finish(before,after)
+                and gain >= -.02*objective_combat_power(before,self.catalog)
+                and bool(self.active_tiers(after)-self.active_tiers(before))
+                and self.tier_coverage(after) >= self.tier_coverage(before))
+
+    def equipped_swap_floor(self, reserve, field, *, live=False, board=None):
+        """Price the swap with the items staying on the outgoing champion."""
+        coach = self.five
+        if (not coach or not coach.learning or not coach.primary or field.component
+                or field.items not in (1,2,3) or len(field.item_names) != field.items
+                or field.name in coach.primary["core"] or field.star >= 3
+                or reserve.star_source == "unknown" or field.star_source == "unknown"):
+            return None
+        if live and (not field.verified_live_star or not reserve.verified_live_star
+                     or field.verified_completed_slots != field.items):
+            return None
+        if (coach.lineup_goals and field.items==1 and reserve.star>=field.star and self._last_state):
+            current = self._last_state.board if board is None else board
+            incoming = replace(reserve,slot_key=field.slot_key) if live else reserve
+            trial = tuple(incoming if u is field else u for u in current)
+            if self.lineup_finish(current,trial):
+                delta = objective_combat_power(trial,self.catalog)-objective_combat_power(current,self.catalog)
+                if delta >= .5:
+                    return .5
+                if self.safe_lineup_trade(current,trial,delta):
+                    return max(-1.5, -.02*objective_combat_power(current,self.catalog))
+        # Only the last missing star may temporarily bench a one-item
+        # transition unit. The holder keeps its gear throughout the swap.
+        if (coach.primary["name"]=="葛汎" and coach.finish_margin>3.
+                and field.items==1 and field.star==1 and self._last_state
+                and reserve.name in coach.unlock_finishers):
+            current = self._last_state.board if board is None else board
+            if any(spec[2] and field.name not in spec[0] and
+                   coach.measure(current,spec)<spec[1]<=coach.measure((*current,reserve),spec)
+                   for spec in coach.unlock_goals):
+                return -coach.finish_margin
+        if (self._last_state and self._last_state.level >= max(8,coach.primary["target"])
+                and reserve.name in coach.primary["core"] and reserve.star >= field.star):
+            return (.5,2.,3.)[field.items-1]
+        if field.star == 1 and reserve.star >= 2 and field.items == 1:
+            return 2.
+        return None
+
     def transition_score(self, before, after, incoming, outgoing, gain, duplicate):
         """Share the same trait check between shop previews and real swaps."""
         score = self.five.swap_score(incoming, outgoing, gain, duplicate)
+        if self.five.learning and self.five.primary:
+            cores = set(self.five.primary["core"])
+            deployed = cores.intersection(u.name for u in before)
+            if self.five.smeech_goal:
+                goal = self.five.smeech_goal
+                old = self.five.smeech_count(before)
+                new = self.five.smeech_count(after)
+                if old>=goal>new and gain<=2.:
+                    return None
+                if old<goal<=new and outgoing not in cores:
+                    margin = min(5.,.035*objective_combat_power(before,self.catalog))
+                    if gain>=-margin:
+                        return max(score or 0.,gain+margin+2.)
+            targeted = self.five.primary["name"] in ("葛汎","迅捷凱爾")
+            if (targeted and not self.five.panic and any(outgoing in spec[0] and
+                    self.five.measure(after,spec)<spec[1]<=self.five.measure(before,spec)
+                    for spec in self.five.pending_goals)):
+                return None
+            if (targeted and self.five.graves_progress and self.five.primary["name"]=="葛汎"
+                    and gain <= 1.5 and self.five.reachable_goals):
+                # A and B can each be a helper. Do not swap them back and
+                # forth for two independent bonuses. Prefer a real finish,
+                # then the smaller gap on a gate that can be reached now.
+                def remaining(units):
+                    return sorted(max(0,s[1]-self.five.measure(units,s))
+                                  for s in self.five.reachable_goals)
+                if remaining(after)>remaining(before) and not self.five.completes(before,after):
+                    return None
+            if (targeted and self.five.unlock_margin > 1.5 and gain <= self.five.unlock_margin and incoming not in cores
+                    and any(outgoing in spec[0] and self.five.measure(after,spec)<self.five.measure(before,spec)
+                            for spec in self.five.reachable_goals)):
+                return None
+            gate = self.five.gate_swap(before,after,incoming,outgoing,gain)
+            if gate is not None:
+                score = max(score or 0.,gate)
+            if (not self.five.panic and (deployed==cores or (targeted and len(deployed)>=2)) and not duplicate
+                    and outgoing in cores and incoming not in cores and gain <= 1.5):
+                return None
+            if outgoing not in cores and incoming in cores - deployed and deployed and gain >= 0.:
+                score = max(score or 0., gain + 2.)
+            if self.five.lineup_goals and not duplicate:
+                for goal in self.five.lineup_goals:
+                    if incoming in goal and outgoing not in goal and outgoing not in cores:
+                        if self.lineup_finish(before,after) and (gain>=0 or self.safe_lineup_trade(before,after,gain)):
+                            score = max(score or 0.,gain+2.5)
+                        elif (gain>=0 and len(goal.difference(u.name for u in after))<=2
+                              and self.tier_coverage(after)>self.tier_coverage(before)):
+                            score = max(score or 0.,gain+1.)
+                    elif (not self.five.panic and gain<=1.5 and outgoing in goal and incoming not in goal
+                          and goal.issubset(u.name for u in before)
+                          and not self.lineup_finish(before,after)):
+                        return None
+            # Distinct progress matters before the final unlock. Count the
+            # outgoing unit too, so swapping two helpers earns no credit.
+            if outgoing not in cores and gain >= 0. and any(
+                    self.five.measure(before, spec) < min(spec[1], self.five.measure(after, spec))
+                    for spec in self.five.unlock_goals):
+                score = max(score or 0., gain + .75)
         if (self.five.learning and outgoing not in self.five.primary["core"]
                 and gain >= (0 if self.five.panic else -1.5)
                 and (self.five.completes(before,after) or self.five.last_core(before,incoming))):
@@ -744,8 +861,54 @@ class ThinkEngine:
                 return gain
         return score
 
+    def lineup_pair_scores(self, board, bench, *, live=False):
+        """Reorder safe first swaps by a realizable second tier activation.
+        Only the first move is submitted. Re-read both rosters for the next."""
+        if (not self.five or not self.five.lineup_goals or self.five.panic or len(bench)<2
+                or self.five.pending_goals or self.five.reachable_goals):
+            return {}
+        goal = self.five.lineup_goals[0]
+        missing = goal.difference(u.name for u in board)
+        if not 2 <= len(missing) <= 4 or len(missing.intersection(u.name for u in bench))<2:
+            return {}
+        def eligible(u):
+            return (u.name and u.star_source!="unknown" and unit_slots(u,self.catalog)==1
+                    and (not live or u.verified_live_star))
+        reserves = [(k,u) for k,u in enumerate(bench) if u.name in missing and eligible(u)]
+        outgoing = [(j,u) for j,u in enumerate(board) if u.name not in goal and eligible(u)
+                    and not (u.items or u.item_names or u.component) and u.star<3]
+        if len(reserves)<2 or len(outgoing)<2:
+            return {}
+        def swap(units,j,u):
+            result = list(units)
+            result[j] = replace(u,slot_key=units[j].slot_key) if live else u
+            return result
+        base = objective_combat_power(board,self.catalog)
+        coverage = self.tier_coverage(board)
+        scores = {}
+        for k,a in reserves:
+            for j,b in outgoing:
+                mid = swap(board,j,a)
+                power = objective_combat_power(mid,self.catalog)
+                if power < base:
+                    continue
+                for _,c in reserves:
+                    if a.name==c.name:
+                        continue
+                    for i,d in outgoing:
+                        if i==j:
+                            continue
+                        end = swap(mid,i,c)
+                        delta = objective_combat_power(end,self.catalog)-power
+                        if (delta<.5 or self.tier_coverage(end)<=coverage
+                                or not self.active_tiers(end)-self.active_tiers(mid)
+                                or self.transition_score(mid,end,c.name,d.name,delta,False) is None):
+                            continue
+                        scores[k,j] = max(scores.get((k,j),0.), power-base + .7*delta)
+        return scores
+
     def _simulate_best_board_fill(self, board: tuple[UnitState, ...], bench: tuple[UnitState, ...],
-                                  level: int, *, allow_swap: bool = True):
+                                  level: int, *, allow_swap: bool = True, plan_pair: bool = False):
         """在推演分支內部模擬買牌或升等後的最佳自動上陣／強換弱結果（推演第 2~3 步）。"""
         cat = self.catalog
         sim_b = list(board)
@@ -773,6 +936,8 @@ class ThinkEngine:
                 cand_p = objective_combat_power(sim_b + [u], cat) - cur_p + (1. if self.five else 2.5)*rw + dup_pen
                 if self.five and self.five.learning:
                     cand_p += self.five.bonus.get(rn,0.)
+                    if self.five.smeech_finish(sim_b,(*sim_b,u)):
+                        cand_p += min(5.,.035*cur_p)
                     if self.five.completes(sim_b,(*sim_b,u)) or self.five.last_core(sim_b,rn):
                         cand_p += 3.
                 if cand_p > best_gain:
@@ -789,6 +954,7 @@ class ThinkEngine:
         # Step B: 若備戰有明顯更強的 2★/高費核心可替換場上無裝 1★ 弱棋
         if allow_swap and sim_b and sim_bn:
             cur_p = objective_combat_power(sim_b, cat)
+            pairs = self.lineup_pair_scores(sim_b,sim_bn) if plan_pair else {}
             best_pair = None
             best_delta = -math.inf if self.power_search else 1.25
             for k, bu in enumerate(sim_bn):
@@ -797,9 +963,10 @@ class ThinkEngine:
                 rbn = cat.resolve(bu.name) or bu.name
                 rw_in, _ = self.unit_route_weight(rbn)
                 for j, fu in enumerate(sim_b):
-                    if unit_slots(fu,cat)!=1 or (fu.items and not (
-                            self.five and self.five.learning and fu.items==1 and fu.item_names
-                            and fu.star==1 and bu.star>=2 and fu.name not in self.five.primary["core"])):
+                    if unit_slots(fu,cat)!=1:
+                        continue
+                    floor = self.equipped_swap_floor(bu,fu,board=sim_b) if fu.items else None
+                    if fu.items and floor is None:
                         continue
                     rfn = (cat.resolve(fu.name) or fu.name) if fu.name else None
                     if rbn == rfn or (self.power_search and not rfn):
@@ -810,11 +977,13 @@ class ThinkEngine:
                     rw_out, _ = self.unit_route_weight(rfn)
                     trial_b = sim_b[:j] + [bu] + sim_b[j + 1:]
                     raw = objective_combat_power(trial_b, cat) - cur_p
-                    if fu.items and raw<2.:
+                    if fu.items and raw<floor:
                         continue
                     gain = raw + 2.2 * (rw_in - rw_out)
                     if self.five:
                         gain = self.transition_score(sim_b, trial_b, rbn, rfn, raw, rfn in others)
+                        if (k,j) in pairs:
+                            gain = max(gain or 0.,pairs[k,j])
                         if gain is None:
                             continue
                     elif self.power_search:
@@ -955,7 +1124,8 @@ class ThinkEngine:
                 or not board or any(not u.name or u.name == name for u in board)):
             return False
         pair = [u for u in bench if u.name == name]
-        if len(pair) != 2 or any(u.items or u.star != 1 or u.star_source == "unknown" for u in pair):
+        if len(pair) != 2 or any(u.items or u.item_names or u.component or u.star != 1
+                                 or u.star_source == "unknown" for u in pair):
             return False
         merged = simulate_add_unit(board, bench, UnitState(name=name), state.max_bench)
         if not merged or not merged[2]:
@@ -1132,6 +1302,16 @@ class ThinkEngine:
             # protected cards can hide the only legal low-value reserve.
             _, values = self.valuate_units(state)
             clearance = [v for v in values if v.replaceable_junk and legal_mask[A_SELL_BENCH + v.index]]
+            if (self.five and self.five.early_holds and self.route_purchases
+                    and not blocked_orb and len(state.bench)<state.max_bench):
+                clearance = [v for v in clearance if v.name not in self.five.early_holds]
+            if self.five and self.five.mid_holds and self.route_purchases:
+                # Preserve the last copy, but never strand a blocked orb or
+                # make a full bench impossible to clear.
+                disposable = [v for v in clearance if v.name not in self.five.mid_holds
+                              or any(u.name==v.name for u in state.board)]
+                if disposable or (not blocked_orb and len(state.bench)<state.max_bench):
+                    clearance = disposable
             # A duplicate of an unlock helper adds no distinct trait. Keep
             # one copy and only compare the spare when the route is unproven.
             if (self.five and self.five.primary and not self.five.committed
@@ -1206,7 +1386,23 @@ class ThinkEngine:
         stalled = None
         options = (self._upgrade_options(state, self.shop_odds(state), gold - bank - 2)
                    if surplus and legal_mask[A_REROLL] else {})
-        if ((surplus or self.five) and allow_swap and not blocked_orb and len(state.bench) >= state.max_bench
+        # After both swaps the last missing core still has value next round.
+        # Only break a pair when even its completed upgrade cannot play.
+        third = None
+        if (late and self.five and self.five.lineup_goals and self.route_purchases
+                and not blocked_orb and not self.five.panic and len(state.bench)>=state.max_bench-1):
+            third=next((n for i,n in enumerate(state.shop) if n in self.five.lineup_gaps
+                        and n in self.five.mid_entries
+                        and self.five.last_core(state.board,n) and gold-self.shop_price(cat.get(n))>=bank
+                        and (legal_mask[A_BUY+i] or (len(state.bench)==state.max_bench
+                             and (shop_after_sale is None or i in shop_after_sale)))),None)
+        spare = next((v for v in sorted(clearance,key=lambda v:v.score)
+                      if v.name not in state.shop and not self.five.reserve_role(v.name,state.level)
+                      and not state.bench[v.index].component and not state.bench[v.index].item_names
+                      and state.bench[v.index].star_source!="unknown"),None) if third else None
+        if ((surplus or self.five) and (allow_swap or third) and not blocked_orb
+                and len(state.bench) >= state.max_bench-int(bool(third))
+                and (not third or not spare)
                 and (not clearance_map or self.five)
                 and any(legal_mask[A_SELL_BENCH:A_SELL_BENCH + len(state.bench)])):
             stalled = self._stalled_pair(state, values, legal_mask, base_power)
@@ -1218,7 +1414,30 @@ class ThinkEngine:
         distinct_fills = []
         upgrades = set()
         instant_merges = set()
+        immediate_buys = set()
         formation_buys = set()
+        final_core_buys = set()
+        disposable = spare or stalled
+        make_room_for = (disposable.index,third) if third and disposable and disposable.name not in state.shop else None
+        if (self.power_search and self.five and self.route_purchases and self.five.committed
+                and not self.five.panic and not blocked_orb and len(self.five.lineup_gaps)==1
+                and len(state.bench)==state.max_bench-1 and state.level>=8):
+            # Keep the last slot free. An isolated fourth copy of a fielded
+            # two-star flex unit is not a pair and cannot improve the field.
+            missing, = self.five.lineup_gaps
+            if (any(n==missing and legal_mask[A_BUY+i] for i,n in enumerate(state.shop))
+                    and gold-self.shop_price(cat.get(missing))>=bank):
+                for v in values:
+                    u = state.bench[v.index]
+                    if (v.star!=1 or v.is_pair or v.items or u.component or u.item_names
+                            or u.star_source=="unknown" or not legal_mask[A_SELL_BENCH+v.index]
+                            or v.name in self.five.primary["core"] or v.name in state.shop
+                            or self.five.copies[v.name]!=4):
+                        continue
+                    if any(f.name==v.name and f.star==2 and f.star_source!="unknown" for f in state.board):
+                        clearance_map[v.index] = v
+                        make_room_for = (v.index,missing)
+                        break
         visible_gain = 0.
 
         ideal_lv_now = target_tempo_level(state.stage)
@@ -1305,12 +1524,90 @@ class ThinkEngine:
                                and self.five.need(info.name))
                 if self.five and self.five.learning and not owns_copy and self.five.bonus.get(info.name,0.)>=2.:
                     planned=True
+                safe_sale = bool(self.five and self.five.graves_progress
+                                 and any(v.name not in self.five.mid_holds for v in clearance))
+                if (self.five and self.route_purchases and not owns_copy and not blocked_orb
+                        and g1==g2 and g1>=reserve_floor and len(nbn1)<state.max_bench):
+                    if (info.name in self.five.early_holds and len(nbn1)<=state.max_bench-2
+                            and min(50,g1)//10==min(50,gold)//10 and g1>=30
+                            and (not self.five.lineup_goals or len(self.five.lineup_gaps)>2)):
+                        planned=True
+                        sc+=1.5
+                        self.economy_trace+=f" 提早留羈絆={info.name}"
+                    if (self.five.smeech_finish(sim_b0,nb3) and any(u.name==info.name for u in nb3)
+                            and power_after>=base_power-min(5.,.035*base_power)):
+                        planned=True
+                        formation_buys.add(a_idx)
+                        sc=max(sc,base_score+1.)
+                        self.economy_trace+=f" {info.name}可補斯米奇第九種羈絆"
+                if (self.five and self.route_purchases and not blocked_orb and not self.five.panic
+                        and info.name in self.five.lineup_gaps and len(self.five.lineup_gaps)<=2
+                        and not owns_copy and g1==g2 and g1>=reserve_floor
+                        and min(50,g1)//10==min(50,gold)//10 and len(nbn1)<state.max_bench):
+                    # A missing distinct member can otherwise lose to a fourth
+                    # copy of an existing unit. Never assume a locked partner.
+                    remaining = self.five.lineup_gaps - {info.name}
+                    if not remaining or (state.level>=8 and self.five.committed and g1>=50
+                            and all(n in state.shop or self.shop_tracker.allowed(n) for n in remaining)):
+                        planned = True
+                        sc += 3. if not remaining else 2.
+                        self.economy_trace += f" 補本級缺牌={info.name}"
+                        if not remaining:
+                            formation_buys.add(a_idx)
+                            sc = max(sc,base_score+1.)
+                if (self.five and self.five.learning and self.route_purchases
+                        and self.five.unlock_margin and info.name in self.five.star_helpers
+                        and not owns_copy and g1 >= reserve_floor
+                        and (len(nbn1) < state.max_bench or (safe_sale and not blocked_orb
+                             and self.five.graves_progress==(4,5) and self.five.primary["name"]=="葛汎"))
+                        and min(g1,50)//10 == min(gold,50)//10):
+                    planned = True
+                    sc += 3.
+                    if len(nbn1)==state.max_bench:
+                        sc = max(sc,base_score+1.)
+                        formation_buys.add(a_idx)
+                    self.economy_trace += f" 汎解鎖補異名星數={info.name}"
+                    # A helper may be the final star, yet replacing the
+                    # temporary holder costs power for one combat. Keep the
+                    # purchase only if the exact projected board qualifies.
+                    if (self.five.finish_margin > 3. and g1==g2 and any(u.name==info.name for u in nb3)
+                            and any(spec[2] and self.five.measure(sim_b0,spec)<spec[1]
+                                    <=self.five.measure(nb3,spec) for spec in self.five.unlock_goals)
+                            and base_power-self.five.finish_margin <= power_after < base_power):
+                        formation_buys.add(a_idx)
+                        sc = max(sc,base_score+1.)
                 if (self.five and self.route_purchases and info.name in self.five.entry_options
                         and not self.require_route_evidence and not owns_copy
                         and g2>=reserve_floor and min(g2,50)//10==min(gold,50)//10):
                     planned=True
                     sc += 1.5
                     self.economy_trace += f" {self.five.entry_options[info.name]}已有搭檔，首核{info.name}不破息"
+                if (self.five and self.route_purchases and info.name in self.five.mid_entries
+                        and not self.require_route_evidence and not owns_copy and not blocked_orb
+                        and g1==g2 and g1>=reserve_floor
+                        and min(g1,50)//10==min(gold,50)//10
+                        and (len(nbn1)<state.max_bench or len(nbn3)<state.max_bench
+                             or (info.name=="葛雷夫" and self.five.graves_progress
+                                 and min(self.five.graves_progress)>=4
+                                 and safe_sale))):
+                    planned = True
+                    sc += 3. + (3.1 if len(nbn1)==state.max_bench else 0.)
+                    if (info.name in ("汎","札克") and self.five.primary["name"]=="葛汎"
+                            and self.five.copies["葛雷夫"] and len(nbn1)<state.max_bench
+                            and ((state.hp or 0)>=45 or any(u.name==info.name for u in nb3)
+                                 or (not self.five.panic and self.five.last_core(state.board,info.name)))):
+                        # Keep the first real offer after unlocking. Rerolling
+                        # discards it even when the carry would fit on reserve.
+                        formation_buys.add(a_idx)
+                        sc = max(sc,base_score+1.)
+                        if state.level>=8 and self.five.last_core(state.board,info.name):
+                            final_core_buys.add(a_idx)
+                    self.economy_trace += f" 轉陣補核={info.name}→{self.five.mid_entries[info.name]}"
+                elif (self.five and self.route_purchases and info.name in self.five.mid_entries):
+                    self.economy_trace += (
+                        f" 未加轉陣分={info.name} 金{g1}/{g2}底{reserve_floor} "
+                        f"席{len(nbn1)}/{state.max_bench} 檔位="
+                        f"{min(g1,50)//10==min(gold,50)//10} 阻擋={blocked_orb}")
                 if (self.five and self.five.learning and not owns_copy and g1>=reserve_floor
                         and any(u.name==info.name for u in nb3)
                         and (self.five.completes(sim_b0,nb3) or self.five.last_core(sim_b0,info.name))
@@ -1319,6 +1616,16 @@ class ThinkEngine:
                     formation_buys.add(a_idx)
                     sc += 3.
                     self.economy_trace += f" {info.name}可補解鎖或第三核心"
+                elif (self.five and self.five.learning and self.route_purchases
+                      and state.level >= self.five.primary["target"] and g1 == g2
+                      and g1 >= reserve_floor and power_after > base_power
+                      and info.name in self.five.primary["core"] and any(u.name==info.name for u in nb3)):
+                    cores = set(self.five.primary["core"])
+                    if (len(cores.intersection(u.name for u in nb3)) >= 2
+                            and (merges1 or not any(u.name==info.name for u in sim_b0))):
+                        formation_buys.add(a_idx)
+                        sc += 2.
+                        self.economy_trace += f" {info.name}雙核上場或合星 戰力+{power_after-base_power:.2f}"
                 chase = options.get(info.name, 0.) if not merges2 else 0.
                 if self.five and is_core and not planned and not chase and power_after <= base_power:
                     continue
@@ -1341,6 +1648,9 @@ class ThinkEngine:
                     if not any(u.name and (cat.resolve(u.name) or u.name) == info.name for u in sim_b0):
                         distinct_fills.append(a_idx)
                 visible_gain = max(visible_gain, power_after - base_power)
+                if (g1 == g2 and power_after > base_power
+                        and any(u.name == info.name for u in nb3)):
+                    immediate_buys.add(a_idx)
                 sc += surplus * chase
                 if merges2:
                     sc += 1.5 * merges2
@@ -1398,7 +1708,7 @@ class ThinkEngine:
             sale_board, sale_bench = (fill(state.board, trimmed_bench, state.level)
                                       if self.power_search else (sim_b0, trimmed_bench))
             sale_power = objective_combat_power(sale_board, cat)
-            if self.power_search and len(state.bench) >= state.max_bench and sale_power < base_power:
+            if self.power_search and bench_crowded and sale_power < base_power:
                 self.economy_trace += f" 保留{val_info.name}(賣後可上陣戰力{sale_power-base_power:+.2f})"
                 continue
             best_after_sell_sc = self._score_lookahead_state(
@@ -1439,6 +1749,9 @@ class ThinkEngine:
                     # Prefer the least useful reserve, even when several sales
                     # give the same immediate board and interest.
                     best_after_sell_sc -= 0.18 * val_info.score
+                    if make_room_for and bi==make_room_for[0]:
+                        best_after_sell_sc = max(best_after_sell_sc,base_score+2.)
+                        sell_reason = f"保留空席，賣冗餘{val_info.name}，重看商店補{make_room_for[1]}"
                     if val_info is stalled:
                         # Discount the speculative pair premium only for a proved dead end.
                         clear_bonus = surplus * (.45 * (2.4 + .9 * val_info.cost) + .18 * (5.2 + .7 * val_info.cost))
@@ -1626,12 +1939,26 @@ class ThinkEngine:
                 )
 
         eligible = candidates
+        if (self.five and self.five.close_to_unlock(state) and not blocked_orb
+                and len(state.bench)<state.max_bench and not open_slot):
+            # A fourth copy or a speculative pair can consume the balance just
+            # before combat. Preserve visible merges and real improvements.
+            eligible = [c for c in candidates if c.shop_slot is None or c.expected_gold>=reserve_floor
+                        or c.ppo_action in formation_buys or c.ppo_action in upgrades or c.expected_power>base_power]
+            self.economy_trace += " 存派克，保留本輪補強"
+        emergency = (self.power_search and not blocked_orb and parse_stage(state.stage)[0] >= 4
+                     and 0 < (state.hp or 0) <= 30)
         if self.power_search and len(state.bench) >= state.max_bench and not fills:
             # If the board cannot accept an ordinary purchase, free a verified
             # disposable slot before another speculative refresh. A visible
             # merge or a real level-up can still win without a sale.
+            # Only protect speculative flex slots while healthy. At lower
+            # health sell the weak singleton first, leaving the proven dead
+            # pair as two possible openings for the core and later upgrades.
+            protect_flex = third and make_room_for and (state.hp or 0)>=45
             room = [c for c in candidates if c.act_code == "SELL" and c.expected_power >= base_power
-                    and clearance_map[c.sell_bench_idx].replaceable_junk]
+                    and (clearance_map[c.sell_bench_idx].replaceable_junk
+                         or (protect_flex and c.sell_bench_idx==make_room_for[0]))]
             if room and self.five:
                 # A provisional route has a weak numeric prior. When two
                 # disposals are both safe, retain its current transition pieces.
@@ -1650,7 +1977,7 @@ class ThinkEngine:
                         return False
                     if gold - c.expected_gold <= 4 * MAX_LEVEL_KEYS_PER_BURST:
                         return True
-                    return c.expected_gold >= bank
+                    return emergency or c.expected_gold >= bank
 
                 eligible = room + [c for c in candidates if c.act_code.startswith("SHOP_") or can_deploy(c)]
                 self.economy_trace += (" 晶球滿席騰位或合星" if blocked_orb else
@@ -1672,6 +1999,15 @@ class ThinkEngine:
             self.economy_trace += " 先比較可見合星與升等補位"
         if formation_buys:
             eligible = [c for c in eligible if c.act_code!="D_REROLL"]
+        # At low health compare real deployable power before spending a
+        # preparation window on sale -> purchase -> multiple XP chunks.
+        if emergency and not fills:
+            immediate = [c for c in eligible if c.act_code == "F_LEVEL" or c.ppo_action in immediate_buys]
+            gains = [c for c in immediate if c.expected_power > base_power]
+            if gains:
+                best_gain = max(c.expected_power for c in gains)
+                eligible = [c for c in gains if c.expected_power >= best_gain]
+                self.economy_trace += " 低血先比較本輪可上場戰力"
         if self.power_search:
             # Bank a visible gain before funding XP in multiple bursts when
             # both fit the same budget. Re-price XP after the actual purchase.
@@ -1695,6 +2031,39 @@ class ThinkEngine:
                     eligible = playable
                     self.economy_trace += " 可兼顧升等與保留金，先買即戰力"
         best_plan = max(eligible, key=lambda c: c.beam_score)
+        if (self.five and self.route_purchases and best_plan.act_code=="F_LEVEL" and not blocked_orb
+                and not emergency and allow_swap and len(state.bench)<state.max_bench
+                and self.five.lineup_goals and not upgrades):
+            # Re-evaluate XP after taking a real, playable unlock. One burst can
+            # otherwise spend the last copy's gold before the shop is re-read.
+            for buy in eligible:
+                if buy.shop_slot is None or buy.expected_power<=base_power:
+                    continue
+                name=state.shop[buy.shop_slot]
+                if (name in ("派克","斯米奇") and name in self.five.lineup_gaps
+                        and best_plan.expected_gold-(gold-buy.expected_gold)>=reserve_floor
+                        and buy.expected_power-base_power >= .4*(best_plan.expected_power-base_power)):
+                    best_plan=buy
+                    self.economy_trace+=f" {name}即時補強且可兼顧升等，先買再評估"
+                    break
+        if final_core_buys and best_plan.act_code=="F_LEVEL" and not upgrades:
+            # After a burst of XP the same shop remains, but the reserve can
+            # rule out the missing core. Buy once and reprice XP next tick.
+            for buy in eligible:
+                if buy.ppo_action not in final_core_buys:
+                    continue
+                remaining = best_plan.expected_gold - (gold-buy.expected_gold)
+                if 0<=remaining<reserve_floor and buy.expected_power>=base_power:
+                    best_plan = buy
+                    self.economy_trace += f" 升等與第三核心可兼得，先買後重算，預計餘{remaining}金"
+                    break
+        if ((late or emergency) and allow_swap and not blocked_orb
+                and best_plan.act_code in ("D_REROLL", "WAIT") and sim_b0 != state.board):
+            delta = base_power - objective_combat_power(state.board, cat)
+            if delta > 0:
+                incoming = [u.name for u in sim_b0 if u.name and u not in state.board]
+                best_plan = replace(best_plan, review_board=True)
+                self.economy_trace += f" 先覆核候補上場={incoming} 預估戰力+{delta:.2f}"
         scores = ",".join(f"{c.act_code}{c.sell_bench_idx if c.act_code == 'SELL' else ''}={c.beam_score:.2f}"
                           for c in candidates)
         self.economy_trace += (f" 未擁擠且不增息略過賣出={sell_skips} 刷新推演={roll_trace} 候選分數=[{scores}] "

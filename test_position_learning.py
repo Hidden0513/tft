@@ -240,6 +240,31 @@ class FormationTests(unittest.TestCase):
         reserve = (UnitState(self.names(5)[0]),)
         self.assertEqual(self.engine._simulate_best_board_fill(board,reserve,2), (board,reserve))
 
+    def test_late_verified_equipped_transition_can_yield_to_kayle(self):
+        from tft_unit_memory import Evidence
+        from tft_unlocks import UnlockTracker
+        self.addCleanup(setattr,self.engine,"five",self.engine.five)
+        self.addCleanup(setattr,self.bridge,"unlocks",getattr(self.bridge,"unlocks",None))
+        self.engine.enable_five_routes()
+        self.bridge.unlocks=UnlockTracker(self.engine.catalog)
+        b=self.board
+        for i,n in enumerate(("約瑞科","歐拉夫","吶兒","莉莉亞","古拉格斯","艾克","塔里克","逆命")):
+            p=(607+119*(i%4),435 if i<4 else 562)
+            b._restore_unit(p,True,Evidence(n,2,"badge",gear=("日炎斗篷","好戰者鎧甲"),gear_source="verified"))
+        def choose(source):
+            b._restore_unit((408,690),False,Evidence("凱爾",2,source))
+            return self.bridge.choose_board_plan(
+                b,self.frame,8,[],board_positions=list(b.roles),bench_positions=[(408,690)],
+                has_open_space=False,stage="5-1",hp=69,gold=20,allow_equip=False)
+        unknown=choose("unknown")
+        self.assertTrue(not unknown or unknown[0]!="SWAP")
+        plan=choose("badge")
+        self.assertEqual(plan[0],"SWAP")
+        self.assertEqual(plan[3][2],"凱爾")
+        self.assertNotIn(plan[3][3],self.engine.five.primary["core"])
+        self.assertEqual(b.memory.lookup(plan[3][0],True,plan[3][3]).completed,2)
+        self.assertFalse(self.engine.five.ready)
+
     def test_buy_visible_early_upgrade_and_swap_it_in(self):
         names = self.names(1)
         self.board.roles = {(607+i*115,441):n for i,n in enumerate(names[:3])}
@@ -306,6 +331,35 @@ class FormationTests(unittest.TestCase):
         self.economy(shop, gold=39, level=6)
         self.assertIn("升等可用=True", self.bridge.economy_trace)
 
+    def test_pinata_frees_xp_without_confusing_a_carousel_extra_or_open_tile(self):
+        b = self.board
+        field = [(550+115*i,440) for i in range(8)]
+        b.roles = dict(zip(field,["姬亞娜","葛雷夫","伊芙琳","古拉格斯","賽特","安妮"]))
+        b.known = {408:"凱能"}
+        def decide(bars):
+            return self.bridge.decide_economy(
+                b,None,["柔依"],138,6,[],stage="4-6",hp=76,board_full_ui=True,
+                board_positions=bars,bench_positions=[(408,690)])
+        decide(field[:7])
+        self.assertIn("衝突=True",self.bridge.economy_trace)
+        b.pinata = True
+        d = decide(field[:7])
+        self.assertIn("升等可用=True",self.bridge.economy_trace)
+        self.assertIn("刷新=開放",self.bridge.economy_trace)
+        self.assertIn("已辨人口=6 皮納塔扣除=1",self.bridge.economy_trace)
+        self.assertEqual(d.act_code,"F_LEVEL",self.bridge.economy_trace)
+        decide(field)
+        self.assertIn("衝突=True",self.bridge.economy_trace)
+        self.assertIn("刷新=上場數超過等級",self.bridge.economy_trace)
+        for gap in (True,False):
+            move = self.bridge.choose_board_plan(
+                b,self.frame,7,[],board_positions=field[:7],bench_positions=[(408,690)],
+                has_open_space=gap,stage="5-5",hp=32,gold=213,allow_equip=False)
+            if gap:
+                self.assertEqual((move[0],move[3]),("BENCH",7))
+            else:
+                self.assertTrue(not move or move[0] != "BENCH")
+
     def test_full_bench_with_four_known_still_reads_one_more(self):
         bars = [(408+121*i,690) for i in range(9)]
         self.board.known = {x:n for (x,y),n in zip(bars,self.names(1)[:4])}
@@ -334,6 +388,24 @@ class FormationTests(unittest.TestCase):
             self.board.known[892] = names[9]
             result = self.economy([names[10]],bench=bars,blocked_orb=True)
             self.assertEqual(result.sell_target[2], names[9])
+
+    def test_low_health_full_bench_uses_funded_upgrade_before_sale(self):
+        bars = [(408+121*i,690) for i in range(9)]
+        self.board.roles = {(500+i*115,441):n for i,n in enumerate(self.names(4)[:7])}
+        self.board.known = {408:self.names(1)[0],529:self.names(1)[1]}
+        self.bridge.last_level = 7
+        self.bridge.live_xp = self.bridge.catalog.xp_needed(7)-44
+        def plan(seconds=None, blocked=False):
+            return self.bridge.decide_economy(
+                self.board,None,[self.names(1)[3]],93,7,[],stage="5-1",hp=10,
+                board_positions=list(self.board.roles),board_full_ui=True,bench_positions=bars,
+                prep_seconds=seconds,blocked_orb=blocked)
+        with patch.object(self.engine,"unit_route_weight",return_value=(0.,False)):
+            result = plan()
+            self.assertEqual(result.act_code,"F_LEVEL",self.bridge.economy_trace)
+            self.assertEqual(result.level_clicks,11)
+            self.assertNotEqual(plan(6).act_code,"F_LEVEL")
+            self.assertEqual(plan(blocked=True).act_code,"SELL")
 
     def test_clear_one_reserve_before_multi_burst_xp_without_chain_selling(self):
         bars = [(408+121*i,690) for i in range(9)]

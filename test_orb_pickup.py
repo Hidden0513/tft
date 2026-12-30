@@ -39,6 +39,18 @@ def scene(*bodies, color=(0, 220, 0)):
 
 
 class OrbRouteTests(unittest.TestCase):
+    def test_white_at_bench_after_sale_uses_ground_above_then_reverse(self):
+        img = scene()
+        target = orb(760,671)
+        prior = ()
+        for retry in (False, True):
+            route = game.orb_route(img,img,target,retry,crossing,released=True,
+                                   alternatives=game.orb_crossings(img,crossing,prior))
+            self.assertTrue(game.orb_segment_reaches(route,(760,671)))
+            self.assertTrue(all(y < 671 for x,y in route))
+            self.assertEqual(route[0][0] > route[1][0], retry)
+            prior = route
+
     def test_blue_cap_alone_does_not_override_low_confidence(self):
         detector = OrbDetector()
         patch = np.zeros((22,22,3),np.uint8)

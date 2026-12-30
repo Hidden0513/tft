@@ -107,8 +107,13 @@ class WhiteGlyphs:
     """Score the question mark inside the translucent white orb, excluding its glow."""
     def __init__(self, ref):
         self.templates = []
-        for size in (32,36,40):
+        # The translucent question mark tilts as it rotates. Keep the
+        # original score gates and add the observed pose at its native scale.
+        for size, angle in ((32,0),(36,0),(40,0),(36,-20),(36,20)):
             image = cv2.resize(ref,(size,size),interpolation=cv2.INTER_AREA)
+            if angle:
+                matrix = cv2.getRotationMatrix2D(((size-1)/2,)*2,angle,1.)
+                image = cv2.warpAffine(image, matrix, (size,size))
             y,x = np.indices((size,size)) + .5 - size/2
             mask = x*x+y*y < (.32*size)**2
             inset = size//4

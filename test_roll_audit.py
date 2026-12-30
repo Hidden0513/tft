@@ -23,6 +23,25 @@ class RollAuditTests(unittest.TestCase):
         e.engine.update_comp_routes(e.to_game_state())
         return e
 
+    def test_midgame_uses_action_level_and_snapshot_before_sale(self):
+        from tft_ppo_env import A_SELL_BENCH
+        e=self.setup_game()
+        e.level=6
+        e.step(A_REROLL)
+        store=e.stores[-1]
+        e.shop=("葛雷夫",None,None,None,None)
+        e.bench=(UnitState("達瑞文"),)
+        e.level=7
+        e.step(A_SELL_BENCH)
+        row=store["midgame"][-1]
+        self.assertEqual((store["lv"],row["lv"]),(6,7))
+        self.assertEqual(row["sold"],"達瑞文")
+        self.assertEqual(row["bench"],[("達瑞文",1)])
+        self.assertEqual(row["legal"],["葛雷夫"])
+        self.assertIsNone(row["bought"])
+        e.step(A_BUY)
+        self.assertEqual(store["midgame"][-1]["bought"],"葛雷夫")
+
     def test_roll_boundaries_and_reset(self):
         e=self.setup_game()
         e.free_rolls=1
@@ -34,6 +53,34 @@ class RollAuditTests(unittest.TestCase):
         self.assertIsNone(e.current)
         e.reset(148)
         self.assertFalse(e.events or e.rounds)
+
+    def test_level_roster_does_not_credit_old_template_or_bench(self):
+        e=self.setup_game()
+        coach=e.engine.five
+        e.level=7
+        coach.primary=coach.routes[0]
+        e.board=tuple(UnitState(n) for n in coach.primary["lineups"]["6"]+["葛雷夫"])
+        e.bench=(UnitState("雷歐娜"),)
+        e._auto_fill()
+        row=e.rounds[-1]
+        self.assertEqual((row["matched"],row["target"]),(6,6))
+        self.assertEqual((row["level_matched"],row["level_target"]),(6,7))
+        self.assertEqual(row["missing"],[])
+        self.assertEqual(row["benched"],["雷歐娜"])
+        self.assertGreater(row["power"],0)
+
+    def test_late_core_reroll_retains_offer_and_full_decision(self):
+        e=self.setup_game()
+        e.level=8
+        e.shop=("汎",None,None,None,None)
+        e.engine.economy_trace="第三核心"+"x"*300
+        store=e.stores[-1]
+        e.step(A_REROLL)
+        row=store["late_core"][-1]
+        self.assertEqual(row["legal"],["汎"])
+        self.assertEqual(row["economy"],e.engine.economy_trace)
+        self.assertIsNone(row["bought"])
+        self.assertNotIn("midgame",store)
 
     def test_merging_unit_is_fielded_once(self):
         e=self.setup_game()

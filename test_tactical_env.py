@@ -41,11 +41,34 @@ class TacticalTests(unittest.TestCase):
         self.assertEqual(set(recipes.values()),set(ITEMS))
         self.assertTrue(policy.inference_only)
         for cost,item in recipes.items():
-            i,u,parts,_ = gear_plan((UnitState("汎"),),cost,self.e.cat)
+            i,u,parts,_ = gear_plan((UnitState("卡桑帝"),),cost,self.e.cat)
             self.assertEqual((i,u.item_names,parts),(0,(item,),cost))
             self.assertEqual(u.items,3 if item==GLOVES else 1)
         self.assertIsNone(gear_plan((UnitState("汎",items=1),),[GLOVES],self.e.cat))
         self.assertIsNone(gear_plan((UnitState("汎",items=3),),list(PART),self.e.cat))
+
+    def test_proximity_gear_waits_for_melee_in_crafts_and_returns(self):
+        ranged = UnitState("達瑞文", 2)
+        melee = UnitState("卡桑帝")
+        for inv in (["鎖子甲","巨人腰帶"], ["日炎斗篷"], ["離子星火"], ["均等法衣"]):
+            self.assertIsNone(gear_plan((ranged,),inv,self.e.cat))
+            plan = gear_plan((ranged,melee),inv,self.e.cat)
+            self.assertEqual(plan[0],1)
+            self.assertIsNone(gear_plan((ranged,plan[1]),inv,self.e.cat))
+
+    def test_unlock_vest_does_not_force_sunfire_on_draven(self):
+        e = self.e
+        e.board = (UnitState("達瑞文",items=1,component="鎖子甲"),)
+        e.unlocks.opened.add("Alistar")
+        e.augment_inventory = ["巨人腰帶"]
+        e._auto_fill()
+        self.assertEqual(e.augment_inventory,["巨人腰帶"])
+        self.assertEqual(e.board[0].component,"鎖子甲")
+        e.augment_inventory.append("暴風之劍")
+        e._auto_fill()
+        self.assertEqual(e.augment_inventory,["巨人腰帶"])
+        self.assertIsNone(e.board[0].component)
+        self.assertNotIn("日炎斗篷",e.board[0].item_names)
 
     def test_sale_and_overflow(self):
         e = self.e

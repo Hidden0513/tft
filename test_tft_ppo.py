@@ -396,7 +396,7 @@ class TestPPOEnv(unittest.TestCase):
             should_stop_carousel(released=False, zero_candidate_streak=3, ring_track_fail_sec=4.0),
             (False, ""),
         )
-        self.assertTrue(
+        self.assertFalse(
             should_stop_carousel(released=True, zero_candidate_streak=2, ring_track_fail_sec=0.2)[0]
         )
         self.assertTrue(

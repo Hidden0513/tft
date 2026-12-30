@@ -4,7 +4,8 @@ import math
 import unittest
 import cv2
 import numpy as np
-from tft_carousel import carousel_visible, intercept, ring_units, tactician, contact
+from tft_carousel import carousel_visible, intercept, ring_units, tactician, contact, should_stop_carousel
+import pc_tft_fly_v3_yolo as game
 
 
 def at(a, score=.8):
@@ -57,6 +58,36 @@ class CarouselTests(unittest.TestCase):
         self.assertIsNone(intercept([at(1)],[at(2)],.2))
         target,_ = intercept([at(1),at(2)],[at(2.05)],.25,1)
         self.assertLess(target[0],.5)
+
+    def test_zero_candidate_grace_period_allows_badge_recovery(self):
+        self.assertFalse(should_stop_carousel(released=True, zero_candidate_streak=2,
+                                              ring_track_fail_sec=.4)[0])
+        self.assertFalse(should_stop_carousel(released=True, zero_candidate_streak=3,
+                                              ring_track_fail_sec=.4)[0])
+        self.assertTrue(should_stop_carousel(released=True, zero_candidate_streak=4,
+                                             ring_track_fail_sec=.4)[0])
+
+    def test_return_field_addition_survives_small_carousel_alignment_shift(self):
+        baseline = (set(range(9)), ((500,400),(620,400)), [])
+        first = ([(505,402),(620,400),(740,400)], [(408+121*i,690) for i in range(9)], None)
+        second = ([(503,401),(621,402),(740,400)], [(408+121*i,690) for i in range(9)], None)
+        strict = lambda p, xs: next((q for q in xs if abs(q[0]-p[0])<30 and abs(q[1]-p[1])<32), None)
+        self.assertEqual(game.draft_new_unit(baseline,[first,second],strict), (True,(740,400)))
+
+    def test_departure_keeps_richer_snapshot_when_late_ocr_drops_slots(self):
+        same = lambda p, xs: next((q for q in xs if abs(q[0]-p[0])<30 and abs(q[1]-p[1])<32), None)
+        previous = ("2-3", (set(range(4)), ((500,400),(620,400)), []))
+        current = game.draft_departure(previous, "2-3", {7},
+                                       [(501,401),(621,401)], [], same)
+        self.assertEqual(current, previous)
+
+    def test_departure_accepts_new_snapshot_when_field_changed(self):
+        same = lambda p, xs: next((q for q in xs if abs(q[0]-p[0])<30 and abs(q[1]-p[1])<32), None)
+        previous = ("3-3", (set(range(4)), ((500,400),(620,400)), []))
+        current = game.draft_departure(previous, "3-3", {7},
+                                       [(900,650),(1020,650),(1140,650)], [], same)
+        self.assertEqual(current[1][0], {7})
+        self.assertEqual(current[1][1], ((900,650),(1020,650),(1140,650)))
 
     def test_filter_boxes(self):
         class Box:

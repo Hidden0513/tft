@@ -25,12 +25,27 @@ N_ITEMS = 36
 N_FEATURES = 8 + 1 + N_ITEMS
 
 
-def competitive_gear(coach, choices):
+def competitive_gear(coach, choices, items=None):
     """Keep near-best marginal power, using the same rule in both environments."""
     anchors=set(coach.primary["core"]) | {coach.primary["tank"]}
     gains=[gain*(1.12 if name in anchors else 1.) for name,gain in choices]
     floor=max(gains)-.2*abs(max(gains))
-    return [i for i,gain in enumerate(gains) if gain>=floor]
+    keep=[i for i,gain in enumerate(gains) if gain>=floor]
+    # Limit gear stranded on transitions. Do not widen the learned policy's
+    # candidate pool or force a weak craft just to equip a guide member.
+    targets=getattr(coach,"gear_targets",())
+    if targets and items is not None:
+        from tft_combat import ITEMS
+        builds={row["key"]:{key for build in row["builds"] for key in build["items"]}
+                for row in coach.primary["itemModel"]}
+        best=max(choices[i][1] for i in keep)
+        # Eligibility is specific to this holder, recipe and route. A guide
+        # tank must not displace a carry just because it stays on the board.
+        stable=[i for i in keep if choices[i][0] in targets and choices[i][1]>=.9*best
+                and ITEMS.get(items[i],items[i]) in builds.get(coach.catalog.get(choices[i][0]).key,())]
+        if best>0 and stable:
+            return stable
+    return keep
 
 
 def live_gear_options(board, options):
@@ -40,21 +55,25 @@ def live_gear_options(board, options):
     memory=getattr(board,"memory",None)
     if not (coach and coach.gear_impact and coach.primary and memory and coach.catalog.combat_v2):
         return options
-    choices=[]
-    for plan,name,*_ in options:
+    choices, verified = [], []
+    for option in options:
+        plan,name,*_ = option
         x,y=plan[2]
         pos=(x,y-48)
         record=memory.lookup(pos,True,name)
         used=board.equipment_slots.get(board.same_tile(pos,board.equipment_slots),0)
         if record.part or used!=record.completed or (pos in board.itemized and not used):
-            return options
+            continue
         u=UnitState(name,record.star,used,pos,item_names=record.gear,star_source=record.source)
         if not u.verified_live_star or not coach.catalog.get(name):
-            return options
+            continue
         item=plan[3][3]
         v=replace(u,item_names=(*record.gear,item),items=3 if item=="竊賊手套" else used+1)
         choices.append((name,unit_base_power(v,coach.catalog)-unit_base_power(u,coach.catalog)))
-    return [options[i] for i in competitive_gear(coach,choices)]
+        verified.append(option)
+    if not choices:
+        return options
+    return [verified[i] for i in competitive_gear(coach,choices,[o[0][3][3] for o in verified])]
 
 
 def _check_source():

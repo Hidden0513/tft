@@ -33,6 +33,42 @@ COMPONENT_KEYS = {
 }
 KEY_TO_COMPONENT = {v: k for k, v in COMPONENT_KEYS.items()}
 DEFENSIVE_COMPONENTS = {2, 3, 7}
+PROXIMITY_ITEMS = {"日炎斗篷", "離子星火", "均等法衣"}
+TANK_ITEMS = {"石像鬼磐核", "刺藤胸甲", "龍之爪", "好戰者鎧甲", "日炎斗篷", "堅定之心"}
+
+
+def gear_holders(item, candidates, reach, gear, occupied, *, route=None, identity=None,
+                 frontline=None):
+    """Apply the same holder constraints to crafts, tray items and simulations."""
+    base = item.removeprefix("聖光").removeprefix("光明")
+    if base == "竊賊手套":
+        return [p for p in candidates if not occupied(p)]
+    if base in PROXIMITY_ITEMS:
+        candidates = [p for p in candidates if 0 < (reach(p) or 0) <= 2 and base not in gear(p)]
+    if base in TANK_ITEMS:
+        melee = [p for p in candidates if 0 < (reach(p) or 0) <= 2]
+        if route and identity and route.get("carry") != route.get("tank"):
+            # Range alone cannot distinguish a melee carry from a tank.
+            other = [p for p in melee if identity(p) and identity(p) != route.get("carry")]
+            if other:
+                return other
+        return melee or candidates
+    if route and identity:
+        # Damage and caster items should follow the route carry. If the carry
+        # is not present yet, keep the item in inventory instead of putting it
+        # on a known frontline holder as a temporary substitute.
+        carry = route.get("carry")
+        preferred = [p for p in candidates if carry and identity(p) == carry]
+        if preferred:
+            return preferred
+        if frontline is not None:
+            non_front = [p for p in candidates if not frontline(p)]
+            if non_front:
+                return non_front
+            return []
+    return candidates
+
+
 UNIVERSAL_SLAM_ITEMS = {
     "石像鬼磐核", "好戰者鎧甲", "日炎斗篷", "龍之爪", "刺藤胸甲",
     "均等法衣", "離子星火", "堅定之心", "保衛者之誓", "適性神盔",
@@ -554,6 +590,7 @@ class BoardPlan:
         self.ghost_bench_slots = set()
         self.bench_failed_slots = set()
         self.golden_dragon = False
+        self.pinata = False
         self.anvil_slots = set()
         self.last_field_size = 0
         self.anvil_probed = {}
@@ -670,6 +707,11 @@ class BoardPlan:
         # 開戰時候補血條可能不同時隱藏，不能把殘留的一兩條當作可用空位。
         return len(bench)<self.capacity-2
 
+    def partial_field(self, board, gap):
+        # Loot overlays can briefly hide a whole row with all nine reserves
+        # still visible. A real deployment gap or verified merge is independent evidence.
+        return not gap and len(board) + 1 < self.last_field_size
+
     def observe(self, frame, stage=None, *, confirmed_merge=False):
         board,bench = roster(frame)
         if not board or (not confirmed_merge and not bench and not has_space(frame)):
@@ -678,8 +720,8 @@ class BoardPlan:
             return False
         # At combat end a survivor can cross the bench region. Do not replace a
         # full formation with the one field and one reserve bar still visible.
-        if (not confirmed_merge and len(bench) <= 2 and len(board)+1 < self.last_field_size
-                and stage == self.observed_stage and not has_space(frame)):
+        if (not confirmed_merge and len(board)+1 < self.last_field_size
+                and self.partial_field(board, has_space(frame))):
             return False
         self.last_field_size = len(board)
         prev_stage = self.observed_stage
@@ -859,12 +901,25 @@ class BoardPlan:
             self._restore_unit(*merged)
 
     def pressure_inspection(self, bench, stage, used, protected=(), failed=(), *,
-                            blocked_orb=False, shop=(), late=False):
-        """Spend at most two extra reads when a full bench has too few sale candidates."""
-        if len(bench)+len(self.anvil_slots) != 9 or used.count("FULL_INSPECT") >= 2 or used.count("SELL_MISS") >= 2:
+                            blocked_orb=False, shop=(), late=False, proactive=False):
+        """Spend at most three extra reads when unknown full-bench slots block a sale."""
+        # Keep the historical two-read safety cap for a blind or blocked panel.
+        # A third read is reserved for the common recovery case where the panel
+        # has one trusted identity and the remaining slots are still unknown.
+        full_reads = used.count("FULL_INSPECT")
+        known_count = sum(1 for x, _ in bench if x in self.known)
+        extra_reinspect = full_reads >= 2 and not self.blocked and known_count == 1
+        size = len(bench)+len(self.anvil_slots)
+        early = (proactive and size == 8 and not self.blocked and not blocked_orb
+                 and not full_reads and "SELL" not in used and known_count < 5)
+        if ((size != 9 and not early)
+                or full_reads >= 3
+                or (full_reads >= 2 and not extra_reinspect)
+                or used.count("SELL_MISS") >= 2):
             return None
         occupied = {bench_slot(x) for x, _ in bench}
-        if occupied | self.anvil_slots != set(range(9)):
+        slots = occupied | self.anvil_slots
+        if len(slots) != size or not slots <= set(range(9)):
             return None
         blocked = set(failed) | self.ghost_bench_slots
         choices = [(x, y) for x, y in bench if bench_slot(x) not in blocked]
@@ -882,8 +937,16 @@ class BoardPlan:
         # The economy planner still checks stars, gear, price and sale eligibility.
         if blocked_orb and (available or any(self.can_merge_buy(n) for n in shop)):
             return None
-        if available >= 5 or (available >= 2 and (late or "FULL_INSPECT" in used)):
+        unknown = [p for p in choices if p[0] not in self.known]
+        if early and (available or any(self.can_merge_buy(n) for n in shop if n)):
             return None
+        if available >= 5:
+            return None
+        if available >= 2 and (late or "FULL_INSPECT" in used):
+            # A third read is only for the one-known/unknown-slot recovery
+            # case. Existing sale candidates still stop the probe earlier.
+            if not (full_reads >= 2 and extra_reinspect and unknown):
+                return None
         return self.next_inspection(choices, stage)
 
     def next_inspection(self,bench,stage):
@@ -967,7 +1030,17 @@ class BoardPlan:
         copies = list(self.known.values()).count(name) + list(self.roles.values()).count(name)
         return copies >= 2 and len(merged_stars([1] * (copies + 1))) < len(merged_stars([1] * copies))
 
+    def population_bars(self, board):
+        """Discount one confirmed pinata only in population math, never in drag geometry."""
+        if self.pinata:
+            for i, pos in enumerate(board):
+                if (not self.same_tile(pos, self.roles) and not self.same_tile(pos, self.equipment_slots)
+                        and not self.same_tile(pos, self.itemized) and not self.same_tile(pos, self.visible_items)):
+                    return board[:i] + board[i+1:]
+        return board
+
     def can_fit(self, name, level, board):
+        board = self.population_bars(board)
         occupied = sum(self.stats.get(self.roles.get(p),{}).get("slots",1) for p in board)
         if self.golden_dragon:
             occupied += sum("權貴之甲" in self.memory.lookup(p, True, self.roles.get(p)).gear for p in board)
@@ -1326,6 +1399,26 @@ class BoardPlan:
         print(f"[傑作升級] 道具欄確認={item} 原持有人={holder} 解除原裝備占位")
         return pos
 
+    def gear_holders(self, item, candidates):
+        def record(p):
+            return self.memory.lookup(p, True, self.roles.get(p))
+        return gear_holders(item, candidates,
+                            lambda p: self.stats.get(self.roles.get(p), {}).get("range"),
+                            lambda p: record(p).gear,
+                            lambda p: (record(p).slots or p in self.itemized or p in self.visible_items
+                                       or self.same_tile(p, self.equipment_slots) is not None),
+                            route=getattr(getattr(self, "formation_coach", None), "primary", None),
+                            identity=self.roles.get,
+                            frontline=lambda p: self._frontline_holder(self.roles.get(p)))
+
+    def _frontline_holder(self, name):
+        if not name:
+            return False
+        info = self.stats.get(name, {})
+        traits = set(info.get("traits", ()))
+        return bool(traits & {"Juggernaut", "Bodyguard", "Frontman", "Bruiser", "Guardian", "Bastion"}
+                    or any(k in self.labels.get(name, "") for k in ("坦克", "鬥士", "守護")))
+
     def pick_special_target(self, info, board, exclude=()):
         """依道具類型與攻略契合度挑選場上最佳配戴單位。"""
         if info.get("kind") == "contract":
@@ -1369,6 +1462,10 @@ class BoardPlan:
             return max(candidates, key=priority, default=None)
         is_equip = info.get("kind") == "equip"
         candidates = [p for p in board if p not in exclude and not (is_equip and self.equipment_full(p))]
+        if is_equip:
+            candidates = self.gear_holders(info.get("name", ""), [
+                p for p in candidates if not self._is_equip_blacklisted(p)
+                and not self.memory.lookup(p, True, self.roles.get(p)).part])
         if info.get("name") == "虛空之門":
             # A permanent item. Avoid unidentified units and keep backline slots free.
             eligible = {}
@@ -1604,13 +1701,16 @@ class BoardPlan:
                 first,second,count = b,a,count_b
             else:
                 continue
-            guide_targets = [p for p in avail_board if p in self.roles and self.guide.fit(result,self.roles[p])>0]
-            row_targets = [p for p in avail_board if (p[1]<475)==front]
+            holders = self.gear_holders(result, avail_board)
+            if not holders:
+                continue
+            guide_targets = [p for p in holders if p in self.roles and self.guide.fit(result,self.roles[p])>0]
+            row_targets = [p for p in holders if (p[1]<475)==front]
             if coach and coach.primary:
-                role_targets = [p for p in avail_board
+                role_targets = [p for p in holders
                                 if (self.stats.get(self.roles.get(p), {}).get("range", 4) <= 2) == front]
                 row_targets = role_targets or row_targets
-            targets = guide_targets or row_targets or avail_board
+            targets = guide_targets or row_targets or holders
             if targets:
                 def role_rank(p):
                     lbl = self.labels.get(self.roles.get(p), "")

@@ -11,7 +11,7 @@ from random import Random
 import numpy as np
 
 from tft_ppo_env import TFTEnv, STAGES, UnitState, objective_combat_power
-from tft_board import COMPONENT_ITEMS, KEY_TO_COMPONENT
+from tft_board import COMPONENT_ITEMS, KEY_TO_COMPONENT, gear_holders
 from tft_combat import ITEMS, PROFILES
 from tft_equipment_learning import EquipmentPolicy, STATE, N_FEATURES
 from tft_position_learning import load_positions
@@ -111,9 +111,15 @@ def gear_plan(board, inventory, cat, coach=None):
         return None
     counts = np.bincount([PART[p] for p in parts], minlength=9)[1:9]
     known, fallback = [], []
-    for i,u in enumerate(board):
-        if u.items >= 3 or u.component:
-            continue
+    available = [i for i,u in enumerate(board) if u.items < 3 and not u.component and cat.get(u.name)]
+    holders = {name: gear_holders(name, available, lambda i: cat.get(board[i].name).attack_range,
+                                  lambda i: board[i].item_names, lambda i: board[i].items,
+                                  route=getattr(coach,"primary",None), identity=lambda i: board[i].name,
+                                  frontline=lambda i: bool(set(getattr(cat.get(board[i].name), "traits", ())) &
+                                                           {"Juggernaut", "Bodyguard", "Frontman", "Bruiser", "Guardian", "Bastion"}))
+               for name,_ in options}
+    for i in available:
+        u = board[i]
         info = cat.get(u.name)
         row = policy.defaults.get(info.key)
         f = np.zeros(N_FEATURES)
@@ -122,7 +128,7 @@ def gear_plan(board, inventory, cat, coach=None):
         for name in u.item_names:
             f[9+policy.items[ITEMS[name]]] += 1/3
         for name,cost in options:
-            if name == GLOVES and u.items:
+            if i not in holders[name]:
                 continue
             v = replace(u,item_names=(*u.item_names,name),items=3 if name==GLOVES else u.items+1,
                         gear_source="simulated")
@@ -140,7 +146,8 @@ def gear_plan(board, inventory, cat, coach=None):
         # Avoid committing rare gear to a low-impact temporary holder. The
         # equipment policy decides between comparably useful alternatives.
         from tft_equipment_learning import competitive_gear
-        keep=competitive_gear(coach,[(p[1].name,p[-1]) for p in plans])
+        keep=competitive_gear(coach,[(p[1].name,p[-1]) for p in plans],
+                              [p[1].item_names[-1] for p in plans])
         return max(((scores[i],plans[i]) for i in keep),key=lambda pair:(pair[0],pair[1][-1]))[1]
     return max(zip(scores,plans),key=lambda pair:(pair[0],pair[1][-1]))[1]
 
@@ -256,13 +263,18 @@ class TacticalEnv(TFTEnv):
             # components or give out gear when the inventory lacks its pair.
             for i,u in enumerate(self.board):
                 if u.component=="鎖子甲":
-                    part=next((n for n in self.augment_inventory if n in PART),None)
-                    if part:
+                    for part in self.augment_inventory:
+                        if part not in PART:
+                            continue
                         item=resources()[1][tuple(sorted([u.component,part]))]
+                        if not gear_holders(item,[i],lambda _: self.cat.get(u.name).attack_range,
+                                            lambda _: u.item_names,lambda _: u.items):
+                            continue
                         self.augment_inventory.remove(part)
                         v=replace(u,component=None,item_names=(*u.item_names,item))
                         self.board=self.board[:i]+(v,)+self.board[i+1:]
                         self.stats["crafts"]+=1
+                        break
         if "虛空之門" in self.augment_inventory:
             front = [i for i,u in enumerate(self.board) if u.items < 3 and not u.component
                      and self.cat.get(u.name).attack_range < 3 and "虛空之門" not in u.item_names]

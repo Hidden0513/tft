@@ -68,6 +68,20 @@ class OrbScaleTests(unittest.TestCase):
         self.assertFalse(self.detector.find(self.frame))
         self.assertFalse(self.detector.sizes)
 
+    def test_tilted_white_question_mark_at_right_edge(self):
+        with np.load(Path(__file__).with_name("orb_model.npz")) as archive:
+            ref = cv2.resize(archive["refs"][2],(72,72),interpolation=cv2.INTER_AREA)
+        self.detector.w = np.zeros_like(self.detector.w)
+        self.detector.b = -100.
+        for angle in (-18,19):
+            patch = cv2.warpAffine(ref,cv2.getRotationMatrix2D((35.5,35.5),angle,1.),(72,72))
+            yy,xx = np.ogrid[-36:36,-36:36]
+            patch[xx**2+yy**2 > 24**2] = (48,105,72)
+            self.frame[478:550,1362:1434] = patch
+            points = self.detector.find(self.frame)
+            self.assertTrue(any(abs(x*1920-1398)<5 and abs(y*1057-514)<5 and score>=.75
+                                for x,y,score in points))
+
     def test_two_translucent_white_orbs_survive_a_rejected_full_tile(self):
         with np.load(Path(__file__).with_name("orb_model.npz")) as archive:
             white = archive["refs"][2]

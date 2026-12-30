@@ -9,7 +9,7 @@ import torch
 from eval_route_factors import Measured, cache_power
 from eval_five_routes import play
 from tft_ppo_env import (Shared, A_REROLL, A_BUY, A_SELL_BENCH, A_LEVEL, A_SWAP,
-                         MAX_ACTIONS_PER_ROUND, STAGES)
+                         A_SELL_BOARD, action_name, MAX_ACTIONS_PER_ROUND, STAGES)
 from tft_think_engine import ThinkEngine, objective_combat_power
 from tft_ppo_brain import load_brain
 from tft_ppo_continuation import digest
@@ -66,10 +66,37 @@ class Audit(Measured):
         elif action>=A_SWAP:
             self.swaps+=1
         store=self.stores[-1]
+        c = self.engine.five
+        if action<A_SELL_BOARD and (c.smeech_goal or c.close_to_unlock(self.to_game_state())
+                                   or any(n in c.early_holds or n in ("派克","斯米奇") for n in self.shop)):
+            store.setdefault("support",[]).append(dict(
+                level=self.level,route=c.primary["name"],gold=self.gold,hp=self.hp,
+                action=action_name(action),bought=self.shop[action-A_BUY] if A_BUY<=action<A_SELL_BENCH else None,
+                planned=sorted(c.early_holds.intersection(self.shop)),
+                smeech=c.smeech_count(self.board) if c.smeech_goal else None,
+                pyke=c.close_to_unlock(self.to_game_state()),reason=self.engine.memory.last_reason))
+        late = self.level>=8 and (c.primary["name"]=="葛汎" or
+                                  any(n in ("汎","札克") for n in self.shop))
+        trace = late or self.level in (6,7)
+        mask = self.mask() if action!=A_REROLL or trace else None
+        if trace:
+            # A shop may survive a level change. Attribute the choice to the
+            # actual level and route, including offers discarded on a reroll.
+            sold = self.bench[action-A_SELL_BENCH].name if A_SELL_BENCH<=action<A_SELL_BOARD else None
+            store.setdefault("late_core" if late else "midgame",[]).append(dict(
+                lv=self.level,stage=STAGES[self.s_idx],gold=self.gold,hp=self.hp,
+                route=c.primary["name"],committed=c.committed,action=action_name(action),
+                bought=self.shop[action-A_BUY] if A_BUY<=action<A_SELL_BENCH else None,
+                sold=sold, legal=[n for i,n in enumerate(self.shop) if n and mask[A_BUY+i]],
+                field=[(u.name,u.star) for u in self.board],bench=[(u.name,u.star) for u in self.bench],
+                gates=c.unlock_trace, mid_holds=sorted(c.mid_holds),
+                mid_entries=dict(c.mid_entries),
+                economy=("" if action>=A_SELL_BOARD else
+                         self.engine.economy_trace if late else self.engine.economy_trace[-260:])))
         if action!=A_REROLL:
             store["route"]=self.engine.five.primary["name"]
             store["offered"]=sorted(set(store["offered"]) | {n for i,n in enumerate(self.shop)
-                                    if n and self.mask()[A_BUY+i]})
+                                    if n and mask[A_BUY+i]})
             if A_BUY<=action<A_SELL_BENCH:
                 store["buys"].append(self.shop[action-A_BUY])
         if self.current is not None:
@@ -91,7 +118,15 @@ class Audit(Measured):
         r=c.primary
         names={u.name for u in self.board}
         target=set(r["lineups"][str(r["target"])])
+        current=set(lineup(r,self.level))
+        held=names.union(u.name for u in self.bench)
         self.rounds.append(dict(stage=STAGES[self.s_idx],lv=self.level,route=r["name"],
+            gear_targets=sorted(c.gear_targets),gear=[(u.name,list(u.item_names)) for u in self.board if u.items],
+            level_target=len(current),level_matched=len(names & current),
+            benched=sorted((held-names)&current),missing=sorted(current-held),
+            unopened=sorted(n for n in current-held if not self.unlocks.allowed(n)),
+            power=round(objective_combat_power(self.board,self.cat),3),
+            tiers=sorted(self.engine.active_tiers(self.board)),
             committed=c.committed,board=[(u.name,u.star,u.items) for u in self.board],
             carry=r["carry"] in names,tank=r["tank"] in names,core=len(names.intersection(r["core"])),
             core_total=len(r["core"]),matched=len(names & target),target=len(target),
@@ -127,7 +162,7 @@ def audit(model,seeds,device,*,legacy_gear=False,formation="adaptive"):
         yield dict(record(env),actions=actions,events=env.events,rounds=env.rounds,trace=env.trace,stores=env.stores,opened=sorted(env.unlocks.opened))
 
 
-from tft_five_routes import FiveCoach
+from tft_five_routes import FiveCoach, lineup
 from tft_evaluator import GameState, UnitState, Catalog
 def route_probes():
     from tft_unlocks import UnlockTracker

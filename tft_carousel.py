@@ -105,8 +105,11 @@ def should_stop_carousel(
         return True, "已拿牌或畫面轉場"
     if not released:
         return False, ""
-    if zero_candidate_streak >= 2:
-        return True, "候選連續2幀為0/0"
+    # YOLO can miss two consecutive ring frames while the CPU badge fallback
+    # is still able to recover the moving unit. Give that fallback a few more
+    # frames before declaring the draft unconfirmed.
+    if zero_candidate_streak >= 4:
+        return True, "候選連續4幀為0/0"
     if ring_track_fail_sec >= 2.5:
         return True, f"入圈追蹤連續失敗{ring_track_fail_sec:.1f}s"
     return False, ""
