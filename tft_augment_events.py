@@ -101,6 +101,7 @@ def after_pvp(env,won):
 # Unassigned rewards stay in inventory until an explicit equip. Never credit
 # an arbitrary holder or convert an item choice into guaranteed combat power.
 ITEM_GRANTS = {
+    "虛空之門":("虛空之門",),
     "備用弓箭":("反曲弓",),"殺出血路":("暴風之劍",),"額外扣環":("巨人腰帶",),
     "淚光閃閃":("女神之淚",),"法師弟子":("女神之淚",),"坦克弟子":("巨人腰帶",),
     "射手弟子":("反曲弓",),"鬥士弟子":("格鬥手套",),
@@ -153,7 +154,7 @@ def equip_reward(env,index,item):
     component=item in ("反曲弓","暴風之劍","巨人腰帶","女神之淚","巨型魔棒","負極斗篷","鎖子甲","格鬥手套")
     if u.items>=3 or (component and u.component) or (item=="竊賊手套" and u.items):
         return False
-    if not component and item not in ITEMS and item not in ("力量聖杯","蘭頓之兆","錫柯的號角","權貴之甲","無盡之力"):
+    if not component and item not in ITEMS and item not in ("力量聖杯","蘭頓之兆","錫柯的號角","權貴之甲","無盡之力","虛空之門"):
         return False
     new=replace(u,items=3 if item=="竊賊手套" else u.items+1,
                 component=item if component else u.component,

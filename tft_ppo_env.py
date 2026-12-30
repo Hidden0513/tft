@@ -864,7 +864,7 @@ class TFTEnv:
         self.last_battle = None
         ctx = self.cat.combat_context
         if ctx.cards:
-            ctx = self.cat.combat_context = replace(ctx, level=self.level, hp=self.hp)
+            ctx = self.cat.combat_context = replace(ctx, level=self.level, hp=self.hp, stage=self.major)
         fielded = self.board[:1] if ctx.solo else self.board
         my_power = objective_combat_power(fielded, self.cat)
         ref = self.S.base_curve[min(self.s_idx, len(self.S.base_curve) - 1)]

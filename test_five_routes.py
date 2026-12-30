@@ -118,6 +118,104 @@ class FiveRoutesTests(unittest.TestCase):
         self.assertFalse(c.chasing)
         self.assertTrue(c.xp_allowed(state,30))
 
+    def test_full_bench_late_xp_competes_across_verified_chunks(self):
+        # 6-1, 118 gold, 20 XP remaining. The old one-burst filter removed F.
+        board = (UnitState("伊芙琳",2,3),UnitState("古拉格斯",2,1),UnitState("雷歐娜"),
+                 UnitState(None),UnitState("塔里克",1,2),UnitState("姬亞娜",1,3),
+                 UnitState("梅爾",2,2),UnitState("逆命",1,1))
+        bench = units(["伊澤瑞爾",None,"星朵拉"]) + (UnitState("妮可",2),) + units(
+            ["伊澤瑞爾",None,"好運姐","塔里克","約瑞科"])
+        state = GameState(8,118,stage="6-1",hp=77,board=board,bench=bench,
+                          xp=self.cat.xp_needed(8)-20,shop=("布蕾爾","巴德","馬爾札哈","蓋倫","布蕾爾"))
+        mask = np.zeros(N_ACTIONS,dtype=bool)
+        mask[[A_END,A_LEVEL,A_REROLL,A_SELL_BENCH+2,A_SELL_BENCH+6,A_SELL_BENCH+8]] = True
+        plan,_ = self.engine.deliberate_economy(state,[],mask)
+        self.assertEqual(plan.act_code,"F_LEVEL",self.engine.economy_trace)
+        self.assertEqual(plan.expected_gold,98)
+        blocked,_ = self.engine.deliberate_economy(state,[],mask,blocked_orb=True)
+        self.assertEqual(blocked.act_code,"SELL",self.engine.economy_trace)
+        after = replace(state,gold=102,xp=state.xp+16)
+        finish,_ = self.engine.deliberate_economy(after,["F_LEVEL"]*4,mask)
+        self.assertEqual((finish.act_code,finish.expected_gold),("F_LEVEL",98))
+
+    def test_full_bench_level_seven_can_fund_level_eight(self):
+        board = (UnitState("斯溫",1,1),UnitState("納瑟斯",1,3),UnitState("卡桑帝"),
+                 UnitState("維爾戈"),UnitState("馬爾札哈",1,3),UnitState(None),UnitState("希格斯",2,1))
+        bench = units(["姬亞娜","伊莉絲","歐拉夫","歐拉夫","伊莉絲","卡桑帝",None,"納瑟斯","星朵拉"])
+        state = GameState(7,103,stage="4-6",hp=85,board=board,bench=bench,xp=10,
+                          shop=("柯布柯","達瑞文","睿娜妲．格萊斯克","菲艾","派克"))
+        mask = np.zeros(N_ACTIONS,dtype=bool)
+        mask[[A_END,A_LEVEL,A_REROLL,A_SELL_BENCH,A_SELL_BENCH+8]] = True
+        for spent in (0,16,32,48):
+            current = replace(state,gold=103-spent,xp=10+spent)
+            plan,_ = self.engine.deliberate_economy(current,["F_LEVEL"]*(spent//4),mask)
+            self.assertEqual((plan.act_code,plan.expected_gold),("F_LEVEL",51),self.engine.economy_trace)
+
+    def test_late_buy_visible_third_copy_before_four_xp_bursts(self):
+        from tft_evaluator import simulate_add_unit
+        board = (UnitState("斯溫",1,1),UnitState("納瑟斯",1,3),UnitState("卡桑帝"),
+                 UnitState("維爾戈"),UnitState("約瑞科"),UnitState("馬爾札哈",1,3),
+                 UnitState(None),UnitState("希格斯",2,1))
+        bench = units([None,"伊莉絲",None,"歐拉夫","伊莉絲","卡桑帝","納瑟斯","星朵拉"])
+        state = GameState(8,124,stage="5-5",hp=70,board=board,bench=bench,
+                          xp=self.cat.xp_needed(8)-64,shop=("悠咪","卡桑帝",None,"尤娜拉","阿姆姆"))
+        plan = self.decide(state,A_BUY+1,A_LEVEL,A_REROLL)
+        self.assertEqual(plan.act_code,"SHOP_2",self.engine.economy_trace)
+        board,bench,merges = simulate_add_unit(board,bench,UnitState("卡桑帝"))
+        self.assertEqual(merges,1)
+        after = replace(state,board=board,bench=bench,gold=121,shop=(None,)*5)
+        xp = self.decide(after,A_LEVEL,A_REROLL)
+        self.assertEqual((xp.act_code,xp.expected_gold),("F_LEVEL",57),self.engine.economy_trace)
+
+    def test_multi_burst_level_ten_keeps_shop_budget_for_visible_strength(self):
+        board = (UnitState("斯溫",1,1),UnitState("納瑟斯",1,3),UnitState("卡桑帝"),
+                 UnitState("維爾戈"),UnitState("蒙多醫生"),UnitState("約瑞科"),
+                 UnitState("馬爾札哈",1,3),UnitState(None),UnitState("希格斯",2,1))
+        state = GameState(9,70,stage="5-6",hp=57,board=board,
+                          bench=units(["伊莉絲","歐拉夫","歐拉夫","伊莉絲","卡桑帝","納瑟斯","星朵拉"]),
+                          xp=self.cat.xp_needed(9)-68,shop=("希瓦娜","逆命",None,"法洛士","逆命"))
+        plan = self.decide(state,A_BUY,A_BUY+1,A_BUY+3,A_BUY+4,A_LEVEL,A_REROLL)
+        self.assertTrue(plan.act_code.startswith("SHOP_"),self.engine.economy_trace)
+        self.assertGreaterEqual(plan.expected_gold,self.engine.memory.reserve_gold)
+
+    def test_locked_carry_can_free_one_duplicate_helper_but_keep_a_visible_merge(self):
+        from tft_unlocks import UnlockTracker
+        self.engine.shop_tracker=UnlockTracker(self.cat)
+        field=units(["斯溫","納瑟斯","好運姐","卡桑帝","蒙多醫生","約瑞科",
+                     "馬爾札哈","賽特","希格斯","加里歐"])
+        bench=units([None,"伊莉絲","歐拉夫","歐拉夫","伊莉絲","卡桑帝","維爾戈","納瑟斯",None])
+        state=GameState(10,54,stage="6-6",hp=43,board=field,bench=bench,shop=(None,)*5)
+        plan=self.decide(state,A_SELL_BENCH+2)
+        self.assertEqual(self.coach.primary["name"],"迅捷凱爾")
+        self.assertIn("凱爾",self.coach.missing)
+        self.assertEqual(self.coach.unlock_finishers,set())
+        near = replace(state,board=field[:-1]+(UnitState("維爾戈"),))
+        names,trace = self.coach.unlock_progress(near)
+        self.assertEqual(names,{"歐拉夫"})
+        self.assertIn("異名上場=3/4",trace)
+        self.assertNotIn("Kayle",self.engine.shop_tracker.opened)
+        self.assertEqual(plan.act_code,"SELL",self.engine.economy_trace)
+        self.assertEqual(plan.sell_bench_idx,2)
+        self.assertIsNone(self.coach.spare_helper(replace(state,bench=bench[:2]+bench[3:])))
+        self.assertIsNone(self.coach.spare_helper(replace(state,shop=("歐拉夫",))))
+        self.assertIsNone(self.coach.spare_helper(replace(state,bench=bench[:2]+(UnitState("歐拉夫",2),)+bench[3:])))
+        visible=replace(state,shop=("卡桑帝",None,None,None,None))
+        self.assertEqual(self.decide(visible,A_BUY,A_SELL_BENCH+2).act_code,"SHOP_1",self.engine.economy_trace)
+
+    def test_late_roll_considers_real_pairs_before_max_level(self):
+        a,b = self.vayne["carry"],self.vayne["tank"]
+        board = (UnitState(a,2,3),UnitState(b,2,2)) + units(
+            ["塔里克","妮可","伊芙琳","逆命","姬亞娜","好運姐"])
+        state = GameState(8,115,stage="6-2",hp=75,board=board,
+                          bench=units(["塔里克"]),shop=(None,)*5)
+        result = self.decide(state,A_REROLL)
+        self.assertEqual(result.act_code,"D_REROLL",self.engine.economy_trace)
+        self.assertIn("場上一星追對預期",self.engine.economy_trace)
+        self.assertFalse(self.coach.can_roll(state,50,["D_REROLL"]*5))
+        self.assertEqual(self.decide(state,A_REROLL,used=["D_REROLL"]*5).act_code,"WAIT")
+        visible = replace(state,shop=("塔里克",None,None,None,None))
+        self.assertEqual(self.decide(visible,A_REROLL,A_BUY).act_code,"SHOP_1")
+
     def test_fast_eight_cash_and_stabilization(self):
         c = self.coach
         a,b = self.vayne["carry"],self.vayne["tank"]

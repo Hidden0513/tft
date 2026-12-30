@@ -732,6 +732,10 @@ class ThinkEngine:
     def transition_score(self, before, after, incoming, outgoing, gain, duplicate):
         """Share the same trait check between shop previews and real swaps."""
         score = self.five.swap_score(incoming, outgoing, gain, duplicate)
+        if (self.five.learning and outgoing not in self.five.primary["core"]
+                and gain >= (0 if self.five.panic else -1.5)
+                and (self.five.completes(before,after) or self.five.last_core(before,incoming))):
+            return max(score or 0.,gain+3.)
         if score is None and 0 < gain < .5 and not duplicate:
             # Combat power already includes traits. Only relax the drag threshold
             # when a real tier activates without sacrificing another tier or a core.
@@ -769,6 +773,8 @@ class ThinkEngine:
                 cand_p = objective_combat_power(sim_b + [u], cat) - cur_p + (1. if self.five else 2.5)*rw + dup_pen
                 if self.five and self.five.learning:
                     cand_p += self.five.bonus.get(rn,0.)
+                    if self.five.completes(sim_b,(*sim_b,u)) or self.five.last_core(sim_b,rn):
+                        cand_p += 3.
                 if cand_p > best_gain:
                     best_gain = cand_p
                     best_k = k
@@ -1126,11 +1132,25 @@ class ThinkEngine:
             # protected cards can hide the only legal low-value reserve.
             _, values = self.valuate_units(state)
             clearance = [v for v in values if v.replaceable_junk and legal_mask[A_SELL_BENCH + v.index]]
+            # A duplicate of an unlock helper adds no distinct trait. Keep
+            # one copy and only compare the spare when the route is unproven.
+            if (self.five and self.five.primary and not self.five.committed
+                    and state.level >= 9 and parse_stage(state.stage)[0] >= 5
+                    and len(state.bench) >= state.max_bench):
+                spare = self.five.spare_helper(state)
+                if spare:
+                    candidate = next((v for v in values if v.name==spare
+                                      and legal_mask[A_SELL_BENCH + v.index]),None)
+                    if candidate:
+                        clearance.append(replace(candidate,replaceable_junk=True))
         else:
             clearance = self.get_clearance_queue(state)
         clearance_map = {v.index: v for v in clearance}
         # Record only branches already evaluated. Never replay inference for diagnostics.
         self.economy_trace = f"保留金={reserve_floor} 急迫度={urgency:.2f} 清倉名單={len(clearance)}"
+        for v in clearance:
+            if v.is_pair and self.power_search:
+                self.economy_trace += f" 主力尚未解鎖，{v.name}只需一張，重複候補格{v.index}可評估騰位"
         if self.five:
             self.economy_trace += f" 五選一=[{self.five.summary}] {self.format_routes_brief()}"
             if state.bench:
@@ -1177,12 +1197,14 @@ class ThinkEngine:
             return sum(unit_slots(u, cat) for u in units)
 
         filled_slots = slots(sim_b0)
-        # Surplus above the interest cap is less useful once XP is exhausted.
-        # Keep the action mask, shop odds, route budget and per-turn limits.
-        surplus = (min(1., max(0., (gold - max(50, reserve_floor)) / 50.))
-                   if self.power_search and state.level == MAX_LEVEL and filled_slots >= state.level else 0.)
+        # Late shops can improve a field before level ten. Only price reachable
+        # upgrades, with room to pay for copies above the interest/route reserve.
+        late = self.power_search and state.level >= 8 and parse_stage(state.stage)[0] >= 5
+        bank = max(50, reserve_floor)
+        surplus = (min(1., max(0., (gold - bank) / 50.))
+                   if self.power_search and (state.level == MAX_LEVEL or late) and filled_slots >= state.level else 0.)
         stalled = None
-        options = (self._upgrade_options(state, self.shop_odds(state), gold - max(50, reserve_floor) - 2)
+        options = (self._upgrade_options(state, self.shop_odds(state), gold - bank - 2)
                    if surplus and legal_mask[A_REROLL] else {})
         if ((surplus or self.five) and allow_swap and not blocked_orb and len(state.bench) >= state.max_bench
                 and (not clearance_map or self.five)
@@ -1195,6 +1217,8 @@ class ThinkEngine:
         fills = []
         distinct_fills = []
         upgrades = set()
+        instant_merges = set()
+        formation_buys = set()
         visible_gain = 0.
 
         ideal_lv_now = target_tempo_level(state.stage)
@@ -1281,6 +1305,20 @@ class ThinkEngine:
                                and self.five.need(info.name))
                 if self.five and self.five.learning and not owns_copy and self.five.bonus.get(info.name,0.)>=2.:
                     planned=True
+                if (self.five and self.route_purchases and info.name in self.five.entry_options
+                        and not self.require_route_evidence and not owns_copy
+                        and g2>=reserve_floor and min(g2,50)//10==min(gold,50)//10):
+                    planned=True
+                    sc += 1.5
+                    self.economy_trace += f" {self.five.entry_options[info.name]}已有搭檔，首核{info.name}不破息"
+                if (self.five and self.five.learning and not owns_copy and g1>=reserve_floor
+                        and any(u.name==info.name for u in nb3)
+                        and (self.five.completes(sim_b0,nb3) or self.five.last_core(sim_b0,info.name))
+                        and power_after >= base_power-(0 if self.five.panic else 1.5)):
+                    planned=True
+                    formation_buys.add(a_idx)
+                    sc += 3.
+                    self.economy_trace += f" {info.name}可補解鎖或第三核心"
                 chase = options.get(info.name, 0.) if not merges2 else 0.
                 if self.five and is_core and not planned and not chase and power_after <= base_power:
                     continue
@@ -1306,8 +1344,20 @@ class ThinkEngine:
                 sc += surplus * chase
                 if merges2:
                     sc += 1.5 * merges2
+                    if (merges1 and self.five and self.route_purchases and self.five.primary
+                            and len(state.bench)>=state.max_bench-2 and len(nbn1)<len(state.bench)
+                            and g1>=max(50,reserve_floor) and power_after>=base_power
+                            and info.name in self.five.primary["lineups"].get(str(state.level),())
+                            and sum(u.name==info.name and u.star==1 for u in state.bench)>=2):
+                        # The pair potential disappears when the third copy
+                        # actually arrives. Credit it once on completion too.
+                        sc += .45 * (2.4 + .9*info.cost) * (1.+.6*rw)
+                        formation_buys.add(a_idx)
+                        self.economy_trace += f" {info.name}合星騰位且保留利息"
                     if power_after > base_power:
                         upgrades.add(a_idx)
+                        if merges1:
+                            instant_merges.add(a_idx)
             elif merges2 > 0:
                 sc += 5.5 * merges2
             elif not meaningful_card:
@@ -1327,7 +1377,7 @@ class ThinkEngine:
                     expected_power=objective_combat_power(nb3, cat),
                     expected_gold=g2,
                     shop_slot=si,
-                    review_board=self.power_search and (merges1 > 0 or (g1 == g2 and power_after > base_power)),
+                    review_board=self.power_search and (a_idx in formation_buys or merges1 > 0 or (g1 == g2 and power_after > base_power)),
                     reason=f"2步推演買 {info.name}({tag}, 餘{g2}金)",
                 )
             )
@@ -1531,11 +1581,12 @@ class ThinkEngine:
                 odds = self.shop_odds(state) if can_search else {}
                 roll_gain = (self._roll_power_gain(state, sim_b0, sim_bn0, g_roll, urgency,
                                                    allow_swap=allow_swap, odds=odds) if can_search else 0.)
-                if odds and options and not visible_gain and not roll_gain:
+                if odds and options and not visible_gain:
                     # Only count one candidate per shop. Keep this separate from immediate upgrade odds.
                     prob = sum(odds[n] for n in options)
-                    roll_gain = surplus * (1 - (1 - prob)**5) * sum(odds[n]*v for n,v in options.items()) / prob
-                    self.economy_trace += f" 場上一星追對預期={roll_gain:.2f}"
+                    pair_gain = surplus * (1 - (1 - prob)**5) * sum(odds[n]*v for n,v in options.items()) / prob
+                    roll_gain = max(roll_gain, pair_gain)
+                    self.economy_trace += f" 場上一星追對預期={pair_gain:.2f}"
                 # A roll still needs another recognition and purchase. Favor
                 # a known upgrade over uncertain draws when they are close.
                 roll_gain *= 0.65 if visible_gain > 0 else 0.85
@@ -1556,12 +1607,12 @@ class ThinkEngine:
                     sim_b0, sim_bn0, g_roll, state.level, state.xp, state.stage, urgency
                 )
                 sc_roll = sc_after_cost + roll_gain - roll_risk + at_target_bonus + ppo_prior_w * max(-4.0, float(log_probs[A_REROLL]))
-                if surplus and self.last_roll_chance > 0 and visible_gain <= 0:
+                if surplus and (self.last_roll_chance > 0 or options and roll_gain > 0) and visible_gain <= 0:
                     # Fade the wait-vs-roll prior only on reachable improvements.
                     wait_bias = candidates[0].beam_score - base_score
                     roll_bias = ppo_prior_w * max(-4.0, float(log_probs[A_REROLL]))
                     sc_roll += surplus * (roll_risk + max(0., wait_bias - roll_bias))
-                    roll_trace += f" 滿級餘裕={surplus:.0%}"
+                    roll_trace += f" 高等餘裕={surplus:.0%}"
                 candidates.append(
                     PlanRecommendation(
                         act_code="D_REROLL",
@@ -1592,13 +1643,18 @@ class ThinkEngine:
             if not room and self.five and stalled:
                 room = [c for c in candidates if c.act_code == "SELL" and c.sell_bench_idx == stalled.index]
             if room:
-                # Multi-burst XP and a pre-level tap leave the bench full.
-                # Keep visible merges and levels that can deploy this burst.
-                eligible = room + [c for c in candidates if c.act_code.startswith("SHOP_") or (
-                    not blocked_orb and c.act_code == "F_LEVEL" and c.expected_power > base_power
-                    and gold - c.expected_gold <= 4 * MAX_LEVEL_KEYS_PER_BURST)]
+                # A full bench should not veto a funded late level every round.
+                # An actual blocked orb still needs a sale or visible merge now.
+                def can_deploy(c):
+                    if blocked_orb or c.act_code != "F_LEVEL" or c.expected_power <= base_power:
+                        return False
+                    if gold - c.expected_gold <= 4 * MAX_LEVEL_KEYS_PER_BURST:
+                        return True
+                    return c.expected_gold >= bank
+
+                eligible = room + [c for c in candidates if c.act_code.startswith("SHOP_") or can_deploy(c)]
                 self.economy_trace += (" 晶球滿席騰位或合星" if blocked_orb else
-                                       " 滿席優先騰位、合星或本拍升等補人")
+                                       " 滿席比較騰位、合星與升等補人")
             elif blocked_orb:
                 self.economy_trace += " 晶球受阻但無安全清倉牌"
         if fills:
@@ -1610,17 +1666,31 @@ class ThinkEngine:
         elif upgrades:
             # A refresh loses a visible upgrade. Compare the known upgrade
             # against actual board gains (including XP), keeping savings legal.
-            eligible = [c for c in eligible if c.act_code != "D_REROLL" and (
+            eligible = [c for c in eligible if c.act_code != "D_REROLL"
+                        and not (instant_merges and len(state.bench)>=state.max_bench and c.act_code=="SELL") and (
                 c.act_code != "F_LEVEL" or c.expected_power > base_power)]
             self.economy_trace += " 先比較可見合星與升等補位"
+        if formation_buys:
+            eligible = [c for c in eligible if c.act_code!="D_REROLL"]
         if self.power_search:
             # Bank a visible gain before funding XP in multiple bursts when
             # both fit the same budget. Re-price XP after the actual purchase.
             xp = next((c for c in eligible if c.act_code == "F_LEVEL"), None)
             if xp and gold - xp.expected_gold > 4 * MAX_LEVEL_KEYS_PER_BURST:
+                # Do not commit several rounds of XP below the dynamic shop
+                # budget while a verified improvement is affordable right now.
+                # An emergency reserve of zero still allows an all-in level.
+                if late and xp.expected_gold < reserve_floor:
+                    gains = [c for c in eligible if c.shop_slot is not None
+                             and c.expected_power > base_power and c.beam_score > candidates[0].beam_score
+                             and c.expected_gold >= reserve_floor]
+                    if gains:
+                        eligible = [c for c in eligible if c is not xp]
+                        self.economy_trace += f" 分批升後餘{xp.expected_gold}金低於保留金，先比較即時補強"
                 playable = [c for c in eligible if c.shop_slot is not None
+                            and (not late or c.ppo_action in instant_merges)
                             and c.expected_power > base_power and c.beam_score > candidates[0].beam_score
-                            and xp.expected_gold - (gold - c.expected_gold) >= reserve_floor]
+                            and xp.expected_gold - (gold - c.expected_gold) >= (bank if late else reserve_floor)]
                 if playable:
                     eligible = playable
                     self.economy_trace += " 可兼顧升等與保留金，先買即戰力"

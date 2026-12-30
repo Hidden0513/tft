@@ -13,6 +13,62 @@ from tft_board import BoardPlan
 
 
 class LiveReviewTests(unittest.TestCase):
+    def test_record_contract_requires_mundo_prioritizes_distinct_carries_and_uses_no_slot(self):
+        p=BoardPlan(0)
+        info=p.classify_special_tooltip([("蒙多醫生的唱片合約",None,.95)])
+        self.assertEqual(info["kind"],"contract")
+        a,b,c=(1092,412),(1098,542),(1223,582)
+        p.roles={b:"馬爾札哈",c:"希格斯"}
+        self.assertIsNone(p.pick_special_target(info,[b,c]))
+        p.roles[a]="蒙多醫生"
+        for g in ("藍Buff","死亡之帽","鬼索的狂暴之刃"):
+            p.record_completed_item(b,g)
+        self.assertEqual(p.pick_special_target(info,[a,b,c]),b)
+        p.recording_artists["馬爾札哈"]=b
+        self.assertEqual(p.pick_special_target(info,[a,b,c]),c)
+        self.assertIsNone(p.pick_special_target(info,[a,b]))
+        self.assertEqual(p.equipment_slots[b],3)
+
+    def test_contract_stack_requires_two_stable_decrements(self):
+        p=BoardPlan(0)
+        pos=(1098,542)
+        p.roles={(1092,412):"蒙多醫生",pos:"馬爾札哈"}
+        before,after,other=(np.zeros((1057,1920,3),np.uint8) for _ in range(3))
+        def slots(frame):
+            return [(277,(32,277),np.zeros(108)),(542,(32,542),
+                    np.full(108,2 if frame is before else 1 if frame is after else 0))]
+        with patch.object(p,"special_item_slots",side_effect=slots), \
+             patch.object(p,"contract_count",side_effect=lambda sig:int(sig[0])), \
+             patch.object(p,"components",return_value=[]), \
+             patch("tft_board.roster",return_value=([pos],[(402,690)])):
+            self.assertEqual(next(p.special_candidates(before,False))[3]["kind"],"contract")
+            def check(frames):
+                return p.verify_emblem_frames(pos,"蒙多醫生的唱片合約",542,before,frames,record_item=False)
+            self.assertIsNone(check([after,None]))
+            self.assertIsNone(check([after,other]))
+            self.assertIs(check([after,after]),True)
+            self.assertFalse(p.equipment_slots)
+
+    def test_portal_is_permanent_equipment_for_identified_frontline(self):
+        p = BoardPlan(0)
+        def tooltip(title, score):
+            return p.classify_special_tooltip([(title,None,score),("+150",None,.99),
+                ("召喚1隻巨型虛空蟲，強度會隨階段提升。",None,.96)])
+        info = tooltip("虛空之門",.96)
+        self.assertEqual(info,dict(kind="equip",name="虛空之門",role="front"))
+        weak = tooltip("虛空之門",.56)
+        self.assertEqual(weak["kind"],"unknown")
+        self.assertEqual(p.resolve_special_retry(weak,info),info)
+        self.assertNotEqual(tooltip("獲得一道虛空之門",.99)["kind"],"equip")
+        self.assertEqual(tooltip("重鑄器",.99)["kind"],"ignore")
+        a,b,c,d = (600,430),(730,555),(850,380),(1050,410)
+        p.roles = {a:"蓋倫",b:"悠咪",d:"納瑟斯"}
+        p.equipment_slots[d] = 3
+        self.assertEqual(p.pick_special_target(info,[b,c,d,a]),a)
+        self.assertIsNone(p.pick_special_target(info,[b,c,d,a],exclude=[a]))
+        p.record_completed_item(a,"虛空之門")
+        self.assertIsNone(p.pick_special_target(info,[b,c,d,a]))
+
     def test_clock_filters_late_starts_and_allows_finishing_recipe(self):
         frame = np.zeros((1057,1920,3),np.uint8)
         self.assertIsNone(game.short_countdown(frame,"4-1"))

@@ -8,6 +8,27 @@ import pc_tft_fly_v3_yolo as game
 
 
 class OrbSpaceTests(unittest.TestCase):
+    def test_late_review_only_schedules_one_fresh_observation(self):
+        turns = game.ShopTurns()
+        self.assertFalse(turns.late_review("3-5",110,eligible=True))
+        self.assertFalse(turns.late_review("4-1",70,eligible=True))
+        self.assertTrue(game.ShopTurns().late_review("4-6",103,eligible=True))
+        self.assertTrue(game.ShopTurns().late_review("6-2",19,level=10,eligible=True))
+        self.assertFalse(turns.late_review("5-5",59,eligible=True))
+        self.assertFalse(turns.late_review("6-1",118,eligible=False))
+        self.assertTrue(turns.late_review("6-1",118,eligible=True))
+        prep = dict(shop_open=True,home=True,board=[1],bench=[1],transferring=False,resumed=False)
+        self.assertTrue(turns.take(**prep))
+        self.assertFalse(turns.late_review("6-1",118,eligible=True))
+        turns.observed()
+        self.assertTrue(turns.continue_xp("6-1",5,4))
+        self.assertTrue(turns.take(**prep))
+        self.assertFalse(turns.continue_xp("6-1",1,1))
+        self.assertFalse(turns.continue_xp("6-1",5,0))
+        self.assertTrue(turns.continue_xp("6-1",8,4))
+        self.assertTrue(turns.continue_xp("6-1",8,4))
+        self.assertFalse(turns.continue_xp("6-1",8,4))
+
     def setUp(self):
         self.space = game.OrbSpace("5-3")
         self.ball = (908/1920, 472/1057, .709)

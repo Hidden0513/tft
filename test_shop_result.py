@@ -259,6 +259,17 @@ class ShopTargetTests(unittest.TestCase):
         self.assertEqual(self.check_frames(self.frame, self.frame), "通過")
         self.read.assert_not_called()
 
+    def test_rim_moving_around_merge_card_preserves_full_name(self):
+        rim=self.frame.copy()
+        rim[self.title][-7:,:]=245
+        self.assertTrue(tft.same_glowing_shop_title(self.frame[self.title],rim[self.title]))
+        self.assertEqual(self.check_frames(self.frame,rim),"通過")
+        for a,b,v in [(11,18,25),(81,94,230)]:
+            altered=rim.copy()
+            altered[self.title][10:25,a:b]=v
+            self.assertFalse(tft.same_glowing_shop_title(self.frame[self.title],altered[self.title]))
+            self.assertIn("牌名",self.check_frames(self.frame,altered,self.frame,altered))
+
     def test_slot_one_panel_pulse_needs_unchanged_round_and_portrait(self):
         self.frame[:, 480:678] = self.frame[:, 681:879]
         def check(last):

@@ -89,6 +89,15 @@ class Context:
     consumed_hp: float = 0
     stages_since_pick: int = 0
     solo_combats: int = 0
+    stage: int | None = None
+
+    @property
+    def portal_stats(self):
+        # S19 choko_s19_source patch data. Approximate the five tiers as 2 through 6+.
+        hp = self.summon_hp
+        if self.stage:
+            hp = (1400,1850,2400,2750,3250)[max(0,min(self.stage-2,4))]
+        return hp, self.summon_attack or 90
 
     @property
     def solo(self):
@@ -109,6 +118,7 @@ class Context:
     def skipped(self):
         return tuple(k for k in self.cards if category(k) in ("unmodeled","outside_combat")
                      or (category(k)=="summon" and self.summon_hp<=0
+                         and not (self.stage and BY_ID[k]["name"]=="虛空之門")
                          and not (self.consumed_hp>0 and BY_ID[k]["name"]=="鈍化")))
 
 
@@ -398,7 +408,8 @@ def quick_multiplier(board,catalog,ctx):
 
 @lru_cache(maxsize=512)
 def _quick(board,catalog,ctx):
-    if not any(category(uid) in ("combat","hero") for uid in ctx.cards):
+    portals = sum("虛空之門" in u.item_names for u in board)
+    if not portals and not any(category(uid) in ("combat","hero") for uid in ctx.cards):
         return 1.
     names = ctx.names
     changes = bonuses(board,catalog,ctx)
@@ -418,4 +429,14 @@ def _quick(board,catalog,ctx):
         defense = (1+b.hp/max(1,p["hp"][u.star-1]))*(1+b.health_pct)*b.start
         defense *= (1+b.res/(100+p["armor"]))*(1+b.vamp)/(1-min(.75,b.reduction))
         total += (attack*defense)**.5
+    if portals:
+        # Same sustained damage / effective health proxy as combat.strength.
+        # The holder's +150 HP is already included in their item stats.
+        from tft_combat import strength
+        hp, attack = ctx.portal_stats
+        army = sum(strength(info.key,u.star,tuple(u.item_names)) for u in board
+                   if (info:=catalog.get(u.name)) and info.key in PROFILES)
+        if hp > 0 and army > 0:
+            spawn = (hp*(1+(ctx.summon_armor+ctx.summon_mr)/200)*(attack/1.5+10))**.5
+            return total/len(board) + portals*spawn/army
     return total/len(board)

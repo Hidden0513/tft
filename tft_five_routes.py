@@ -80,6 +80,10 @@ class FiveCoach:
         self.parts_stage = None
         self.tracker = None
         self.missing = []
+        self.unlock_finishers = set()
+        self.unlock_goals = []
+        self.entry_options = {}
+        self.unlock_trace = ""
         self.bonus = {}
         self.learning = False
         self.gear_impact = False
@@ -162,6 +166,35 @@ class FiveCoach:
             if self.chasing or ranking[0][0] - old[0] < margin:
                 ranking.remove(old)
                 ranking.insert(0,old)
+        no_core=not any(n in seen for route in self.routes for n in route["core"])
+        active_learning = bool(policy) and self.formation_mode!="gear"
+        if (active_learning and lv>=7 and (state.hp or 0)>28):
+            # The first core may itself be locked. Compare a near-tied line
+            # with a playable final prerequisite, even with no anchors yet.
+            from tft_unlocks import UNIQUE,SPEC
+            for score,route in ranking[:2]:
+                if not no_core and (route is not ranking[0][1] or route["name"] in support):
+                    continue
+                if score<ranking[0][0]-.5:
+                    continue
+                missing,helpers=unlock_support(route,self.tracker,visible,seen)
+                actionable=False
+                for name in missing:
+                    key=self.tracker.lookup.get(name)
+                    if key not in UNIQUE or lv<SPEC[key][0] or name not in route["core"]:
+                        continue
+                    members={u.name for u in self.catalog.champs.values()
+                             if not UNIQUE[key].isdisjoint(u.traits)}
+                    deployed=members.intersection(board)
+                    if (len(deployed)==SPEC[key][1]-1 and
+                            (members-deployed).intersection(set(seen)|set(shop))):
+                        actionable=True
+                        break
+                if actionable:
+                    support[route["name"]]=missing,helpers
+                    ranking.remove((score,route))
+                    ranking.insert(0,(score,route))
+                    break
         self.primary = r = ranking[0][1]
         carry,tank = r["carry"],r["tank"]
         main,front = self.copies[carry],self.copies[tank]
@@ -187,8 +220,19 @@ class FiveCoach:
             self.plan = "過渡存錢上八"
         self.strong = {n: p * (1. if self.committed else .28)
                        for n,p in self.profiles[r["name"],lv].items()}
-        # A lone unit can fit several lines. Only commit the extra purchase
-        # and substitution bonuses once at least two anchors are attainable.
+        # Two anchors can both be locked (Vayne and Zac). Only expand the
+        # selected line, and only if actual holdings can approach a gate.
+        if (self.learning and r["name"] not in support and lv>=r["target"]-1
+                and any(n in seen for n in r["core"]) and not self.panic):
+            missing,helpers=unlock_support(r,self.tracker,visible,seen)
+            self.missing=missing
+            self.unlock_progress(state)
+            held=(*state.board,*state.bench)
+            if (len(set(missing).intersection(r["core"]))>=2 and
+                    any(self.measure(held,s)>=s[1]-2 for s in self.unlock_goals)):
+                support[r["name"]]=missing,helpers
+            else:
+                self.missing=[]
         self.learning=r["name"] in support
         if self.learning:
             self.missing,helpers=support[r["name"]]
@@ -198,15 +242,33 @@ class FiveCoach:
             formed=all(board[n] for n in r["core"])
             self.bonus={n:strength*(.9*fit.get(n,0.)+1.1*min(3,helpers[n])+
                         (4. if formed and n in r['core'] else 2.7 if n in anchors else 0.)) for n in set(fit)|set(helpers)|anchors}
+        self.unlock_finishers,self.unlock_trace = self.unlock_progress(state)
         scores = [s for s,_ in ranking]
         # Display the commitment margin as part of the chosen line's preference.
         scores[0] = max(scores[0], scores[1]+.05)
         raw = [math.exp((s-scores[0])/2) for s in scores]
         self.weights = {entry[1]["name"]: v/sum(raw) for entry,v in zip(ranking, raw)}
+        self.entry_options = {}
+        if (policy and self.formation_mode!="gear" and not self.committed and not self.panic
+                and len(state.bench)<=state.max_bench-2 and no_core):
+            # Compare close alternatives before rerolling. A first anchor
+            # needs two deployed partners, enough cash and a future bench slot.
+            funded=lv>=8 and state.gold>=55
+            for _,route in ranking[:3 if funded else 2]:
+                if (lv<route["target"]-2 or (route["target"]==6 and lv>7)
+                        or self.weights[route["name"]] < (.55 if funded else .8)*self.weights[r["name"]]):
+                    continue
+                partners=set(route["lineups"][str(route["target"])]) & board.keys()
+                if len(partners)<2:
+                    continue
+                for n in route["core"]:
+                    if n in shop and (funded or self.catalog.get(n).cost<=3):
+                        self.entry_options[n]=route["name"]
         self.summary = (f"{r['name']} {self.plan} {carry}≈{main}張/{items[carry]}裝 "
                         f"{tank}≈{front}張/{items[tank]}裝" + (" 低血止損" if self.panic else ""))
         if self.learning:
             self.summary += " 待解鎖=" + ("、".join(self.missing) or "無")
+            self.summary += self.unlock_trace
         return ranking
 
     def unit_weight(self, name):
@@ -236,6 +298,77 @@ class FiveCoach:
             rows.append(f"{route['name']}={deployed}/{len(core)} 候補={'、'.join(waiting) or '-'} "
                         f"未見={'、'.join(unseen) or '-'}")
         return f"五陣場上核心=[{' | '.join(rows)}] 未知場上={sum(not u.name for u in state.board)}"
+
+    def unlock_progress(self, state):
+        """Observed field only. Never award a lock for a simulated deployment."""
+        from tft_unlocks import UNIQUE, STARS, SPEC
+        self.unlock_goals = []
+        if not self.tracker or not self.primary:
+            return set(),""
+        finishers,notes = set(),[]
+        for name in self.missing:
+            key = self.tracker.lookup.get(name)
+            snapshot=getattr(self.tracker,"hud_field",{}).get(key)
+            if snapshot:
+                notes.append(f" {name}面板@{snapshot[0]}={snapshot[2]}/{SPEC[key][1]}")
+            if key not in UNIQUE and key not in STARS:
+                if key in SPEC:
+                    v = self.tracker.progress.get(key)
+                    notes.append(f" {name}進度={v[1] if v else '?'}/{SPEC[key][1]}")
+                continue
+            minimum,need,_ = SPEC[key]
+            traits = UNIQUE.get(key) or STARS[key]
+            members = {u.name for u in self.catalog.champs.values() if traits.intersection(u.traits)}
+            spec = (members,need,key in STARS)
+            field = {u.name for u in state.board if u.name in members}
+            count = self.measure(state.board,spec)
+            waiting = {u.name for u in state.bench if u.name in members}-field
+            notes.append(f" {name}需{minimum}等 {'異名星數' if key in STARS else '異名上場'}={count}/{need}"
+                         f" 已見={','.join(sorted(field)) or '-'} 可補={','.join(sorted(waiting)) or '-'}")
+            if state.level>=minimum and count<need:
+                self.unlock_goals.append(spec)
+                for u in state.bench:
+                    if u.name in waiting and self.measure((*state.board,u),spec)>=need:
+                        finishers.add(u.name)
+        return finishers,"".join(notes)
+
+    @staticmethod
+    def measure(board,spec):
+        members,_,stars = spec
+        distinct = {}
+        for u in board:
+            if u.name in members:
+                value = (u.star if u.star_source!="unknown" else 0) if stars else 1
+                distinct[u.name] = max(distinct.get(u.name,0),value)
+        return sum(distinct.values())
+
+    def completes(self,before,after):
+        return any(self.measure(before,s)<s[1]<=self.measure(after,s) for s in self.unlock_goals)
+
+    def last_core(self,board,name):
+        if not self.learning or not self.primary or name not in self.primary["core"]:
+            return False
+        return set(self.primary["core"])-{u.name for u in board}=={name}
+
+    def spare_helper(self, state):
+        """Find redundant bench copies for distinct-unit unlocks only."""
+        from tft_unlocks import UNIQUE
+        if not self.tracker or not self.primary:
+            return None
+        carry = self.primary["carry"]
+        traits = UNIQUE.get(self.tracker.lookup.get(carry))
+        if not traits or carry not in self.missing or self.copies[carry]:
+            return None
+        for name in self.primary["core"]:
+            unit = self.catalog.get(name)
+            if (not unit or unit.cost>2 or traits.isdisjoint(unit.traits)
+                    or name in state.shop or any(u.name==name for u in state.board)):
+                continue
+            pair = [u for u in state.bench if u.name==name]
+            if len(pair)==2 and all(u.star==1 and u.star_source!="unknown" and not u.items
+                                    and not u.item_names and not u.component for u in pair):
+                return name
+        return None
 
     def reserve_role(self, name, level):
         """Only the current route and its active transition justify holding a reserve."""
@@ -268,7 +401,11 @@ class FiveCoach:
             return 0
         from tft_unlocks import SPEC
         lv,goal,_=SPEC["Pyke"]
-        return goal if state.level>=lv and goal-20<=state.gold<=goal+5 else 0
+        # A healthy two-core board can bank from the interest cap. Otherwise
+        # buying level ten at ~60 gold repeatedly preempts the final unlock.
+        close = (state.level>=9 and state.hp>=65 and self.last_core(state.board,"派克"))
+        start = 50 if close else goal-20
+        return goal if state.level>=lv and start<=state.gold<=goal+5 else 0
 
     def budget(self, state, base):
         goal=self.close_to_unlock(state)
@@ -304,7 +441,10 @@ class FiveCoach:
         if (goal:=self.close_to_unlock(state)) and state.gold-2 < goal:
             return False
         if self.stable or (self.ready and not self.panic):
-            return False
+            # A finished carry/tank pair need not freeze the rest of a late board.
+            # Let the normal gain estimate decide, with cash left for a purchase.
+            return (state.level >= 8 and phase(state.stage) >= 51
+                    and state.gold-2 >= max(50,reserve)+5 and used.count("D_REROLL") < 3)
         if self.panic:
             return used.count("D_REROLL") < 6
         if not self.committed:

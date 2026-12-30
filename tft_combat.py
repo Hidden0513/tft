@@ -16,6 +16,7 @@ DATA = json.loads(Path(__file__).with_name("tft_s19_stats.json").read_bytes())
 PROFILES = DATA["units"]
 ITEMS = DATA["items"]
 # Approximate typical mid-fight values, including average ramp for stacking items.
+SPECIAL_MODS = {"虛空之門": dict(hp=150)}
 MODS = {
     "Deathblade": dict(ad=.55), "GiantSlayer": dict(ad=.2, speed=.15, amp=.10),
     "HextechGunblade": dict(ad=.15, ap=.2, vamp=.18),
@@ -93,7 +94,7 @@ def stats(key, star, gear, hero=False):
     i = star-1
     mods = Counter()
     for g in gear:
-        mods.update(MODS.get(ITEMS.get(g, g), {}))
+        mods.update(MODS.get(ITEMS.get(g, g), SPECIAL_MODS.get(g, {})))
     physical = p["role"].startswith("Attack")
     attack = 1 + mods["ad"]
     magic = p["ap"]/100 + mods["ap"]
@@ -174,7 +175,7 @@ def power(key, star, gear, items, base, back, component=None):
     if back is not None and back != (PROFILES[key]["reach"] >= 3):
         value *= .9
     known = 3 if any(ITEMS.get(g,g) == "ThiefsGloves" for g in gear) else sum(
-        ITEMS.get(g,g) in MODS for g in gear)
+        ITEMS.get(g,g) in MODS or g in SPECIAL_MODS for g in gear)
     return value + 2*max(0, items-known-int(bool(component))) + .75*bool(component)
 
 
@@ -304,7 +305,16 @@ def _team(board, side, catalog, ctx=Context()):
                               s.hp*aug.start, s.mana, 1+.05*tiers*aug.trait_factor, form=aug.hero,
                               shield=s.hp*aug.opening,expires=35 if aug.opening else 0,
                               front=depth<2,traits=info.traits,gear=u.item_names,buffs=ctx.names,aug=aug))
-    for name in sorted(ctx.names & SUMMON - {"劇場傳奇"}):
+    # The augment awards an item. Only a fielded holder can summon the Voidspawn.
+    # Approximate spawn at combat start.
+    for holder in tuple(result):
+        if "虛空之門" not in holder.gear:
+            continue
+        hp, attack = ctx.portal_stats
+        if hp:
+            portal = replace(ctx, summon_attack=attack)
+            result.append(summon("虛空之門",side,portal,len(result),hp,holder.x,.5*side))
+    for name in sorted(ctx.names & SUMMON - {"劇場傳奇","虛空之門"}):
         health = ctx.summon_hp
         if name=="鈍化" and ctx.consumed_hp:
             health = .75*ctx.consumed_hp+1150*ctx.stages_since_pick

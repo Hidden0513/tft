@@ -403,6 +403,24 @@ def anvil_highlight(before, after, x):
     return min(outline[:,:30].sum(), outline[:,46:].sum()) >= 75
 
 
+def visible_item_border(frame, pos):
+    """First item below the bar. Geometry can veto a swap, never identify an item."""
+    if not isinstance(frame,np.ndarray) or frame.shape[:2] != (1057,1920):
+        return False
+    x,y = pos
+    for dx in (0,-1,1):
+        tile = frame[y+10:y+32,x-42+dx:x-16+dx]
+        if tile.shape != (22,26,3):
+            continue
+        edges = tile[:,[0,-1]].max(axis=2)
+        if (edges < 83).sum(axis=0).min() < 18:
+            continue
+        middle = tile[:,2:-2].max(axis=2)
+        if (middle > 100).sum() >= 60 and middle.std() > 22:
+            return True
+    return False
+
+
 def moguls_icon(frame, pos):
     """Gold armour with a white pauldron and a counter below the bar."""
     icon = np.array([
@@ -516,10 +534,13 @@ class BoardPlan:
         self.inspection_cursor = 0
         self.board_inspected = {}
         self.itemized = set()
+        self.visible_items = set()
+        self.recording_artists = {}
         self.memory = UnitMemory(bench_slot)
         self.equipment_slots = {}  # 血條座標 -> 已確認成裝佔用的格數，不按棋名共用
         self.gear_caution = {}  # Recently lost evidence is a veto, never an item credit.
         self.swap_failed = set()
+        self.unchanged_swaps = {}
         self.swap_review = None
         self.special_cache = []
         self.upgrade_holder = None
@@ -578,6 +599,22 @@ class BoardPlan:
             print(f"[商店遮擋] 連續 {self.bad_shop} 次未辨識有效棋名，略過消費")
         return result
 
+    def inspect_title_strip(self, old, img, engine, lookup):
+        """The right panel has a separate title row immediately above HP."""
+        if img.shape[:2]!=(780,530):
+            return
+        strip=np.s_[307:336,291:466]
+        hp=img[339:354,303:379]
+        green=(hp[:,:,1]>105)&(hp[:,:,2]<75)&(hp[:,:,0]<145)
+        if green.mean()<.65 or cv2.absdiff(old[strip],img[strip]).mean()<18:
+            return
+        from tft_strategy import clean
+        crop=cv2.resize(img[strip],None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC)
+        reader=getattr(engine,"unit_title_reader",engine)
+        rows=[(normalize(t),p) for t,_,p in read_ocr(reader,crop) if p>=.55]
+        if len(rows)==1 and rows[0][1]>=.90:
+            return lookup.get(clean(rows[0][0]))
+
     def inspect_name(self, before, after, engine, *, for_sale=False, zoom=False):
         """只在新出現的詳情面板中找攻略庫已知棋名。"""
         from tft_strategy import clean
@@ -590,6 +627,9 @@ class BoardPlan:
         if cv2.absdiff(img,old).mean()<9:
             return
         if zoom:
+            name=self.inspect_title_strip(old,img,engine,lookup)
+            if name:
+                return name
             # 補讀小字時同步放大基準圖，讓 OCR 框仍對準同一塊變動區域。
             img = cv2.resize(img, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
             old = cv2.resize(old, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
@@ -668,6 +708,7 @@ class BoardPlan:
             self.board_unknown_misses.clear()
             self.bench_unknown_misses.clear()
             self.swap_failed.clear()
+            self.unchanged_swaps = {k:v for k,v in self.unchanged_swaps.items() if v == prev_stage}
             self.anvil_probed.clear()
             self.bench_failed_slots.clear()
             self.special_failed.clear()
@@ -701,6 +742,9 @@ class BoardPlan:
             if old is not None and self.same_tile(old, board) == pos:
                 self.roles[pos] = prior[old]
         self.memory.sync(self, frame, board, bench)
+        self.visible_items = {p for p in board if visible_item_border(frame,p)}
+        self.recording_artists = {name:now for name,old in self.recording_artists.items()
+                                  if (now:=self.same_tile(old,board)) and self.roles.get(now,name)==name}
         if self.golden_dragon:
             for field, positions in ((True, board), (False, bench)):
                 for p in positions:
@@ -1061,15 +1105,40 @@ class BoardPlan:
         b,g,r = tile.mean(axis=(0,1))
         return bool(error.mean() < 11 and error.max() < 40 and 22 < r-g < 51 and 28 < g-b < 64)
 
+    @staticmethod
+    def contract_count(sig):
+        # In-game 5-6 and 6-3 tray samples. The yellow counter covers only
+        # the top left of the record sleeve. Unknown stacks require a tooltip.
+        grid = cv2.resize(sig.reshape(6,6,3).astype(np.float32),(4,4),interpolation=cv2.INTER_AREA)
+        ref = np.array([[[33,56,96],[48,84,130],[67,124,188],[49,90,170]],
+                        [[42,71,90],[30,50,66],[41,74,112],[27,44,100]],
+                        [[27,44,55],[47,66,70],[40,39,59],[25,16,48]],
+                        [[29,57,82],[32,62,78],[78,27,82],[72,18,71]]],np.float32)
+        for count in (1,2):
+            diff = np.abs(grid-ref)
+            if diff.mean()<10 and diff.max()<36:
+                return count
+            ref[:2,:2] = [[[40,152,184],[44,163,198]],[[36,93,111],[31,86,107]]]
+        return 0
+
     def special_candidates(self, frame, scan_available):
         """同批道具逐件檢查。每次只懸停一格，欄位收攏後用新畫面重新定位。"""
         slots = self.special_item_slots(frame)
         if len(slots) >= 3:
             # 保留同批額度，包含可能混在三件徽章中的拆卸器。
             self.special_scan_limit = max(self.special_scan_limit, min(4, len(slots)))
-        for y, point, sig in sorted(slots, key=lambda row: not (
-                self.adaptive_chest(row[2]) or self.upgrade_icon(row[2]))):
+        mundo = "蒙多醫生" in self.roles.values()
+        def order(row):
+            if mundo and self.contract_count(row[2]):
+                return 0
+            if self.adaptive_chest(row[2]) or self.upgrade_icon(row[2]):
+                return 1
+            return 2
+        for y, point, sig in sorted(slots, key=order):
             if any(self.same_special_icon(sig, old) for old in self.emblem_unconfirmed):
+                continue
+            if mundo and self.contract_count(sig):
+                yield y, point, sig, {"kind":"contract","name":"蒙多醫生的唱片合約","role":"carry"}
                 continue
             if self.adaptive_chest(sig):
                 yield y, point, sig, {"kind":"chest", "name":"適配裝備寶箱", "role":"carry"}
@@ -1105,6 +1174,8 @@ class BoardPlan:
         if retry["kind"] == "ignore":
             return retry
         name = first["name"].replace("／", "/")
+        if retry["kind"] == "equip" and retry["name"] == name == "虛空之門":
+            return retry
         if retry["kind"] == "masterwork" and name in retry["name"]:
             return retry
         if retry.get("emblem") and name in retry["name"]:
@@ -1143,6 +1214,12 @@ class BoardPlan:
         compact = "".join(texts)
         if any(kw in compact for kw in ignore_kws):
             return {"kind": "ignore", "name": texts[0], "role": "none"}
+        if lines[0][1] >= .75 and texts[0] in ("蒙多醫生的唱片合約","蒙多的唱片合約"):
+            return {"kind":"contract","name":"蒙多醫生的唱片合約","role":"carry"}
+        if texts[0] == "虛空之門":
+            if lines[0][1] >= .75:
+                return {"kind": "equip", "name": texts[0], "role": "front"}
+            return {"kind": "unknown", "name": texts[0], "role": "none"}
         if (lines[0][1] >= .75 and (texts[0] == "傑作升級道具" or
                 (texts[0] == "作升級道具" and icon is not None and self.upgrade_icon(icon)))):
             return {"kind":"masterwork", "name":"傑作升級道具", "role":"carry"}
@@ -1251,6 +1328,20 @@ class BoardPlan:
 
     def pick_special_target(self, info, board, exclude=()):
         """依道具類型與攻略契合度挑選場上最佳配戴單位。"""
+        if info.get("kind") == "contract":
+            if not any(self.roles.get(p)=="蒙多醫生" for p in board):
+                return None
+            scores = {}
+            for pos in board:
+                name = self.roles.get(pos)
+                if not name or name=="蒙多醫生" or pos in exclude or name in self.recording_artists:
+                    continue
+                rec = self.memory.lookup(pos,True,name)
+                ranged = self.stats.get(name,{}).get("range",0) >= 3
+                damage = sum(g not in FRONTLINE_ITEMS for g in rec.gear)
+                scores[pos] = (ranged or pos[1]>=475,damage,rec.star or 1,
+                               name in self.targets,self.priority(name))
+            return max(scores,key=scores.get,default=None)
         if info.get("kind") == "masterwork":
             craftable = {r[3] for r in self.recipes}
             eligible = {}
@@ -1278,6 +1369,19 @@ class BoardPlan:
             return max(candidates, key=priority, default=None)
         is_equip = info.get("kind") == "equip"
         candidates = [p for p in board if p not in exclude and not (is_equip and self.equipment_full(p))]
+        if info.get("name") == "虛空之門":
+            # A permanent item. Avoid unidentified units and keep backline slots free.
+            eligible = {}
+            for pos in candidates:
+                champ = self.roles.get(pos)
+                if not is_equip or not champ or pos[1] >= 475 or self._is_equip_blacklisted(pos):
+                    continue
+                rec = self.memory.lookup(pos, True, champ)
+                if pos in self.visible_items and not rec.slots:
+                    continue
+                if rec.slots < 3 and not rec.part and "虛空之門" not in rec.gear:
+                    eligible[pos] = ("坦克" in self.labels.get(champ, ""), -rec.slots, rec.star or 1)
+            return max(eligible, key=eligible.get, default=None)
         if not candidates:
             return None
         role = info.get("role", "carry")
@@ -1400,6 +1504,19 @@ class BoardPlan:
                 continue
             current = self.special_item_slots(frame)
             board, bench = roster(frame)
+            if (name=="蒙多醫生的唱片合約" and not record_item and self.contract_count(source)==2
+                    and len(current)==len(slots) and bench and not self.collapsed(bench)
+                    and self.same_tile(target,board)
+                    and all(a==b and (self.contract_count(sig)==1 if a==y else self.same_special_icon(sig,old))
+                            for (a,_,sig),(b,_,old) in zip(current,slots))):
+                if previous is not None and changed and self.same_tile(target,roster(previous)[0]):
+                    prior = self.special_item_slots(previous)
+                    if len(prior)==len(current) and all(a==b and self.same_special_icon(s,t)
+                            for (a,_,s),(b,_,t) in zip(prior,current)):
+                        return True
+                changed = True
+                previous = frame
+                continue
             same = (len(current) == len(slots)
                     and all(a == b and self.same_special_icon(sig, old)
                             for (a, _, sig), (b, _, old) in zip(current, slots))
@@ -1585,7 +1702,7 @@ class BoardPlan:
             board_fillers = [
                 p for p in board
                 if p in self.roles and self.roles[p] not in self.targets
-                and p not in self.itemized
+                and p not in self.itemized and p not in self.visible_items
                 and self.stats.get(self.roles[p], {}).get("slots", 1) == 1
                 and self.stats.get(self.roles[p], {}).get("cost", 9) <= 2
             ]
@@ -1594,7 +1711,8 @@ class BoardPlan:
                 fx, fy = min(board_fillers, key=lambda p: self.priority(self.roles[(p[0], p[1])]))
                 bn, fn = self.known[bx], self.roles[(fx, fy)]
                 pair_key = (bench_slot(bx), round(fx / 40), round(fy / 40))
-                if pair_key not in self.swap_failed and self.priority(bn) > self.priority(fn):
+                if (pair_key not in self.swap_failed and (pair_key,bn,fn) not in self.unchanged_swaps
+                        and self.priority(bn) > self.priority(fn)):
                     return "SWAP", (bx, by + 47), (fx, fy + 48), ((fx, fy), bx, bn, fn)
         if used.count("EQUIP") < 4:
             return self.equip(frame,board,strict=bool(self.observed_stage))
@@ -2153,7 +2271,8 @@ class BoardPlan:
             # Confirm the same pair twice before accepting a recovered reading.
             recovered = locate(current())
             if recovered and all(self.same_tile(a, [b]) for a, b in zip(pair, recovered)):
-                latest = locate(current())
+                final = current()
+                latest = locate(final)
                 if not latest or not all(self.same_tile(a, [b]) for a, b in zip(recovered, latest)):
                     return None, "關閉詳情後兩格未穩定"
         if not latest or not all(self.same_tile(a, [b]) for a, b in zip(pair, latest)):
@@ -2162,9 +2281,18 @@ class BoardPlan:
         self.remember_unit(latest[0], field, field=True)
         if (reserve, field) != (bench_name, board_name):
             # 只校正看見的身分，絕不把新棋名代入這筆交換指令。
+            if not reserve or not field:
+                # A failed preflight also needs a fresh identity. Otherwise
+                # the unknown tile can hide a deployed duplicate indefinitely.
+                self.swap_review=(self.observed_stage,latest[0],slot)
+                self.swap_failed.add((slot,round(board_pos[0]/40),round(board_pos[1]/40)))
             return None, f"棋名不符或未讀到 候補={reserve} 場上={field}"
         if self.missing_gear_evidence(latest[0], field):
             return None, "原格持裝證據中斷"
+        if (visible_item_border(final,latest[0]) and
+                not self.memory.lookup(latest[0],True,field).slots):
+            self.visible_items.add(latest[0])
+            return None,"持裝圖示仍在，不能當作空裝過渡棋"
         return latest, "通過"
 
     def verify_swap_frames(self, plan, frames, inspect_slot, current, *, retry_drag=None, before=None,
@@ -2286,8 +2414,12 @@ class BoardPlan:
                 frames = retry_drag(latest[1], pos)
                 if frames is None:
                     return None
-                continue
+                # False means no second input was attempted. Both original
+                # identities and locations are still known from the first try.
+                if frames is not False:
+                    continue
             self.swap_failed.add((slot, *tile))
+            self.unchanged_swaps[((slot,*tile),bench_name,board_name)] = self.observed_stage
             self._restore_unit(pos, True, deployed)
             self._restore_unit(reserve, False, benched)
             if old_slots is not None:

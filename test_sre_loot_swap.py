@@ -68,6 +68,24 @@ class OrbScaleTests(unittest.TestCase):
         self.assertFalse(self.detector.find(self.frame))
         self.assertFalse(self.detector.sizes)
 
+    def test_two_translucent_white_orbs_survive_a_rejected_full_tile(self):
+        with np.load(Path(__file__).with_name("orb_model.npz")) as archive:
+            white = archive["refs"][2]
+        targets = [(568,228,64),(920,466,72)]
+        for x,y,size in targets:
+            r = size//2
+            patch = cv2.resize(white,(size,size),interpolation=cv2.INTER_AREA)
+            yy,xx = np.ogrid[-r:r,-r:r]
+            patch[xx**2+yy**2 > (.33*size)**2] = (48,105,72)
+            self.frame[y-r:y+r,x-r:x+r] = patch
+        self.detector.w = np.zeros_like(self.detector.w)
+        self.detector.b = -100.
+        points = self.detector.find(self.frame)
+        self.assertEqual(len(points),2)
+        for x,y,size in targets:
+            self.assertTrue(any(abs(1920*u-x)<4 and abs(1057*v-y)<4 and score>=.75
+                                for u,v,score in points))
+
     def test_retry_can_change_axis_and_respects_both_frames(self):
         target = (950/1920, 500/1057, .88)
         first = crossing(self.frame, target)
@@ -259,6 +277,19 @@ class IdentityTests(unittest.TestCase):
         retry.assert_not_called()
         self.assertFalse(self.b.roles or self.b.known)
 
+    def test_cancelled_preflight_recovers_unknown_without_replaying_swap(self):
+        self.b.observed_stage="4-5"
+        pair,_=self.b.confirm_swap_pair(self.plan,1,Mock(side_effect=["納瑟斯",None]),lambda:2)
+        self.assertIsNone(pair)
+        self.assertNotIn(self.dst,self.b.roles)
+        self.assertEqual(self.b.swap_review,("4-5",self.dst,self.slot))
+        read=Mock(return_value="歐拉夫")
+        self.assertTrue(self.b.review_swap_slots(3,"4-5",read,lambda:4,[],1))
+        self.assertEqual(self.b.roles[self.dst],"歐拉夫")
+        self.assertIsNone(self.b.swap_review)
+        self.assertTrue(self.b.swap_failed)
+        read.assert_called_once()
+
     def test_lost_swap_only_refreshes_current_occupants_within_budget(self):
         self.b.swap_review = ("2-6",self.dst,self.slot)
         self.b.known.clear()
@@ -271,6 +302,19 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(self.b.roles[self.dst],"納瑟斯")
         self.assertFalse(self.b.review_swap_slots(1,"2-7",reader,lambda:2,used,2))
         self.assertEqual(reader.call_count,2)
+
+    def test_visible_item_protects_unknown_gear_without_fabricating_an_item(self):
+        frame=np.full((1057,1920,3),140,np.uint8)
+        x,y=self.dst
+        tile=frame[y+10:y+32,x-42:x-16]
+        tile[:,:13]=60
+        tile[:,[0,-1]]=0
+        self.b.observe(frame,"4-6")
+        self.assertIn(self.dst,self.b.visible_items)
+        self.assertFalse(self.b.memory.lookup(self.dst,True,"歐拉夫").gear)
+        tile[:]=140
+        self.b.observe(frame,"4-6")
+        self.assertNotIn(self.dst,self.b.visible_items)
 
     def test_lost_holder_cannot_be_swapped_as_naked_on_reidentification(self):
         self.b.observed_stage = "5-1"
@@ -333,6 +377,15 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(pos,bars[i])
             self.b.remember_unit(pos,None)
         self.assertEqual(self.b.next_inspection(bars,"next"),bars[0])
+
+    def test_item_visible_on_recovered_frame_vetoes_swap(self):
+        self.roster.side_effect = lambda i: ([], []) if i == 2 else ([self.dst], [self.src])
+        with patch("tft_board.visible_item_border",side_effect=lambda image,pos:image==4):
+            pair,why=self.b.confirm_swap_pair(self.plan,1,Mock(side_effect=["納瑟斯","歐拉夫"]),
+                                              iter([2,3,4]).__next__)
+        self.assertIsNone(pair)
+        self.assertIn("持裝",why)
+        self.assertIn(self.dst,self.b.visible_items)
 
     def test_panel_closing_needs_two_recovered_frames(self):
         self.roster.side_effect = lambda i: ([], []) if i == 2 else ([self.dst], [self.src])
@@ -412,6 +465,20 @@ class IdentityTests(unittest.TestCase):
                                                    retry_drag=retry,before=0))
         read.assert_not_called()
         retry.assert_not_called()
+
+    def test_no_time_for_second_drag_keeps_confirmed_pair_for_one_round(self):
+        self.b.observe(0,"4-7")
+        read = Mock(side_effect=["納瑟斯","歐拉夫"])
+        ok = self.b.verify_swap_frames(self.plan,[1,2],read,lambda:5,
+                                       retry_drag=Mock(return_value=False),before=0)
+        self.assertIs(ok,False)
+        self.assertEqual(self.b.known[642],"納瑟斯")
+        self.assertEqual(self.b.roles[self.dst],"歐拉夫")
+        key=((self.slot,*self.tile),"納瑟斯","歐拉夫")
+        self.b.observe(1,"5-1")
+        self.assertIn(key,self.b.unchanged_swaps)
+        self.b.observe(1,"5-2")
+        self.assertNotIn(key,self.b.unchanged_swaps)
 
     def test_only_original_pair_can_retry_once(self):
         retry = Mock(return_value=[3,4])

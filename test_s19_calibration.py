@@ -142,6 +142,27 @@ class Duels(unittest.TestCase):
 
 
 class Events(unittest.TestCase):
+    def test_portal_needs_fielded_holder_and_scales_with_stage(self):
+        from tft_ppo_env import Shared,TFTEnv
+        env=TFTEnv(Shared(),seed=1,combat_v2=True)
+        self.assertTrue(env.acquire_augment("虛空之門"))
+        ctx=replace(env.cat.combat_context,stage=3)
+        before=_team(env.board,-1,env.cat,ctx)
+        from tft_combat_augments import quick_multiplier
+        self.assertEqual(quick_multiplier(env.board,env.cat,ctx),1.)
+        self.assertEqual(len(before),len(env.board))
+        self.assertEqual(len(_team(env.board,-1,env.cat,replace(ctx,summon_hp=900))),len(before))
+        self.assertTrue(env.equip_augment_reward(0,"虛空之門"))
+        self.assertFalse(env.equip_augment_reward(0,"虛空之門"))
+        after=_team(env.board,-1,env.cat,ctx)
+        self.assertEqual(len(after),len(before)+1)
+        self.assertEqual(after[0].s.hp,before[0].s.hp+150)
+        self.assertEqual((after[-1].summon,after[-1].hp,after[-1].s.ad),("虛空之門",1850,90))
+        self.assertEqual(_team(env.board,-1,env.cat,replace(ctx,stage=6))[-1].hp,3250)
+        self.assertGreater(quick_multiplier(env.board,env.cat,replace(ctx,stage=6)),
+                           quick_multiplier(env.board,env.cat,ctx))
+        fight(env.board,env.board,env.cat,4,left_context=ctx,right_context=ctx)
+
     def test_grants_and_equipment_require_an_explicit_holder(self):
         from tft_ppo_env import Shared,TFTEnv
         env=TFTEnv(Shared(),seed=1,combat_v2=True)

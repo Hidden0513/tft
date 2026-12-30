@@ -43,6 +43,25 @@ class LevelTargetTests(unittest.TestCase):
                         self.assertEqual(self.check_frames(self.before, pulse, self.before, pulse,
                                                            stage=stage), "通過")
 
+    def test_level_digits_fast_path_falls_back_only_on_missing_data(self):
+        from types import SimpleNamespace
+        fast = object()
+        engine = SimpleNamespace(digit_reader=fast)
+        changed = self.before.copy()
+        for roi in (self.regions["回合"], self.regions["金幣"]):
+            changed[roi][5:8,5] = 32
+        def verify():
+            return tft.verify_level_target(self.before,"6-2",134,engine,lambda:changed,25)
+        self.match_stage.side_effect = [None,"6-2"]
+        self.read_balance.side_effect = [None,134]
+        self.assertEqual(verify(),"通過")
+        self.assertEqual([call.args[1] for call in self.read_balance.call_args_list],[fast,engine])
+        self.match_stage.side_effect = ["6-3"]
+        self.assertEqual(verify(),"回合已變")
+        self.match_stage.side_effect = ["6-2"]
+        self.read_balance.side_effect = [135]
+        self.assertEqual(verify(),"金幣已變")
+
     def test_small_stroke_requires_ocr(self):
         for label, reader, value, reason in (
             ("回合", self.match_stage, "4-1", "回合已變"),

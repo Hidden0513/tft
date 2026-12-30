@@ -162,6 +162,24 @@ class FormationTests(unittest.TestCase):
             has_open_space=True, stage="2-2", allow_equip=False)
         self.assertEqual(move[:2], ("BENCH",(529,737)))
 
+    def test_verified_empty_slot_completes_active_unlock_without_granting_it(self):
+        from tft_unlocks import UnlockTracker
+        self.addCleanup(setattr,self.engine,"five",self.engine.five)
+        self.addCleanup(setattr,self.bridge,"unlocks",getattr(self.bridge,"unlocks",None))
+        self.engine.enable_five_routes()
+        self.bridge.unlocks=UnlockTracker(self.engine.catalog)
+        b=self.board
+        b.roles={(663,324):"斯溫",(901,327):"納瑟斯",(1263,353):"卡桑帝",(1141,361):"維爾戈",
+                 (966,425):"約瑞科",(1098,542):"馬爾札哈",(564,551):"賽特",(1223,582):"希格斯"}
+        b.known={402:"蒙多醫生",649:"歐拉夫",772:"歐拉夫"}
+        plan=self.bridge.choose_board_plan(
+            b,self.frame,9,[],board_positions=list(b.roles),
+            bench_positions=[(x,690) for x in b.known],has_open_space=True,
+            stage="5-6",hp=57,gold=70,allow_equip=False)
+        self.assertEqual(plan[0],"BENCH")
+        self.assertEqual(b.known[plan[1][0]],"歐拉夫",self.engine.five.summary)
+        self.assertFalse(self.bridge.unlocks.allowed("凱爾"))
+
     def test_deploy_does_not_depend_on_stale_board_population_prompt(self):
         """An offline planner without a live HUD can rely on its supplied roster."""
         a, b = self.names(1)[:2]
@@ -261,6 +279,21 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(self.board.pressure_inspection(bars,"4-1",[],failed={1}),bars[2])
         self.assertIsNone(self.board.pressure_inspection(bars,"4-1",["FULL_INSPECT"]*2))
         self.assertIsNone(self.board.pressure_inspection(bars,"4-1",["SELL_MISS"]*2))
+
+    def test_short_clock_can_buy_but_cannot_refresh_away_a_merge(self):
+        from tft_unit_memory import Evidence
+        name = "卡桑帝"
+        self.board.roles = {(607,441):name}
+        self.board.known = {408:name}
+        self.board.memory.put((607,441),True,Evidence(name,1,"badge"))
+        self.board.memory.put((408,690),False,Evidence(name,1,"badge"))
+        result = self.bridge.decide_economy(
+            self.board,None,[name,None,None,None,None],23,10,[],stage="6-1",hp=43,
+            board_positions=list(self.board.roles),bench_positions=[(408,690)],
+            board_full_ui=True,allow_reroll=False)
+        self.assertIn("刷新=倒數不足以刷後買入",self.bridge.economy_trace)
+        self.assertIn("卡桑帝=合星",self.bridge.economy_trace)
+        self.assertEqual(result.act_code,"SHOP_1",self.bridge.economy_trace)
 
     def test_overflow_blocks_xp_before_scoring_and_recovers(self):
         self.board.roles = {(607+i*115,441):n for i,n in enumerate(self.names(1)[:6])}

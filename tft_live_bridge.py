@@ -837,14 +837,21 @@ class LiveCommanderBridge:
                             if self.think_engine.five:
                                 deploy_power[ak] += self.think_engine.five.strong.get(state.bench[idx].name,0.)
                                 deploy_power[ak] += self.think_engine.five.bonus.get(state.bench[idx].name,0.)
+                    # When filling a real gap, prefer a distinct final unlock
+                    # helper over another already represented champion.
+                    coach = self.think_engine.five
+                    finishers = [ak for ak,(_,_,name,_) in valid_dep_slots.items()
+                                 if search and coach and name in coach.unlock_finishers]
                     best_a = max(
-                        valid_dep_slots.keys(),
+                        finishers or valid_dep_slots.keys(),
                         key=lambda ak: (
                             deploy_power.get(ak, 0.),
                             bench_vals[valid_dep_slots[ak][3]].score + 0.45 * max(-3.0, float(lp_dep[ak]))
                         ),
                     )
                     bx, by, name, _ = valid_dep_slots[best_a]
+                    if finishers:
+                        print(f"[解鎖補位] {stage} 候選={name}{coach.unlock_trace} 等待實際上場覆核")
                     place_dest = self._compute_place_dest(
                         board_plan, name, safe_level, board, front, back, front_dest
                     )
@@ -903,7 +910,8 @@ class LiveCommanderBridge:
                             continue
                         if search and getattr(board_plan,"gear_caution",None) and board_plan.missing_gear_evidence((fx,fy),fn):
                             continue
-                        equipped=(fx,fy) in board_plan.itemized or fu.items>0
+                        equipped=((fx,fy) in board_plan.itemized or fu.items>0
+                                  or (fx,fy) in getattr(board_plan,"visible_items",()))
                         if equipped and not (search and self.think_engine.five and self.think_engine.five.learning
                                 and fu.items==1 and fu.item_names and fu.verified_completed_slots==1
                                 and fu.verified_live_star and bu.verified_live_star and fu.star==1 and bu.star>=2
@@ -951,7 +959,8 @@ class LiveCommanderBridge:
                         elif net_gain < MIN_SWAP_HYSTERESIS:
                             continue
                         pair_key = (_bench_slot_index(bx), round(fx / 40), round(fy / 40))
-                        if pair_key in board_plan.swap_failed:
+                        if (pair_key in board_plan.swap_failed
+                                or (pair_key,bn,fn) in getattr(board_plan,"unchanged_swaps",{})):
                             continue
                         act_idx = A_SWAP + bi * MAX_BOARD + fj
                         sw_mask[act_idx] = True
@@ -1207,7 +1216,8 @@ class LiveCommanderBridge:
     def _with_equipment(self, state, plan):
         ctx = getattr(getattr(self,"catalog",None),"combat_context",None)
         if ctx:
-            self.catalog.combat_context = replace(ctx, level=state.level,
+            major = (state.stage or "").split("-")[0]
+            self.catalog.combat_context = replace(ctx, level=state.level,stage=int(major) if major.isdigit() else None,
                                                   hp=state.hp if state.hp is not None else ctx.hp)
         slots = getattr(plan,"equipment_slots",{})
         if not self.think_engine.five or not slots:
@@ -1276,6 +1286,7 @@ class LiveCommanderBridge:
         shop_hits: Optional[Sequence[float]] = None,
         blocked_orb: bool = False,
         allow_sell: bool = True,
+        allow_reroll: bool = True,
         in_prep: bool = True,
         board_full_ui: Optional[bool] = None,
     ) -> LiveDecision:
@@ -1302,8 +1313,11 @@ class LiveCommanderBridge:
             core_names=core_names,
             catalog=self.catalog,
         )
-        if in_prep:
-            self.observe_unlocks(state, shop_names, level, getattr(board_plan, "equipment_slots", None))
+        # Shop OCR is refreshed during combat too. Pass no level for those
+        # frames so survivors cannot change board progress or the prep snapshot.
+        if in_prep or stage:
+            self.observe_unlocks(state, shop_names, level if in_prep else None,
+                                 getattr(board_plan, "equipment_slots", None) if in_prep else None)
         live_xp = int(getattr(self, "live_xp", 0))
         if live_xp > 0 and state.xp == 0:
             state = replace(state, xp=live_xp)
@@ -1446,7 +1460,7 @@ class LiveCommanderBridge:
             if level_ok and gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
                 m[A_LEVEL] = True
             overflow = search and level is not None and occupied > level
-            if (not overflow and gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND)
+            if (allow_reroll and not overflow and gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND)
                     and (not search or total_buys < buy_limit)):
                 m[A_REROLL] = True
 
@@ -1470,6 +1484,7 @@ class LiveCommanderBridge:
                          "未允許賣出" if not allow_sell else "本輪賣出上限" if sells_done >= sell_limit
                          else "重認失敗上限" if sell_misses >= 2 else "開放")
             roll_gate = ("開放" if m[A_REROLL] else "上場數超過等級" if overflow else "晶球騰位" if blocked_orb and bench_full and sell_meta
+                         else "倒數不足以刷後買入" if not allow_reroll
                          else "金幣不足" if gold < 2 else "本輪買滿" if total_buys >= buy_limit else "本輪刷新上限")
             details = []
             for label, group in (("場",state.board),("備",state.bench)):
@@ -1635,7 +1650,7 @@ class LiveCommanderBridge:
 
             if gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
                 m[A_LEVEL] = True
-            if gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND):
+            if allow_reroll and gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND):
                 m[A_REROLL] = True
 
             if blocked_orb and bench_full and can_sell and sell_meta:

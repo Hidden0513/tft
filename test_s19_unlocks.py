@@ -204,6 +204,21 @@ class TestS19Unlocks(unittest.TestCase):
         self.assertFalse(self.t.opened)
         self.assertNotIn("Ashe", self.t.summary()["unknown"])
 
+    def test_repeated_combat_shop_never_credits_surviving_champions(self):
+        from tft_live_bridge import LiveCommanderBridge
+        bridge = SimpleNamespace(unlocks=self.t)
+        state = SimpleNamespace(board=self.row("Olaf Yorick Viego Ziggs"),stage="4-6")
+        self.t.prep=("4-6",7,85)
+        for i in range(2):
+            LiveCommanderBridge.observe_unlocks(bridge,state,[None,None,None,None,"派克"],None)
+            self.assertEqual("Pyke" in self.t.observed,i==1)
+        self.assertEqual(self.t.prep,("4-6",7,85))
+        self.assertFalse(self.t.opened)
+        self.assertNotIn("Kayle",self.t.progress)
+        state.hp=85
+        LiveCommanderBridge.observe_unlocks(bridge,state,[],7)
+        self.assertIn("Kayle",self.t.opened)
+
     def test_contradictory_samples_rejected(self):
         with self.assertRaises(ValueError):
             fit([((1, 2, 0), True), ((2, 3, 0), False)])

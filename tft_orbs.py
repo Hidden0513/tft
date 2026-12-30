@@ -103,10 +103,46 @@ def crossing(frame, ball, *, accept=None, scene=None):
     return next((pair for _, pair in sorted(routes) if accept is None or accept(pair)), ())
 
 
+class WhiteGlyphs:
+    """Score the question mark inside the translucent white orb, excluding its glow."""
+    def __init__(self, ref):
+        self.templates = []
+        for size in (32,36,40):
+            image = cv2.resize(ref,(size,size),interpolation=cv2.INTER_AREA)
+            y,x = np.indices((size,size)) + .5 - size/2
+            mask = x*x+y*y < (.32*size)**2
+            inset = size//4
+            glyph = cv2.cvtColor(image,cv2.COLOR_BGR2GRAY)
+            self.templates.append((glyph[inset:-inset,inset:-inset], image[mask], mask))
+
+    def find(self, frame):
+        half = cv2.resize(frame,(960,528),interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(half[40:360,200:760],cv2.COLOR_BGR2GRAY)
+        for glyph, ref, mask in self.templates:
+            corr = cv2.matchTemplate(gray,glyph,cv2.TM_CCOEFF_NORMED)
+            if cv2.minMaxLoc(corr)[1] < .64:
+                continue
+            candidates = (corr >= .64) & (corr == cv2.dilate(corr,np.ones((9,9),np.uint8)))
+            r = len(mask)//2
+            for y,x in zip(*np.where(candidates)):
+                cx,cy = int(x)+200+len(glyph)//2,int(y)+40+len(glyph)//2
+                if not (218 <= cx <= 742 and 56 <= cy <= 342):
+                    continue
+                patch = half[cy-r:cy+r,cx-r:cx+r][mask]
+                if np.mean(patch.max(1)-patch.min(1)) > 46:
+                    continue
+                score = float(cv2.matchTemplate(patch,ref,cv2.TM_CCOEFF_NORMED)[0,0])
+                if score >= .75:
+                    yield cx/960,cy/528,score,r*4
+
+
 class OrbDetector:
     def __init__(self):
         data = np.load(ROOT / "orb_model.npz")
         self.w, self.b = data["weight"], data["bias"]
+        # The third reference is the white orb. Its translucent rim takes on
+        # the arena colour and often fails the full-tile classifier.
+        self.white = WhiteGlyphs(data["refs"][2])
         self.templates = [cv2.resize(im, (size, size), interpolation=cv2.INTER_AREA)
                           for im in data["refs"] for size in (18, 20, 22)]
         # HSV value and saturation preserve the glyph across hue shifts.
@@ -168,19 +204,21 @@ class OrbDetector:
                     sat_match = cv2.matchTemplate(saturation, tpl[:, :, 0], cv2.TM_CCOEFF_NORMED)[0,0]
                     shape_match = m[y,x] >= .76 and sat_match >= .55
                     results.append((float(m[y,x]), cx/480, cy/264, patch, shape_match))
-        if not results:
-            return []
-        scores = features([r[3] for r in results]) @ self.w + self.b
-        keep = []
-        for i in sorted(range(len(scores)), key=lambda i: -results[i][0]):
+        scores = features([r[3] for r in results]) @ self.w + self.b if results else ()
+        accepted_hits = list(self.white.find(frame))
+        for i,score in enumerate(scores):
             corr, x, y, patch, shape_match = results[i]
-            accepted = scores[i] > (4.5 if corr<=.49 else 1.73)
-            if (accepted or shape_match) and not any(abs(x-u)<.03 and abs(y-v)<.05 for u,v,_ in keep):
+            accepted = score > (4.5 if corr<=.49 else 1.73)
+            if accepted or shape_match:
                 if accepted and y > .59:
                     corr = self.visible_cap(patch, corr)
+                accepted_hits.append((x,y,corr,len(patch)*4))
+        keep = []
+        for x,y,corr,size in sorted(accepted_hits,key=lambda hit: -hit[2]):
+            if not any(abs(x-u)<.03 and abs(y-v)<.05 for u,v,_ in keep):
                 point = float(x), float(y), corr
                 keep.append(point)
-                self.sizes[point] = len(patch) * 4
+                self.sizes[point] = size
         return keep
 
 

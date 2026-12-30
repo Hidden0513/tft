@@ -104,6 +104,9 @@ class UnlockTracker:
         self.seen = set()
         self.streak = 0
         self.last_shop = set()
+        self.hud_totals = {}
+        self.hud_field = {}
+        self.combat_balance = None
         self.conflict = False
         self.prep = None
         self.hp_estimate = False
@@ -166,6 +169,10 @@ class UnlockTracker:
             put(k, sum(bool(t & ts) for t in traits.values()))
         put("Smeech", sum(counts[t] >= n for t, n in self.bps.items()))
         if partial:
+            from tft_unlock_events import VEST_ROLES
+            if any(c.key in VEST_ROLES and u.gear_source=="component"
+                   and u.component=="鎖子甲" for u,c in rows):
+                vest_on_caster_or_marksman=True
             self.lower_bounds.update(UNIQUE)
             self.lower_bounds.add("Smeech")
             equipment = dict(equipment or {})
@@ -213,6 +220,16 @@ class UnlockTracker:
         if vest_on_caster_or_marksman is not None:
             put("Alistar", int(vest_on_caster_or_marksman))
         return self._resolve()
+
+    def observe_balance(self,stage,level,gold):
+        """Only a repeated qualifying combat balance can release the Pyke reserve."""
+        current=(stage,level,gold)
+        previous,self.combat_balance=self.combat_balance,current
+        if (current!=previous or not stage or stage.endswith("-4") or "Pyke" in self.opened
+                or type(level) is not int or not SPEC["Pyke"][0]<=level<=10
+                or type(gold) is not int or not SPEC["Pyke"][1]<=gold<=200):
+            return set()
+        return self.event(("balance",stage),level,gold=gold)
 
     def stage_transition(self, previous, current, hp):
         """Live only. Never borrow the next round's level for a combat.
@@ -272,9 +289,37 @@ class UnlockTracker:
                 self._record(key, level, self.totals[metric])
         return self._resolve()
 
+    def confirm_objectives(self,level,first,second,stage=None):
+        """The HUD shows absolute match totals. Never sum overlapping observations."""
+        from tft_unlock_hud import goal,GOALS,FIELD_GOALS
+        confirmed = {}
+        if type(level) is not int or not 1<=level<=10:
+            return confirmed
+        for metric,value in first.items():
+            if (metric not in GOALS or type(value) is not int or type(second.get(metric)) is not int
+                    or value!=second[metric]
+                    or not 0<=value<=goal(metric) or value<self.totals.get(metric,0)):
+                continue
+            confirmed[metric]=value
+            if metric in FIELD_GOALS:
+                # Snapshot only. A full bar in a locked tooltip is not proof
+                # that a level requirement or end-of-round check succeeded.
+                self.hud_field[metric]=(stage,level,value)
+                continue
+            self.totals[metric]=self.hud_totals[metric]=value
+            if metric=="malz_damage":
+                self._record("BaronNashor",level,self.totals["members"],value)
+            else:
+                self._record(COUNTERS[metric],level,value)
+        if confirmed:
+            self._resolve()
+        return confirmed
+
     def summary(self):
         return {"predicted": sorted(self.opened), "shop_seen_twice": sorted(self.observed),
-                "progress": dict(self.progress), "unknown": sorted(set(SPEC)-self.progress.keys()-self.observed),
+                "progress": dict(self.progress), "hud_totals":dict(self.hud_totals),
+                "hud_field":dict(self.hud_field),
+                "unknown": sorted(set(SPEC)-self.progress.keys()-self.observed),
                 "lower_bounds": sorted(self.lower_bounds), "rakan_streak": self.streak,
                 "rakan_hp_estimate": self.hp_estimate, "akali_ambiguous": self.conflict}
 

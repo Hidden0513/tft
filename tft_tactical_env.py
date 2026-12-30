@@ -263,6 +263,11 @@ class TacticalEnv(TFTEnv):
                         v=replace(u,component=None,item_names=(*u.item_names,item))
                         self.board=self.board[:i]+(v,)+self.board[i+1:]
                         self.stats["crafts"]+=1
+        if "虛空之門" in self.augment_inventory:
+            front = [i for i,u in enumerate(self.board) if u.items < 3 and not u.component
+                     and self.cat.get(u.name).attack_range < 3 and "虛空之門" not in u.item_names]
+            if front and self.equip_augment_reward(min(front,key=lambda i:self.board[i].items),"虛空之門"):
+                self.stats["reequips"] += 1
         while self.augment_inventory:
             plan = gear_plan(self.board,self.augment_inventory,self.cat,
                              coach if self.use_gear_impact else None)

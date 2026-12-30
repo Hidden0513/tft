@@ -6,6 +6,7 @@ import json
 import math
 import multiprocessing
 import random
+import os
 import re
 import sys
 import threading
@@ -761,6 +762,29 @@ class ShopTurns:
         self.replanned = False
         self.after_level = False
         self.after_purchase = False
+        self.late_checked = False
+        self.xp_reviews = 0
+
+    @staticmethod
+    def review_balance(stage, gold):
+        return bool(stage and ((stage[:1] == "4" and (gold or 0) >= 85)
+                              or (stage[:1] in "56789" and (gold or 0) >= 60)))
+
+    def late_review(self, stage, last_gold, *, eligible, level=None):
+        """Prior balance schedules one fresh HUD read. It never authorizes spending."""
+        finishing = stage and stage[:1] in "56789" and (level or 0)>=9 and (last_gold or 0)>=7
+        if not eligible or self.late_checked or self.checked or not (finishing or self.review_balance(stage,last_gold)):
+            return False
+        self.late_checked = self.pending = True
+        return True
+
+    def continue_xp(self, stage, planned, paid):
+        """After a verified chunk reprice the board, never queue the remaining keys."""
+        if not stage or stage[:1] not in "456789" or not 0 < paid < planned or self.xp_reviews >= 3:
+            return False
+        self.xp_reviews += 1
+        self.pending = True
+        return True
 
     def check_deploy(self, used, visible_gap, eligible):
         """One fresh board review before shopping, never consume a pending orb retry."""
@@ -1898,6 +1922,27 @@ def _shop_label_strokes(a, b, boxes):
     return True
 
 
+def same_glowing_shop_title(first,second):
+    """Exclude the rim of a merge highlight only if the entire text line agrees."""
+    h,w=first.shape[:2]
+    if h<36 or first.shape!=second.shape:
+        return False
+    a,b=(cv2.cvtColor(im,cv2.COLOR_BGR2GRAY) for im in (first,second))
+    bright=cv2.max(a,b)
+    border=np.vstack((bright[:round(.16*h)],bright[round(.75*h):]))
+    if (border>=160).mean()<.025 and (bright[:,:round(.05*w)]>=160).mean()<.06:
+        return False
+    # Include the blank space at the right to catch a longer replacement.
+    center=np.s_[round(.22*h):round(.69*h),round(.055*w):]
+    x,y=a[center],b[center]
+    strokes=cv2.max(x,y)>=195
+    if not .015<strokes.mean()<.50:
+        return False
+    delta=cv2.absdiff(x,y)
+    return bool(delta[strokes].max()<=12 and delta.max()<=46 and
+                cv2.matchTemplate(x,y,cv2.TM_CCOEFF_NORMED)[0,0]>=.97)
+
+
 def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expires):
     """只驗指揮官指定的格子。短暫遮擋可補看一次，不重送、不改買其他格。"""
     if not stage:
@@ -1988,7 +2033,7 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
             if balance != gold:
                 return "金幣已變"
         title_rows = None
-        if not similar(before, current, title):
+        if not similar(before, current, title) and not same_glowing_shop_title(before[title],current[title]):
             sc = _ocr_scale(w)
             tile = cv2.resize(current[title], None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
             title_rows = read_ocr(engine, tile)
@@ -2055,7 +2100,9 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
                    if not hud_stable(current, final, roi) and not text_stable(label, roi)]
         if not similar(before, final, portrait):
             changed.append("卡圖")
-        if not similar(current, final, title) and not text_stable("牌名", title):
+        if (not similar(current, final, title) and not text_stable("牌名", title)
+                and not (same_glowing_shop_title(current[title],final[title])
+                         and same_glowing_shop_title(before[title],final[title]))):
             changed.append("牌名")
         if not changed:
             return "通過"
@@ -2244,6 +2291,7 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
     coins = np.s_[int(.812*h):int(.851*h), int(.493*w):int(.519*w)]
     button = np.s_[int(.805*h):int(.935*h), int(.145*w):int(.25*w)]
     regions = (("回合", round_roi), ("金幣", coins), ("經驗按鈕", button))
+    digits = _hud_reader(engine, "digit_reader")
 
     def unchanged(a, b, roi, *, allow_background=False):
         x, y = a[roi], b[roi]
@@ -2279,7 +2327,9 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
             return "視窗或控制狀態已變"
         anchors = {}
         if not unchanged(verified, current, round_roi):
-            observed = match_stage(current, engine)
+            observed = match_stage(current, digits)
+            if not observed and digits is not engine:
+                observed = match_stage(current, engine)
             if not observed:
                 anchors["回合"] = level_text_box(current, round_roi, stage, engine, native=True)
                 if anchors["回合"] is None:
@@ -2288,7 +2338,9 @@ def verify_level_target(before, stage, gold, engine, capture, expires):
             elif observed != stage:
                 return "回合已變"
         if not unchanged(verified, current, coins):
-            balance = read_balance(current, engine)
+            balance = read_balance(current, digits)
+            if balance is None and digits is not engine:
+                balance = read_balance(current, engine)
             if balance is None:
                 reason = "金幣未讀到"
                 continue
@@ -3443,6 +3495,7 @@ class AugmentReader:
         engine.balance_reader = lambda tile: engine(tile, short_side=192, field="金幣", backend="cpu")
         # 兩個商店按鈕保留原尺寸、字串與門檻，和數字共用常駐雙執行緒 CPU 模型。
         engine.shop_reader = lambda tile: engine(tile, field="商店按鈕", backend="cpu")
+        engine.unit_title_reader = lambda tile: engine(tile,short_side=112,field="棋名條",backend="cpu")
         def shop_title(slot, tile):
             # 只給 HUD 初讀去重。送出前、買入結果、卡圖與金幣仍獨立核對。
             now = time.monotonic()
@@ -4087,6 +4140,8 @@ def main():
         from tft_board import canonical, correct_teams, BoardPlan, get_level, read_level_xp, roster, preparation, has_space, find_anvil, anvil_choice, bench_slot
         from tft_board import bench_anvils, anvil_highlight
         from tft_orbs import OrbDetector, crossing, crossing_scene, coins
+        from tft_unlock_hud import LiveObjectives, read_portrait
+        objectives = LiveObjectives()
         board_plan = BoardPlan(args.play_match)
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
         orb_tries = {}
@@ -4371,6 +4426,7 @@ def main():
                             last_pn = None
                             used.clear()
                             board_plan = BoardPlan(hwnd)
+                            objectives = LiveObjectives()
                             prior_bench = pending_carousel = None
                             orb_ignore.clear()
                             orb_stuck.clear()
@@ -4994,6 +5050,12 @@ def main():
                         check_deploy = shop_turns.check_deploy(
                             used, has_space(frame), home and shop_open and board and bench and not transferring
                             and stage != resumed_stage and not orb_space.retry and not orb_space.blocked)
+                        if shop_turns.late_review(stage, gold, level=getattr(live_bridge,"last_level",None), eligible=(
+                                live_bridge is not None and live_bridge.think_engine.power_search
+                                and not check_deploy and not transferring and stage != resumed_stage
+                                and home and shop_open and board and bench and not has_space(frame)
+                                and not board_plan.pending_pair and not orb_space.retry and not orb_space.blocked)):
+                            print(f"[後期經濟] {stage} 上次餘額={gold} 先重讀商店、等級與餘額")
                         shop_turn = not check_deploy and shop_turns.take(
                             shop_open=shop_open,
                             home=home, board=board, bench=bench, transferring=transferring,
@@ -5370,10 +5432,10 @@ def main():
                                             check = verified_board_frame()
                                             if check is None:
                                                 return
-                                            if (time.monotonic() - loop_started >= 8
+                                            if (time.monotonic() - loop_started >= 12
                                                     or board_time_short(plan, short_countdown(check, stage), pair_checked=True)):
                                                 print(f"[交換覆核] {stage} 本輪耗時或倒數不足，取消追加拖動")
-                                                return
+                                                return False
                                             field_now, bench_now = roster(check)
                                             src = board_plan.same_tile(bench_bar, bench_now)
                                             dst = board_plan.same_tile(field_bar, field_now)
@@ -5395,6 +5457,8 @@ def main():
                                             continue
                                         if ok and live_bridge is not None:
                                             live_bridge.record_swap(key[2], key[3], stage)
+                                        print(f"[交換耗時] {stage} 拖曳={dropped_at-drag_start:.2f}s "
+                                              f"雙向覆核={time.monotonic()-dropped_at:.2f}s 原配對={key} 結果={ok}")
                                     elif code == "POSITION":
                                         def retry_position(bar):
                                             if not safe():
@@ -5483,8 +5547,9 @@ def main():
                                                 print(f"[鐵砧] {stage} 裝備欄左鍵開啟 {sinfo['name']} y={sy}")
                                                 special_acted = True
                                                 break
-                                        if sinfo["kind"] not in ("equip", "boost", "chest", "masterwork"):
+                                        if sinfo["kind"] not in ("equip", "boost", "chest", "masterwork", "contract"):
                                             continue
+                                        contract = sinfo["kind"] == "contract"
                                         chest = sinfo["kind"] == "chest"
                                         upgrade = sinfo["kind"] == "masterwork"
                                         tried_targets = {t for (fy, t) in board_plan.special_failed if fy == sy}
@@ -5500,6 +5565,15 @@ def main():
                                                 print(f"[裝備寶箱] {stage} 沒有已認名且可裝備的目標，保留原格 y={sy}")
                                             continue
                                         tx, ty = target_u
+                                        if contract:
+                                            holder = board_plan.roles[target_u]
+                                            if remaining is not None and remaining <= 5:
+                                                continue
+                                            if inspect_slot(tx,ty+48,field=True,verify_only=True) != holder:
+                                                board_plan.special_failed.add((sy,target_u))
+                                                print(f"[唱片合約] {stage} {holder} 身分未確認，取消使用")
+                                                special_acted = True
+                                                break
                                         if upgrade:
                                             if "MASTERWORK" in used or (remaining is not None and remaining <= 8):
                                                 continue
@@ -5539,6 +5613,12 @@ def main():
                                         elif not ok_sp:
                                             # 來源可能已消耗。未確認前不能把同圖示立刻再拖一次。
                                             board_plan.emblem_unconfirmed.append(ssig.copy())
+                                        if contract:
+                                            if ok_sp is True:
+                                                board_plan.recording_artists[holder] = target_u
+                                            print(f"[唱片合約] {stage} 目標={holder} 原格消耗確認={ok_sp} 不占裝備格")
+                                            special_acted = True
+                                            break
                                         if chest:
                                             if ok_sp is True:
                                                 board_plan.reserve_chest_slot(target_u)
@@ -6125,6 +6205,8 @@ def main():
                             if (live_bridge.think_mode and live_bridge.think_engine.power_search
                                     and allow_sell and (seconds is None or seconds > 5)
                                     and not board_plan.recovery and not has_open_now
+                                    and not (not blocked_orb and shop_turns.review_balance(stage,gold)
+                                             and (cur_lv or 0) >= 7 and not shop_turns.checked)
                                     and "SELL_UNCONFIRMED" not in used
                                     and used.count("SELL") < 2 and burst_idx + 1 < MAX_ECON_BURST
                                     and buy_guard() and time.monotonic() + 1.5 < buy_deadline):
@@ -6148,6 +6230,9 @@ def main():
                                 stage=stage, hp=hp, streak=streak,
                                 core_names=_core_kws, shop_hits=last_shop_hits,
                                 blocked_orb=blocked_orb, allow_sell=allow_sell,
+                                # Reroll confirmation and the next shop read took
+                                # 8-9s at 6-1. Leave time to buy a hit before combat.
+                                allow_reroll=seconds is None or seconds > 9,
                                 in_prep=in_prep_now,
                                 board_full_ui=(not has_open_now),
                             )
@@ -6162,6 +6247,44 @@ def main():
                                   f"晶球受阻={blocked_orb} 畫面已過={time.monotonic()-last_hud:.2f}s "
                                   f"{live_bridge.economy_trace} 決策={live_decision.act_code} 說明={live_decision.summary}")
                             if not in_prep_now:
+                                # No clicks or team planner edits. Sample at most
+                                # two trait descriptions per combat, never in prep.
+                                tracker = getattr(live_bridge,"unlocks",None)
+                                if (tracker and not cur_bench and cur_board and not preparation(canon_now)
+                                        and tracker.observe_balance(stage,cur_lv,gold)):
+                                    print(f"[解鎖追蹤] {stage} 戰鬥金幣複讀={gold} 推定派克門檻達成，等待商店")
+                                if (tracker and playing and not cur_bench and cur_board and stage
+                                        and not stage.endswith("-4") and not stage.startswith("1-")
+                                        and (objectives.round!=stage or objectives.reads<2)
+                                        and not preparation(canon_now) and safe() and buy_guard()):
+                                    try:
+                                        reader = augment_reader.match_engine(stage,args.device,safe,
+                                                     min(stop_at,last_hud+12,time.monotonic()+5.))
+                                        choice = objectives.select(stage,canon_now,
+                                            lambda tile:reader(tile,short_side=260,field="解鎖羈絆"),tracker)
+                                        if not choice or not safe():
+                                            break
+                                        label,cy = choice
+                                        tiles=objectives.inspect(label,cy,current,
+                                            lambda x,y:user32.SetCursorPos(*screen(x,y)),safe,preparation)
+                                        verify_id=os.environ.get("VERIFY_ID","")
+                                        if not tiles:
+                                            print(f"[解鎖數值] {stage} {label} 未定位上鎖詳情，保留前次進度")
+                                        for n,(left,right) in enumerate(tiles):
+                                            if not safe():
+                                                break
+                                            if re.fullmatch(r"[0-9]{8}-[0-9]{6}",verify_id):
+                                                for idx,tile in enumerate((left,right)):
+                                                    cv2.imwrite(str(BASE_DIR/"reports"/verify_id/
+                                                        f"{stage}-trait-{objectives.reads}-{n}-{idx}.png"),tile)
+                                            def portrait_ocr(tile):
+                                                return reader(tile,short_side=384,field="解鎖詳情")
+                                            a,lines=read_portrait(left,portrait_ocr,label)
+                                            b=read_portrait(right,portrait_ocr,label)[0] if a else {}
+                                            confirmed=tracker.confirm_objectives(cur_lv or live_bridge.last_level,a,b,stage) if safe() else {}
+                                            print(f"[解鎖數值] {stage} {label} 兩幀進度={confirmed or '未知'} 提示={lines}")
+                                    except MatchFrameExpired:
+                                        print(f"[解鎖數值] {stage} 提示讀取逾時，保留前次進度")
                                 break
                             if seconds is not None and seconds <= 3 and live_decision.act_code != "WAIT":
                                 burst_consumed = True
@@ -6239,6 +6362,11 @@ def main():
                                     if blocked_orb:
                                         orb_space.released(shop_turns)
                                         print(f"[晶球騰位] {stage} 已確認空位，停止商店連發，下一幀先覆核原球")
+                                        break
+                                    if (live_bridge.think_engine.power_search and not board_plan.recovery
+                                            and shop_turns.review_balance(stage,gold)):
+                                        shop_turns.pending = True
+                                        print(f"[後期經濟] {stage} 賣出已確認，下一幀重算可買棋與升等")
                                         break
                                     continue
                                 else:
@@ -6321,6 +6449,10 @@ def main():
                                     shop_turns.after_level = True
                                     print(f"[戰力推演] {stage} 升等經驗已確認，先重讀上場空位與候補")
                                     break
+                                if (live_bridge.think_engine.power_search and not blocked_orb
+                                        and shop_turns.continue_xp(stage, min(want_f,planned_f), spent_f)):
+                                    print(f"[後期經濟] {stage} 經驗已確認 {spent_f} 次，餘額={gold} 下一幀重算升等、刷新與合星")
+                                    break
                                 continue
                             print(f"[指揮官][連發#{burst_idx + 1}] {stage} {live_decision.summary}")
                             emit_flylock(b_code, b_label, live_decision.neural_24, hp, gold, controlling=True)
@@ -6339,6 +6471,10 @@ def main():
                             if b_code == "D_REROLL":
                                 if not confirm_reroll(recent_b):
                                     break
+                                if live_bridge.think_engine.power_search and not blocked_orb:
+                                    shop_turns.pending = True
+                                    print(f"[後期經濟] {stage} 刷新已確認，下一幀先檢查新商店能否合星")
+                                    break
                                 continue
                             if burst_buy_checked:
                                 if not confirm_purchase_result(cur_raw, b_code, .16):
@@ -6347,7 +6483,11 @@ def main():
                                     break
                                 if live_bridge.think_engine.power_search and (
                                         has_open_now or getattr(live_decision,"review_board",False)):
-                                    shop_turns.after_purchase = True
+                                    if (not has_open_now and not blocked_orb and not board_plan.pending_pair
+                                            and shop_turns.review_balance(stage,gold)):
+                                        shop_turns.pending = True
+                                    else:
+                                        shop_turns.after_purchase = True
                                     print(f"[戰力推演] {stage} 買入已確認，重讀人口、合星與換人機會")
                                     break
                                 continue
