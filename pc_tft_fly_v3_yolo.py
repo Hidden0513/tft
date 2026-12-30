@@ -552,8 +552,9 @@ def economy_preparation(plan, level, board, bench, blue_gap):
     return bool(bench or blue_gap or (not plan.capacity and level and len(board) == level))
 
 
-def burst_expired(index, elapsed):
-    return index > 0 and elapsed >= 7.
+def burst_expired(index, elapsed, total=0.):
+    # HUD refresh resets the action clock, never the cost of the whole loop.
+    return index > 0 and (elapsed >= 7. or total >= 8.)
 
 
 # 6 x 9 monochrome clock glyphs from the calibrated 1920x1057 HUD.
@@ -908,14 +909,8 @@ def observed_bench_slots(bars):
 
 
 def bench_anvil_slots(frame, bars):
-    from tft_board import bench_slot, steel_anvils
-    if not bars or len(bars) >= 9 or observed_bench_slots(bars) is None:
-        return set()
-    slots = {bench_slot(x) for x,_ in steel_anvils(frame, bars)}
-    gold = gold_anvil(frame, bars)
-    if gold:
-        slots.add(bench_slot(gold[0]))
-    return slots
+    from tft_board import bench_anvils
+    return set(bench_anvils(frame, bars))
 
 
 def confirm_bench_sale(plan, before_bars, x, current, safe, used, *, sent):
@@ -966,22 +961,8 @@ def bench_tooltip(frame):
 
 
 def gold_anvil(frame, bench):
-    """金邊鐵砧沒有英雄血條。要求兩側金框、銀面、金扣和紫色底座同時存在。"""
-    slots = observed_bench_slots(bench)
-    if frame.shape[:2] != (1057, 1920) or slots is None:
-        return None
-    for slot in sorted(set(range(9)) - slots):
-        cx = 408 + 121*slot
-        tile = frame[675:795, cx-49:cx+49]
-        hsv = cv2.cvtColor(tile, cv2.COLOR_BGR2HSV)
-        gold = cv2.inRange(hsv, (9,105,165), (28,220,255)) > 0
-        if min(gold[25:53,18:32].mean(), gold[25:53,64:79].mean(),
-               gold[66:84,30:54].mean()) < .36:
-            continue
-        silver = cv2.inRange(hsv[24:56,33:58], (0,0,167), (179,62,255))
-        base = cv2.inRange(hsv[67:116,50:78], (125,34,65), (178,205,200))
-        if (silver > 0).mean() >= .65 and (base > 0).mean() >= .32:
-            return cx, 738
+    from tft_board import bench_anvils
+    return next((pos for pos,style in bench_anvils(frame, bench).values() if style == "金邊"), None)
 
 
 def draft_item(frame, heading, refs):
@@ -1127,6 +1108,8 @@ class OrbSpace:
     def __init__(self, stage):
         self.threshold = 0.0 if stage.startswith("1-") or stage.endswith("-7") else .62
         self.blocked = self.retry = None
+        self.retry_slots = None
+        self.weak_reads = 0
         self.serviced = []
 
     @staticmethod
@@ -1157,17 +1140,44 @@ class OrbSpace:
         self.blocked = None
         return False
 
-    def released(self, turns):
+    def released(self, turns, slots=None):
         self.retry, self.blocked = self.blocked, None
+        self.retry_slots = slots
+        self.weak_reads = 0
         self.serviced.append(self.retry)
         turns.pending = False
+
+    def after_purchase(self, before, after, turns):
+        """A verified merge can free space just like a sale. Recheck on the next frame."""
+        from tft_board import roster
+        if self.blocked is None:
+            return False
+        field, bars = roster(after)
+        slots = self.occupied(after, bars)
+        if (not field or slots is None or len(slots) not in (7,8)
+                or self.occupied(before, roster(before)[1]) != set(range(9))):
+            return False
+        self.released(turns, slots)
+        return True
 
     def take_retry(self, candidates, bars, frame=None):
         target, self.retry = self.retry, None
         slots = self.occupied(frame, bars)
-        if (target is not None and slots is not None and len(slots) == 8
-                and loot_target_present(target, candidates, self.near, self.threshold)):
-            return next(p for p in candidates if self.near(target, p))
+        if target is None or slots is None:
+            return None
+        if self.retry_slots is not None and slots != self.retry_slots:
+            return None
+        if self.retry_slots is None and len(slots) != 8:
+            return None
+        nearby = [p for p in candidates if self.near(target, p)]
+        if loot_target_present(target, nearby, self.near, self.threshold):
+            return nearby[0]
+        # A brief occlusion may invalidate the first sample after pressing E.
+        # Only re-observe a unique, weak candidate at the same location.
+        if self.weak_reads < 2 and loot_target_present(target, nearby, self.near, 0.):
+            self.retry = target
+            self.weak_reads += 1
+        return None
 
 
 def follow_loot_route(route, kind, ball, stage, *, current, safe, can_collect, detect,
@@ -4075,7 +4085,7 @@ def main():
 
     if playing:
         from tft_board import canonical, correct_teams, BoardPlan, get_level, read_level_xp, roster, preparation, has_space, find_anvil, anvil_choice, bench_slot
-        from tft_board import steel_anvil
+        from tft_board import bench_anvils, anvil_highlight
         from tft_orbs import OrbDetector, crossing, crossing_scene, coins
         board_plan = BoardPlan(args.play_match)
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
@@ -4131,9 +4141,10 @@ def main():
 
         while True:
             t0 = time.time()
+            loop_started = time.monotonic()
             if session:
                 progress.begin(session.games if session.state == "match" else 0,
-                               previous_stage, time.monotonic())
+                               previous_stage, loop_started)
             previous_augment, augment_retry = augment_retry, None
 
             # 快捷鍵偵測
@@ -4862,7 +4873,7 @@ def main():
                             print(f"[選秀驗收] {draft} 新增位置={(ux,uy)} 場上={field} 棋名={name} 持裝={component} "
                                   f"目標組件={target_kind} 持裝吻合={matched} 庫存吻合={extra_item} 指定棋名未證實")
                             continue
-                        def _sell_bench_anvil(ax, ay, reason, *, detector=None):
+                        def _sell_bench_anvil(ax, ay, reason, *, confirmed=None):
                             indicate("SELL", "開啟鐵砧")
                             user32.SetCursorPos(*screen(ax, ay))
                             time.sleep(.16)
@@ -4870,11 +4881,18 @@ def main():
                                 return False, False
                             last = current()
                             last_board, last_bench = roster(last)
+                            slot = bench_slot(ax)
+                            slots = observed_bench_slots(last_bench)
                             if (not last_board or not preparation(last) or board_plan.collapsed(last_bench)
-                                    or any(bench_slot(x) == bench_slot(ax) for x,_ in last_bench)
-                                    or (detector and detector(last, last_bench) != (ax,ay))):
-                                print(f"[鐵砧] {stage} 末幀位置、血條或備戰已變，取消開啟")
+                                    or slots is None or slot in slots):
+                                print(f"[鐵砧] {stage} 格位={slot+1} 血條或備戰已變，取消開啟")
                                 return False, False
+                            if confirmed is not None:
+                                before, prior_slots, style = confirmed
+                                same = bench_anvils(last, last_bench).get(slot) == ((ax,ay),style)
+                                if slots != prior_slots or not (same or anvil_highlight(before, last, ax)):
+                                    print(f"[鐵砧] {stage} 格位={slot+1} 末幀物件或格位改變，取消開啟")
+                                    return False, False
                             cursor = wintypes.POINT()
                             if (not user32.GetCursorPos(ctypes.byref(cursor)) or not safe()
                                     or (cursor.x, cursor.y) != screen(ax, ay)):
@@ -4896,28 +4914,27 @@ def main():
                             return True, opened
 
                         if shop_open and stage!=resumed_stage and used.count("ANVIL") < 3 and not board_plan.collapsed(bench) and safe():
-                            special = None
-                            if home and preparation(frame) and observed_bench_slots(bench) is not None:
-                                special = gold_anvil(frame, bench)
-                                detector, style = gold_anvil, "金邊"
-                                if not special:
-                                    special = steel_anvil(frame, bench)
-                                    detector, style = steel_anvil, "灰色"
-                            check_key = f"ANVIL_CHECK_{bench_slot(special[0])}" if special else None
-                            if special and check_key not in used:
+                            candidates = bench_anvils(frame, bench) if home and preparation(frame) else {}
+                            special = next((i for i in candidates if f"ANVIL_CHECK_{i}" not in used), None)
+                            if special is not None:
                                 chk = current()
-                                if (safe() and preparation(chk) and detector(chk, roster(chk)[1]) == special):
-                                    print(f"[鐵砧] {stage} {style}鐵砧占位，英雄={len(bench)} 格位={bench_slot(special[0])+1}")
-                                    used.append("GOLD_ANVIL_CHECK")
-                                    used.append(check_key)
-                                    sent_a, opened_a = _sell_bench_anvil(*special, style+"三幀確認", detector=detector)
+                                bars = roster(chk)[1]
+                                point, style = candidates[special]
+                                if (safe() and preparation(chk)
+                                        and observed_bench_slots(bars) == observed_bench_slots(bench)
+                                        and bench_anvils(chk, bars).get(special) == (point,style)):
+                                    print(f"[鐵砧] {stage} {style}鐵砧占位，英雄={len(bench)} 格位={special+1}")
+                                    used.extend(("GOLD_ANVIL_CHECK", f"ANVIL_CHECK_{special}"))
+                                    sent_a, opened_a = _sell_bench_anvil(
+                                        *point, style+"三幀確認", confirmed=(chk, observed_bench_slots(bars), style))
                                     if sent_a and opened_a:
                                         anvil_pending = True
-                                    # 移動游標後不能沿用舊幀買牌或再送一次 E。
                                     continue
                             anvil = find_anvil(frame)
                             anvil2 = find_anvil(current()) if (anvil and safe()) else None
-                            if anvil and anvil2 and abs(anvil[0]-anvil2[0]) <= 18 and abs(anvil[1]-anvil2[1]) <= 18:
+                            if (anvil and anvil2 and abs(anvil[0]-anvil2[0]) <= 18 and abs(anvil[1]-anvil2[1]) <= 18
+                                    and f"ANVIL_CHECK_{bench_slot(anvil2[0])}" not in used):
+                                used.append(f"ANVIL_CHECK_{bench_slot(anvil2[0])}")
                                 sent_a, opened_a = _sell_bench_anvil(anvil2[0], anvil2[1], "範本確認")
                                 if sent_a:
                                     if opened_a:
@@ -4996,6 +5013,9 @@ def main():
                                 if orb_space.retry is not None:
                                     target = orb_space.take_retry(found_orbs, bench, frame)
                                     print(f"[晶球騰位] {stage} 候補={len(bench)} 原球重新定位={target} 未確認入帳")
+                                    if orb_space.retry is not None:
+                                        print(f"[晶球騰位] {stage} 原球信心不足，重讀 {orb_space.weak_reads}/2")
+                                        continue
                                     loot = [("晶球", target, orbs.find)] if target is not None else []
                                     if target is not None:
                                         # 騰位前的失敗不能觸發騰位後的跨回合暫緩。
@@ -5349,6 +5369,10 @@ def main():
                                             # 只校正同一對棋子的抓取點，不重新選棋或累加決策次數。
                                             check = verified_board_frame()
                                             if check is None:
+                                                return
+                                            if (time.monotonic() - loop_started >= 8
+                                                    or board_time_short(plan, short_countdown(check, stage), pair_checked=True)):
+                                                print(f"[交換覆核] {stage} 本輪耗時或倒數不足，取消追加拖動")
                                                 return
                                             field_now, bench_now = roster(check)
                                             src = board_plan.same_tile(bench_bar, bench_now)
@@ -5765,7 +5789,7 @@ def main():
                     # the original rejection as the safe default, then allow one fresh-frame
                     # recheck.  The action is still sent only when the complete verifier passes.
                     if (reason.startswith("覆核期間畫面變動(") and buy_guard()
-                            and time.monotonic() + 0.2 < buy_deadline):
+                            and time.monotonic() - loop_started < 8 and time.monotonic() + 0.2 < buy_deadline):
                         fresh = capture_shop()
                         if fresh is not None and buy_guard():
                             retry_start = time.monotonic()
@@ -5795,7 +5819,10 @@ def main():
                     except MatchFrameExpired:
                         ok, after, balance, reason = None, None, None, "結果不明，不補送"
                     if ok:
-                        board_plan.bought(canonical(source), canonical(after), shop_names[slot])
+                        before_buy, after_buy = canonical(source), canonical(after)
+                        board_plan.bought(before_buy, after_buy, shop_names[slot])
+                        if orb_space.after_purchase(before_buy, after_buy, shop_turns):
+                            print(f"[晶球騰位] {stage} 買入後占格減少，下一幀核對空位與原球")
                         if live_bridge is not None:
                             live_bridge.confirmed_purchase(shop_names[slot])
                         if last_shop_hits[slot] > 0.5 or shop_names[slot] in board_plan.targets:
@@ -5824,6 +5851,9 @@ def main():
                     now = time.monotonic()
                     print(f"[升等覆核] {stage} 金幣={gold} 覆核={now-start:.2f}s "
                           f"dt={now-last_hud:.2f}s 結果={reason}")
+                    if reason == "通過" and now-loop_started >= 9:
+                        print(f"[升等覆核] {stage} 單輪已耗時 {now-loop_started:.2f}s，未送出並重新觀察")
+                        return False
                     return reason == "通過"
 
                 def confirm_level_result(source, sent, progress=None):
@@ -6020,9 +6050,9 @@ def main():
                             if burst_idx > 0:
                                 # 一拍可能包含多次 OCR 和兩幀結果確認。保留單筆覆核，
                                 # 連發已耗時時交回外層取新幀，避免延用十多秒前的操作環境。
-                                if burst_expired(burst_idx, time.monotonic() - last_hud):
+                                if burst_expired(burst_idx, time.monotonic() - last_hud, time.monotonic() - loop_started):
                                     burst_consumed = True
-                                    print(f"[經濟診斷] {stage} 已耗時 {time.monotonic()-last_hud:.2f}s，結束連發並重新觀察")
+                                    print(f"[經濟診斷] {stage} 本輪已耗時 {time.monotonic()-loop_started:.2f}s，結束連發並重新觀察")
                                     break
                                 if tft_window_foreground(mon) != "tft":
                                     print(f"[經濟診斷] {stage} 連發中止 離開前景")
@@ -6074,9 +6104,9 @@ def main():
                                         print(f"[人口覆核] {stage} 新幀確認藍字，兩幀場上={len(cur_board)} 等級={cur_lv}")
                             in_prep_now = economy_preparation(board_plan, cur_lv, cur_board, cur_bench, has_open_now)
                             # OCR can use up the remaining burst budget after the loop-entry check.
-                            if burst_expired(burst_idx, time.monotonic() - last_hud):
+                            if burst_expired(burst_idx, time.monotonic() - last_hud, time.monotonic() - loop_started):
                                 burst_consumed = True
-                                print(f"[經濟診斷] {stage} 商店重讀後已耗時 {time.monotonic()-last_hud:.2f}s，交回新幀")
+                                print(f"[經濟診斷] {stage} 商店重讀後本輪已耗時 {time.monotonic()-loop_started:.2f}s，交回新幀")
                                 break
                             board_plan.anvil_slots = bench_anvil_slots(canon_now, cur_bench) if in_prep_now else set()
                             if board_plan.anvil_slots and len(cur_bench) + len(board_plan.anvil_slots) >= 9:
@@ -6100,11 +6130,14 @@ def main():
                                     and buy_guard() and time.monotonic() + 1.5 < buy_deadline):
                                 probe = board_plan.pressure_inspection(
                                     cur_bench, stage, used, live_bridge.just_bought_this_stage,
-                                    live_bridge.sell_failed_slots)
+                                    live_bridge.sell_failed_slots, blocked_orb=blocked_orb, shop=shop_names,
+                                    late=stage[:1] in ("5","6","7"))
                                 if probe:
                                     used.append("FULL_INSPECT")
                                     x, y = probe
                                     inspect_slot(x, y + 48)
+                                    if blocked_orb:
+                                        shop_turns.pending = True
                                     print(f"[滿席補認] {stage} 第{bench_slot(x)+1}格 "
                                           f"棋名={board_plan.known.get(x)} 已認名={len(board_plan.known)}/9 重讀商店")
                                     # The details overlay invalidates the old shop and gold.
@@ -6134,7 +6167,7 @@ def main():
                                 burst_consumed = True
                                 print(f"[備戰倒數] {stage} 商店只剩{seconds}秒，取消 {live_decision.act_code} 並重讀")
                                 break
-                            if burst_expired(burst_idx, time.monotonic() - last_hud):
+                            if burst_expired(burst_idx, time.monotonic() - last_hud, time.monotonic() - loop_started):
                                 burst_consumed = True
                                 print(f"[經濟診斷] {stage} 推演後超出連發時間，本拍不送出")
                                 break
@@ -6309,6 +6342,8 @@ def main():
                                 continue
                             if burst_buy_checked:
                                 if not confirm_purchase_result(cur_raw, b_code, .16):
+                                    break
+                                if orb_space.retry is not None:
                                     break
                                 if live_bridge.think_engine.power_search and (
                                         has_open_now or getattr(live_decision,"review_board",False)):

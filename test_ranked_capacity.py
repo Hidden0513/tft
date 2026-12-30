@@ -38,6 +38,48 @@ class RankedCapacityTests(unittest.TestCase):
         space.released(SimpleNamespace(pending=True))
         self.assertEqual(space.take_retry([orb],bars[1:],self.frame),orb)
 
+    def test_mixed_full_bench_survives_hover_and_preserves_failed_merge(self):
+        bars = [(408+121*i,693) for i in (0,3,5,6,7,8)]
+        for x,grid in [(540,board._STEEL_HOVER),(656,board._STEEL_PROFILE)]:
+            self.frame[713:797,x-24:x+24] = cv2.resize(grid,(48,84),interpolation=cv2.INTER_NEAREST)
+        tile = self.frame[700:796,842:942]
+        tile[27:38,23:32] = tile[27:38,68:77] = (81,101,184)
+        tile[9:42,40:60] = (172,172,183)
+        tile[46:55,23:32] = tile[46:55,68:77] = (75,55,70)
+        tile[69:94,31:69] = (50,65,125)
+        self.assertEqual(game.bench_anvil_slots(self.frame,bars),{1,2,4})
+        self.assertEqual(board.bench_anvils(self.frame,bars)[4][1],"紅翼")
+        self.assertNotIn(4,game.bench_anvil_slots(self.frame,bars+[(892,690)]))
+        self.assertFalse(game.bench_anvil_slots(self.frame,bars+bars[:1]))
+        p = self.plan
+        with patch.object(board,"roster",return_value=([(907,340)],bars)):
+            self.assertTrue(p.observe(self.frame,"6-1"))
+            p.merge_failed.add("凱莎")
+            self.assertTrue(p.observe(self.frame,"6-1"))
+            self.assertTrue(p.blocked)
+            self.assertEqual(p.free_reads,0)
+            self.assertIn("凱莎",p.merge_failed)
+            tile[27:38,23:32] = 0
+            self.assertTrue(p.observe(self.frame,"6-1"))
+            self.assertTrue(p.observe(self.frame,"6-1"))
+            self.assertFalse(p.blocked)
+            self.assertFalse(p.merge_failed)
+
+    def test_hover_needs_two_blue_edges_and_unchanged_center(self):
+        self.frame[713:797,516:564] = cv2.resize(board._STEEL_PROFILE,(48,84),interpolation=cv2.INTER_NEAREST)
+        hovered = self.frame.copy()
+        hovered[716:790,511:514] = (197,150,45)
+        self.assertFalse(board.anvil_highlight(self.frame,hovered,535))
+        hovered[716:790,557:560] = (197,150,45)
+        self.assertTrue(board.anvil_highlight(self.frame,hovered,535))
+        hovered[723:789,524:546] = 0
+        self.assertFalse(board.anvil_highlight(self.frame,hovered,535))
+
+    def test_burst_respects_total_elapsed_after_hud_refresh(self):
+        self.assertFalse(game.burst_expired(0,1.,8.))
+        self.assertFalse(game.burst_expired(1,1.,7.))
+        self.assertTrue(game.burst_expired(1,1.,8.))
+
     def test_late_combat_does_not_erase_lux(self):
         p = self.plan
         pos = (1097,556)

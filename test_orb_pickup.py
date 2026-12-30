@@ -4,7 +4,7 @@ from unittest.mock import Mock, call, patch
 import numpy as np
 
 import pc_tft_fly_v3_yolo as game
-from tft_orbs import crossing
+from tft_orbs import crossing, OrbDetector
 
 
 def orb(x=950, y=500, sim=.9):
@@ -39,6 +39,26 @@ def scene(*bodies, color=(0, 220, 0)):
 
 
 class OrbRouteTests(unittest.TestCase):
+    def test_blue_cap_alone_does_not_override_low_confidence(self):
+        detector = OrbDetector()
+        patch = np.zeros((22,22,3),np.uint8)
+        patch[:13:2] = (230,170,75)
+        detector.templates = [patch.copy()]
+        self.assertEqual(detector.visible_cap(patch,.59),.59)
+        patch[15,:14] = (0,185,0)
+        self.assertGreater(detector.visible_cap(patch,.59),.75)
+        self.assertEqual(detector.visible_cap(patch,.45),.45)
+        patch[:13:2] = (75,170,230)
+        self.assertEqual(detector.visible_cap(patch,.59),.59)
+
+    def test_lower_bench_extension_requires_two_safe_endpoints(self):
+        frame = np.zeros((1057,1920,3),np.uint8)
+        route = crossing(frame,orb(1112,669),accept=lambda pair: pair[1][0] > 1290)
+        self.assertEqual(route,((1040,669),(1312,669)))
+        self.assertTrue(game.orb_segment_reaches(route,(1112,669)))
+        frame[620:625,1280:1341] = (0,200,0)
+        self.assertFalse(crossing(frame,orb(1112,669),accept=lambda pair: pair[1][0] > 1290))
+
     def test_dark_leaves_only_ignored_along_upper_edge(self):
         for x,y in ((576,132),(640,144),(668,132),(792,132)):
             a = scene()

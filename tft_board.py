@@ -291,6 +291,17 @@ _STEEL_SIDE = np.array([
     [[61,73,96],[56,65,92],[68,75,92],[75,92,130]]], dtype=np.uint8)
 
 
+# 鼠標移入後只有外圈反藍。額外比對砧面和底座，不放寬一般灰砧的容差。
+_STEEL_HOVER = np.array([
+    [[119,140,98],[150,137,126],[110,131,101],[69,130,122]],
+    [[155,152,122],[158,145,141],[120,116,99],[109,144,150]],
+    [[174,166,133],[154,141,136],[79,77,89],[115,124,118]],
+    [[150,145,118],[106,98,105],[56,56,81],[60,62,88]],
+    [[123,136,112],[47,52,83],[46,49,78],[90,99,111]],
+    [[106,115,94],[49,57,91],[53,58,88],[94,102,115]],
+    [[114,113,90],[83,82,82],[98,96,84],[98,101,113]]], dtype=np.uint8)
+
+
 def steel_anvils(frame, bench):
     if frame.shape[:2] != (1057,1920) or not bench:
         return
@@ -312,6 +323,10 @@ def steel_anvils(frame, bench):
             if shaded or (side.mean() < 8 and side[:3].mean() < 9 and side[4:].mean() < 9):
                 yield cx-9, 750
                 break
+            hover = cv2.absdiff(grid, _STEEL_HOVER)
+            if hover.mean() < 9 and hover[:,1:3].mean() < 8 and hover[4:].mean() < 7:
+                yield cx+6, 750
+                break
             if error.mean() > 10 or error[:3].mean() > 13 or error[4:].mean() > 12:
                 continue
             b,g,r = grid.astype(float).transpose(2,0,1)
@@ -323,6 +338,69 @@ def steel_anvils(frame, bench):
 
 def steel_anvil(frame, bench):
     return next(steel_anvils(frame, bench), None)
+
+
+def wide_anvil_style(frame, cx):
+    """透視會讓鐵砧頂端相對底座左右偏移。分別檢查雙翼、砧面和底座。"""
+    hsv = cv2.cvtColor(frame[700:796, cx-50:cx+50], cv2.COLOR_BGR2HSV)
+    gold = cv2.inRange(hsv, (9,100,162), (28,225,255)) > 0
+    red = cv2.inRange(hsv, (0,90,132), (12,190,220)) > 0
+    # 正視角的舊版金框，紫底的位置與側視角不同。
+    if (min(gold[:28,19:33].mean(), gold[:28,65:80].mean(),
+            gold[41:59,31:55].mean()) >= .36
+            and (cv2.inRange(hsv[:31,34:59], (0,0,167), (179,62,255)) > 0).mean() >= .65
+            and (cv2.inRange(hsv[42:91,51:79], (125,34,65), (178,205,200)) > 0).mean() >= .32):
+        return "金邊"
+    if gold[:36].sum() < 260 and red[23:40].sum() < 110:
+        return
+    silver = cv2.inRange(hsv, (0,0,152), (179,54,255)) > 0
+    plum = cv2.inRange(hsv, (125,34,55), (179,205,200)) > 0
+    brown = cv2.inRange(hsv, (0,85,80), (14,205,180)) > 0
+    for x in (50,45,55,40,60,35,65):
+        if (min(gold[7:28,x-30:x-20].mean(),gold[7:28,x+20:x+30].mean()) >= .45
+                and silver[6:30,x-12:x+12].mean() >= .6
+                and gold[43:58,x-10:x+10].mean() >= .25
+                and plum[36:58,x+14:x+27].mean() >= .27
+                and plum[78:94,38:62].mean() >= .18):
+            return "金邊"
+        if (min(red[27:38,x-27:x-18].mean(),red[27:38,x+18:x+27].mean()) >= .48
+                and silver[9:42,x-10:x+10].mean() >= .78
+                and plum[46:55,x-27:x-18].mean() >= .36
+                and plum[46:55,x+18:x+27].mean() >= .36
+                and brown[69:94,31:69].mean() >= .34):
+            return "紅翼"
+
+
+def bench_anvils(frame, bars):
+    """Map each observed non-hero slot to its click point and style."""
+    if not bars or len(bars) >= 9 or getattr(frame, "shape", ()) != (1057,1920,3):
+        return {}
+    occupied = {bench_slot(x) for x,_ in bars}
+    if len(occupied) != len(bars) or not occupied <= set(range(9)):
+        return {}
+    found = {}
+    for slot in range(9):
+        if slot not in occupied:
+            cx = 408 + 121*slot
+            style = wide_anvil_style(frame, cx)
+            if style:
+                found[slot] = ((cx,738), style)
+    for x,y in steel_anvils(frame, bars):
+        found.setdefault(bench_slot(x), ((x,y), "灰色"))
+    return found
+
+
+def anvil_highlight(before, after, x):
+    """Two prior detections are required. Only tolerate the cyan hover border."""
+    if before.shape != after.shape or after.shape[:2] != (1057,1920):
+        return False
+    a,b = (f[702:801,x-38:x+38] for f in (before,after))
+    change = cv2.absdiff(a,b).max(axis=2)
+    if (change <= 25).mean() < .81 or (change[17:-10,26:50] <= 25).mean() < .85:
+        return False
+    cyan = cv2.inRange(cv2.cvtColor(b,cv2.COLOR_BGR2HSV), (85,90,115), (110,255,255))
+    outline = (cyan > 0) & (change > 35)
+    return min(outline[:,:30].sum(), outline[:,46:].sum()) >= 75
 
 
 def moguls_icon(frame, pos):
@@ -568,14 +646,17 @@ class BoardPlan:
         if stage:
             self.observed_stage = stage
         self.capacity = len(bench)
-        self.free_reads = self.free_reads+1 if self.capacity<9 else 0
-        if self.capacity>=9:
+        self.anvil_slots = set(bench_anvils(frame, bench))
+        full = self.capacity + len(self.anvil_slots) >= 9
+        self.free_reads = 0 if full else self.free_reads+1
+        if full:
             self.blocked = True
-            self.blocked_reason = "候補血條達9格"
+            self.blocked_reason = (f"{self.capacity}名英雄與{len(self.anvil_slots)}個鐵砧占滿候補"
+                                   if self.anvil_slots else "候補血條達9格")
         elif self.free_reads>=2:
             self.blocked = False
             self.blocked_reason = ""
-        if self.capacity < 9 or (stage and stage != prev_stage):
+        if not full or (stage and stage != prev_stage):
             self.merge_failed.clear()
         if stage and stage != prev_stage:
             if self.upgrade_holder and self.upgrade_holder[0] != prev_stage:
@@ -733,7 +814,8 @@ class BoardPlan:
         elif merged:
             self._restore_unit(*merged)
 
-    def pressure_inspection(self, bench, stage, used, protected=(), failed=()):
+    def pressure_inspection(self, bench, stage, used, protected=(), failed=(), *,
+                            blocked_orb=False, shop=(), late=False):
         """Spend at most two extra reads when a full bench has too few sale candidates."""
         if len(bench)+len(self.anvil_slots) != 9 or used.count("FULL_INSPECT") >= 2 or used.count("SELL_MISS") >= 2:
             return None
@@ -752,7 +834,11 @@ class BoardPlan:
             evidence = self.memory.lookup((x,y), False, name)
             if evidence.star < 2 and not evidence.gear:
                 available += 1
-        if available >= 5 or (available >= 2 and "FULL_INSPECT" in used):
+        # Spend the remaining planning time on an already visible way to free space.
+        # The economy planner still checks stars, gear, price and sale eligibility.
+        if blocked_orb and (available or any(self.can_merge_buy(n) for n in shop)):
+            return None
+        if available >= 5 or (available >= 2 and (late or "FULL_INSPECT" in used)):
             return None
         return self.next_inspection(choices, stage)
 

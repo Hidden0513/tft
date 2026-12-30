@@ -288,6 +288,26 @@ class OfflineActionFlow(unittest.TestCase):
         self.assertEqual(self.events,[("e",(414,750))])
         self.bridge.confirmed_sale.assert_not_called()
 
+    def test_anvil_hover_outline_does_not_redirect_e_to_a_second_slot(self):
+        self.tick = 3
+        base_frame = self.frame
+        def frame():
+            img = base_frame()
+            highlighted = getattr(self,"xy",None) == (414,750)
+            for x,grid in [(423,tft_board._STEEL_HOVER if highlighted else tft_board._STEEL_PROFILE),
+                           (781,tft_board._STEEL_PROFILE)]:
+                img[713:797,x-24:x+24] = cv2.resize(grid,(48,84),interpolation=cv2.INTER_NEAREST)
+            return img
+        self.frame = frame
+        def opened(key):
+            self.events.append((key,self.xy))
+            self.stop = True
+            return True
+        with patch.object(game,"tap_key",side_effect=opened):
+            self.run_loop()
+        self.assertEqual(self.events,[("e",(414,750))])
+        self.bridge.confirmed_sale.assert_not_called()
+
     def test_gilded_anvil_verified_before_buy_or_loot(self):
         self.tick = 3
         base_frame = self.frame
@@ -329,6 +349,36 @@ class OfflineActionFlow(unittest.TestCase):
             self.run_loop()
         press.assert_not_called()
         self.assertIn("取消開啟",self.output.getvalue())
+
+    def test_full_bench_merge_returns_to_blocked_orb_before_level(self):
+        self.tick = 3
+        self.bridge.sell_failed_slots = set()
+        self.bridge.just_bought_this_stage = set()
+        self.board.known.update({528:"布郎姆",648:"布郎姆"})
+        base_frame = self.frame
+        def frame():
+            img = base_frame()
+            for i in (0,3,4,5,6,7,8):
+                x = 408+121*i
+                img[687:693,x-31:x+31] = (0,200,0)
+            if self.bought:
+                img[682:712,610:685] = 0
+                img[240:285,885:1100] = 0
+            return img
+        self.frame = frame
+        def send(count, ptr, size):
+            if ptr._obj.type != game.INPUT_KEYBOARD and ptr._obj.union.mi.dwFlags == game.MOUSEEVENTF_RIGHTUP:
+                self.assertLess(abs(self.xy[0]-910),18)
+                self.events.append("orb")
+                self.looted = self.stop = self.bought
+                return 1
+            return self.send(count, ptr, size)
+        self.desktop.SendInput.side_effect = send
+        self.run_loop()
+        self.assertEqual(self.events,["orb",("buy",(781,956)),"orb"],self.output.getvalue()[-1000:])
+        self.bridge.confirmed_purchase.assert_called_once_with("布郎姆")
+        self.bridge.confirmed_sale.assert_not_called()
+        self.bridge.on_level_click.assert_not_called()
 
     def test_full_bench_sale_returns_to_orb_before_next_economy_decision(self):
         self.tick = 3

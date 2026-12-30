@@ -46,6 +46,24 @@ class OrbSpaceTests(unittest.TestCase):
             space.released(game.ShopTurns())
             self.assertIsNone(space.take_retry(found, bars))
 
+    def test_retry_waits_only_for_same_weak_target_and_expires(self):
+        weak = (*self.ball[:2], .431)
+        self.space.observe_stuck(self.ball,self.bars,[self.ball])
+        self.space.released(game.ShopTurns())
+        self.assertIsNone(self.space.take_retry([weak,self.other],self.bars[1:]))
+        self.assertEqual(self.space.take_retry([self.ball,self.other],self.bars[1:]),self.ball)
+        self.space.observe_stuck(self.other,self.bars,[self.other])
+        self.space.released(game.ShopTurns())
+        for _ in range(3):
+            self.assertIsNone(self.space.take_retry([(*self.other[:2],.43)],self.bars[1:]))
+        self.assertIsNone(self.space.retry)
+
+    def test_merge_requires_same_free_slot_on_fresh_frame(self):
+        self.space.observe_stuck(self.ball,self.bars,[self.ball])
+        self.space.released(game.ShopTurns(),set(range(8)))
+        self.assertIsNone(self.space.take_retry([self.ball],self.bars[1:]))
+        self.assertIsNone(self.space.retry)
+
     def test_carousel_net_slot_requires_two_consistent_frames(self):
         receipt = game.carousel_receipt
         self.assertIn("淨增一格", receipt({0}, {0, 3}, {0, 3}))

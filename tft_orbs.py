@@ -85,15 +85,19 @@ def crossing(frame, ball, *, accept=None, scene=None):
     x,y = round(ball[0]*w), round(ball[1]*h)
     gray, units = scene if scene is not None else crossing_scene(frame)
     routes = []
-    for dx,dy in ((90,0),(83,32),(83,-32),(64,64),(64,-64),(0,84),(36,80),(36,-80)):
-        pair = ((x-dx,y-dy),(x+dx,y+dy))
+    pairs = [((x-dx,y-dy),(x+dx,y+dy)) for dx,dy in
+             ((90,0),(83,32),(83,-32),(64,64),(64,-64),(0,84),(36,80),(36,-80))]
+    if y > .59*h and accept is not None:
+        # 備戰席旁一端可能連著兩條血條。另一端不動，只往外找空地。
+        pairs.extend(((x-left,y),(x+right,y)) for left,right in ((72,200),(200,72)))
+    for pair in pairs:
         if not all(.25*w<u<.75*w and .135*h<v<.67*h for u,v in pair):
             continue
         if any(abs(u-a)<48 and abs(v-b)<62 for u,v in pair for a,b in units):
             continue
         noise = max(gray[v-14:v+14,u-14:u+14].std() for u,v in pair)
         if noise < 36:
-            routes.append((noise,pair))
+            routes.append((noise + (40 if pair[1][0]-pair[0][0] > 200 else 0),pair))
     # An otherwise quiet endpoint can still be occupied in the preceding frame.
     # Try the remaining orientations before giving up on this centre.
     return next((pair for _, pair in sorted(routes) if accept is None or accept(pair)), ())
@@ -111,6 +115,21 @@ class OrbDetector:
             for im in data["refs"] for size in (26, 31, 37, 44, 52)
         ]
         self.sizes = {}
+
+    def visible_cap(self, patch, corr):
+        """Only rescore an accepted blue orb with a green bar across its base."""
+        n = len(patch)
+        if n > 22 or not .55 <= corr < .62:
+            return corr
+        b,g,r = cv2.split(patch)
+        cut = round(n*.6)
+        bar = (g > 115) & (r < 100) & (b < 100)
+        cyan = (b > 205) & (g > 155) & (r < 140)
+        if bar[cut:].sum(axis=1).max() < n*.5 or cyan[:cut].mean() < .15:
+            return corr
+        cap = max(float(cv2.matchTemplate(patch[:cut], ref[:cut], cv2.TM_CCOEFF_NORMED)[0,0])
+                  for ref in self.templates if len(ref) == n)
+        return cap if cap >= .75 else corr
 
     def find(self, frame):
         self.sizes = {}
@@ -157,6 +176,8 @@ class OrbDetector:
             corr, x, y, patch, shape_match = results[i]
             accepted = scores[i] > (4.5 if corr<=.49 else 1.73)
             if (accepted or shape_match) and not any(abs(x-u)<.03 and abs(y-v)<.05 for u,v,_ in keep):
+                if accepted and y > .59:
+                    corr = self.visible_cap(patch, corr)
                 point = float(x), float(y), corr
                 keep.append(point)
                 self.sizes[point] = len(patch) * 4
