@@ -885,7 +885,8 @@ class LiveCommanderBridge:
 
             # Finish the verified recipe before moving either the holder or its substitutes.
             pending = getattr(board_plan, "pending_pair", None)
-            if search and pending and allow_equip and frame is not None and used.count("EQUIP") < 4:
+            priority = used and used[-1] == "EQUIP_WINDOW"
+            if search and (pending or priority) and allow_equip and frame is not None and used.count("EQUIP") < 4:
                 finish = board_plan.equip(frame, board, strict=False)
                 if finish:
                     return finish

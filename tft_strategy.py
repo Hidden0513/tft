@@ -55,6 +55,20 @@ class Guide:
         self.comp = {}
         self.recommended = {}
         self.augments = {}
+        # The active comp may have no entry for a temporary holder. Keep
+        # per-champion evidence separate from comp-wide item popularity.
+        self.holder_builds = {}
+        self.holder_roles = {}
+        for comp in self.comps.values():
+            for model in comp.get("itemModel") or ():
+                unit = model["key"]
+                prefs = self.holder_builds.setdefault(unit, Counter())
+                prefs.update(model.get("bis") or ())
+                for build in (model.get("builds") or ())[:3]:
+                    prefs.update(build.get("items") or ())
+                role = model.get("role", "")
+                if "坦" in role or "C" in role:
+                    self.holder_roles.setdefault(unit, Counter())["坦" if "坦" in role else "C"] += 1
         self.global_augments = {}
         for comp in data.get("comps", []):
             for row in (comp.get("augPicks") or {}).get("rows", []):
@@ -113,6 +127,21 @@ class Guide:
             return max((prefs.get(i["key"],0) for i in self.items.values() if key in (i.get("recipe") or [])
                         for prefs in wanted),default=0)
         return max((prefs.get(key,0) for prefs in wanted),default=0)
+
+    def holder_fit(self, item, name):
+        unit = self.champs.get(name, {}).get("key")
+        base = item.removeprefix("聖光").removeprefix("光明")
+        key = self.items.get(clean(base), {}).get("key")
+        if not unit or not key:
+            return 0
+        if self.recommended.get(unit, {}).get(key):
+            return 2
+        return int(bool(self.holder_builds.get(unit, {}).get(key)))
+
+    def holder_role(self, name):
+        unit = self.champs.get(name, {}).get("key")
+        counts = self.holder_roles.get(unit)
+        return counts.most_common(1)[0][0] if counts else None
 
     def traits_of(self, name):
         c = self.champs.get(name) or {}

@@ -4,11 +4,60 @@ from unittest.mock import Mock, call, patch
 import numpy as np
 
 import pc_tft_fly_v3_yolo as game
-from tft_orbs import crossing, OrbDetector
+from tft_orbs import crossing, OrbDetector, augment_blue_orb, augment_strip
 
 
 def orb(x=950, y=500, sim=.9):
     return x/1920, y/1057, sim
+
+
+class AugmentOrbTests(unittest.TestCase):
+    def test_pedestal_remains_clickable_under_overlay(self):
+        img = np.zeros((1057,1920,3),np.uint8)
+        img[376:383,514:526] = (228,158,204)
+        self.assertTrue(game.orb_point_blocked(img,(492,380)))
+        for retry in (False,True):
+            path = game.orb_route(img,img,orb(492,440),retry,crossing)
+            self.assertEqual(len(path),1)
+            self.assertGreaterEqual(path[0][1],440)
+        with patch.object(game,"orb_point_blocked",return_value=True):
+            self.assertEqual(game.orb_route(img,img,orb(492,440),True,crossing),())
+
+    def scene(self, count=2, blue=True):
+        import cv2
+        img = np.full((1057,1920,3),(33,95,60),np.uint8)
+        if blue:
+            cv2.circle(img,(532,239),30,(250,201,40),-1)
+            cv2.circle(img,(532,239),25,(200,65,20),-1)
+        img[222:260,511-19*count:511+19*count] = 15
+        for i in range(count):
+            x = 511-19*count+19+38*i
+            cv2.circle(img,(x,240),9,(230,192,195),2)
+        return img
+
+    def test_recover_caps_and_cross_around_hud(self):
+        detector = OrbDetector()
+        for count in (1,2,3):
+            img = self.scene(count)
+            x,y,score = augment_blue_orb(img)
+            self.assertLessEqual(abs(x-532)+abs(y-239),3)
+            self.assertGreaterEqual(score,.62)
+            ball = detector.find(img)[0]
+            self.assertTrue(game.orb_point_blocked(img,(x,y)))
+            route = game.orb_route(img,img,ball,False,crossing)
+            self.assertTrue(game.orb_segment_reaches(route,(x,y)))
+            self.assertFalse(any(game.orb_point_blocked(img,p) for p in route))
+
+    def test_single_cap_or_empty_icons_do_not_create_orb(self):
+        img = self.scene(3,False)
+        self.assertIsNone(augment_blue_orb(img))
+        img[210:220,512:550] = (240,190,30)
+        self.assertIsNone(augment_blue_orb(img))
+        self.assertFalse(game.obscured_orb_clear(img,orb(532,239),lambda _:[],None))
+        self.assertTrue(game.obscured_orb_clear(self.scene(2,False),orb(532,239),lambda _:[],None))
+        empty = self.scene(0,False)
+        self.assertIsNone(augment_strip(empty))
+        self.assertFalse(game.obscured_orb_clear(empty,orb(532,239),lambda _:[],None))
 
 
 class OrbBackoffTests(unittest.TestCase):
@@ -221,8 +270,28 @@ class PickupTests(unittest.TestCase):
         self.click.assert_not_called()
 
     def test_second_point_newly_blocked(self):
-        self.assertTrue(self.send(current=Mock(side_effect=[self.img, scene((1040, 500))])))
+        sent = self.send(current=Mock(side_effect=[self.img, scene((1040, 500))]))
+        self.assertEqual(sent,1)
         self.click.assert_called_once()
+        evidence = game.OrbSpace("2-3")
+        evidence.located(orb())
+        evidence.routed(orb(),self.route,sent)
+        self.assertFalse(evidence.disappeared(orb(),same_stage=True,confirmed=True))
+        self.assertFalse(evidence.completed_route_near(orb()))
+        self.assertFalse(evidence.evidence_summary(orb())["reward"])
+        self.assertEqual(evidence.evidence_summary(orb())["route_points"],1)
+        self.assertEqual(evidence.evidence_summary(orb())["planned_points"],2)
+
+    def test_complete_crossing_can_confirm_disappearance_but_not_reward(self):
+        sent = self.send()
+        self.assertEqual(sent,2)
+        evidence = game.OrbSpace("2-3")
+        evidence.located(orb())
+        evidence.routed(orb(),self.route,sent)
+        self.assertTrue(evidence.disappeared(orb(),same_stage=True,confirmed=True))
+        self.assertTrue(evidence.completed_route_near(orb(952,501)))
+        self.assertFalse(evidence.completed_route_near(orb(978,500)))
+        self.assertFalse(evidence.evidence_summary(orb())["reward"])
 
     def test_missing_ambiguous_shifted_or_weak_target_stops_after_first_point(self):
         for candidates in ([], [orb(), orb(975)], [orb(975)], [orb(sim=.61)]):

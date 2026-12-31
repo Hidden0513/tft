@@ -32,6 +32,55 @@ class TestEquipmentLearning(unittest.TestCase):
     def choose(self):
         return self.board.equip(None, list(self.board.roles))
 
+    def test_classical_substitutes_use_their_own_builds_before_row_or_policy(self):
+        b = self.board
+        b.guide.choose("古典")
+        graves, tank, renata = (1145,335), (903,353), (565,561)
+        b.roles = {graves:"葛雷夫", tank:"卡桑帝", renata:"睿娜妲．格萊斯克"}
+        b.formation_coach = SimpleNamespace(primary={"carry":"燼", "tank":"瑟雷西"}, gear_impact=False)
+        for pair, name, holder in [((6,2),"適性神盔",tank), ((4,7),"史特拉克手套",graves),
+                                   ((4,8),"無盡之刃",graves), ((1,8),"最後耳語",graves)]:
+            self.parts = [(pair[0],(32,330)),(pair[1],(32,383))]
+            plan = self.choose()
+            self.assertEqual((plan[2],plan[3][3]), ((holder[0],holder[1]+48),name))
+            self.assertEqual(b.pick_special_target(dict(kind="equip", name=name),list(b.roles)), holder)
+        self.assertEqual(b.gear_holders("適性神盔", [graves]), [])
+        b.guide.choose("葛汎")
+        for item in ("龍之爪","日炎斗篷","適性神盔"):
+            self.assertEqual(b.gear_holders(item, [graves]), [])
+        self.assertEqual(b.guide.holder_fit("史特拉克手套","葛雷夫"), 2)
+        self.assertEqual(b.guide.holder_fit("適性神盔","葛雷夫"), 0)
+
+    def test_early_equipment_window_has_a_budget_and_rechecks_partner(self):
+        from pc_tft_fly_v3_yolo import equipment_window
+        b = self.board
+        field = list(b.roles)
+        self.assertTrue(equipment_window(b,None,field,[]))
+        self.assertFalse(equipment_window(b,None,field,["EQUIP_WINDOW"]))
+        self.parts = [(8,(32,330))]
+        self.assertFalse(equipment_window(b,None,field,[]))
+        b.pending_pair = (8,field[0],"無盡之刃")
+        self.assertTrue(equipment_window(b,None,field,["EQUIP_WINDOW","EQUIP"]))
+        self.assertFalse(equipment_window(b,None,field,["EQUIP_WINDOW"]*2))
+        self.assertFalse(equipment_window(b,None,field,["EQUIP"]*4))
+
+    def test_pandora_missing_piece_allows_other_holder_and_resumes_exact_pair(self):
+        b = self.board
+        a, tank = (700,400),(850,540)
+        b.roles = {a:"葛雷夫", tank:"卡桑帝"}
+        b.guide.choose("古典")
+        b.record_component(a,4,True)
+        b.pending_pair = (8,a,"無盡之刃")
+        self.parts = [(3,(32,330)),(7,(32,383))]
+        self.assertEqual(self.choose()[2], (850,588))
+        self.assertIsNone(b.pending_pair)
+        self.parts = [(8,(32,330))]
+        b.roles[a] = "納瑟斯"
+        self.assertIsNone(self.choose())
+        b.roles[a] = "葛雷夫"
+        self.assertEqual(self.choose()[3], (8,None,1,"無盡之刃"))
+        self.assertEqual(b.pending_pair, (8,a,"無盡之刃"))
+
     def test_sunfire_waits_for_identified_melee_even_when_draven_is_in_front(self):
         b = self.board
         b.roles = {(1096, 380): "達瑞文", (850, 540): "柔依"}

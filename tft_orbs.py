@@ -141,6 +141,63 @@ class WhiteGlyphs:
                     yield cx/960,cy/528,score,r*4
 
 
+def augment_strip(frame):
+    """Find the dark augment icons on the home board, in canonical pixels."""
+    if frame.shape[:2] != (1057, 1920):
+        return
+    band = frame[223:259, 452:570]
+    dark = np.max(band, axis=2) < 64
+    for count in (3, 2, 1):
+        half = 19 * count
+        if (.46 < dark[:,59-half:59+half].mean() < .95 and
+                np.mean(band[:,59-half:59+half].max(2)>165) > .025 and
+                min(dark[:,59-half:63-half].mean(), dark[:,55+half:59+half].mean()) > .64):
+            return 511-half, 221, 511+half, 261
+
+
+def augment_blue_orb(frame):
+    """Require two opposing cyan arcs outside the icon row and a circular rim."""
+    strip = augment_strip(frame)
+    if not strip:
+        return
+    left, top, right, bottom = strip
+    x0, y0 = left-34, top-39
+    tile = frame[y0:bottom+39,x0:right+34]
+    b,g,r = cv2.split(tile)
+    blue = (b>185) & (g>86) & (r<130) & (b.astype(np.int16)-r>105)
+    blue[top-y0:bottom-y0,left-x0:right-x0] = False
+    # Keep the two largest cap fragments. Ignore isolated particles and champions.
+    caps = []
+    for start, end in ((top-y0-20,top-y0), (bottom-y0,bottom-y0+20)):
+        part = blue[start:end].astype(np.uint8)
+        if part.sum() < 65:
+            return
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(part)
+        idx = 1 + stats[1:,4].argmax()
+        if stats[idx,4] < 65 or stats[idx,2] < 18:
+            return
+        caps.append(cv2.findNonZero((labels==idx).astype(np.uint8)) + np.int32([0,start]))
+    pts = np.concatenate(caps)
+    (cx,cy),radius = cv2.minEnclosingCircle(pts)
+    # Trim stray pixels (e.g. the avatar's hair directly above the orb).
+    ys = pts.reshape(-1,2)[:,1]
+    lo, hi = np.percentile(ys, [2,98])
+    if 30.5 < radius < 34 and 54 <= hi-lo <= 61:
+        cy, radius = (lo+hi)/2, (hi-lo)/2+1.5
+    if not (27 <= radius <= 34 and left-8 <= cx+x0 <= right+8 and abs(cy+y0-241) < 10):
+        return
+    yy,xx = np.ogrid[:blue.shape[0],:blue.shape[1]]
+    rr = np.hypot(xx-cx,yy-cy)
+    rim = (rr>radius-4) & (rr<radius)
+    cyan = blue & (g>150) & (b>209)
+    for side in (yy<top-y0, yy>=bottom-y0):
+        arc = rim & side
+        if arc.sum() < 45 or (cyan & arc).sum() < .22*arc.sum() or (blue & arc).sum() < .5*arc.sum():
+            return
+    visible = rim & ((yy < top-y0) | (yy >= bottom-y0))
+    return round(cx+x0), round(cy+y0), float(blue[visible].mean())
+
+
 class OrbDetector:
     def __init__(self):
         data = np.load(ROOT / "orb_model.npz")
@@ -211,6 +268,10 @@ class OrbDetector:
                     results.append((float(m[y,x]), cx/480, cy/264, patch, shape_match))
         scores = features([r[3] for r in results]) @ self.w + self.b if results else ()
         accepted_hits = list(self.white.find(frame))
+        hidden = augment_blue_orb(frame)
+        if hidden:
+            x, y, rim_fraction = hidden
+            accepted_hits.append((x/1920, y/1057, rim_fraction, 72))
         for i,score in enumerate(scores):
             corr, x, y, patch, shape_match = results[i]
             accepted = score > (4.5 if corr<=.49 else 1.73)

@@ -563,6 +563,7 @@ class BoardPlan:
         self.blocked_reason = ""
         self.free_reads = 0
         self.pending_pair = None
+        self.waiting_recipes = {}
         self.equipment_learner = None
         self.failed = {}
         self.merge_failed = set()
@@ -1402,12 +1403,39 @@ class BoardPlan:
     def gear_holders(self, item, candidates):
         def record(p):
             return self.memory.lookup(p, True, self.roles.get(p))
+        route = getattr(getattr(self, "formation_coach", None), "primary", None)
+        base = item.removeprefix("聖光").removeprefix("光明")
+        if (route or self.guide.comp) and base != "竊賊手套":
+            known = [p for p in candidates if self.roles.get(p) in self.stats]
+            if known:
+                candidates = known
+            if base in PROXIMITY_ITEMS:
+                candidates = [p for p in candidates if 0 < self.stats.get(
+                    self.roles.get(p), {}).get("range", 0) <= 2 and base not in record(p).gear]
+            # A short-range carry and a real tank can occupy the same row.
+            # Consult this unit's builds before range or the current carry fallback.
+            fits = {p: self.guide.holder_fit(base, self.roles.get(p)) for p in candidates}
+            best = max(fits.values(), default=0)
+            if best:
+                return [p for p in candidates if fits[p] == best]
+            if base in TANK_ITEMS or base in {"適性神盔", "振奮盔甲", "保衛者之誓", "皇冠守衛"}:
+                tanks = [p for p in candidates if self.guide.holder_role(self.roles.get(p)) == "坦"
+                         or (self._frontline_holder(self.roles.get(p))
+                             and self.guide.holder_role(self.roles.get(p)) != "C")]
+                if tanks or base == "適性神盔":
+                    return tanks
+                if self.guide.comp:
+                    candidates = [p for p in candidates if self.guide.holder_role(self.roles.get(p)) != "C"]
+            elif base in {"無盡之刃", "最後耳語", "死神之刃", "海妖之怒", "鬼索的狂暴之刃"}:
+                candidates = [p for p in candidates if self.guide.holder_role(self.roles.get(p)) != "坦"
+                              and not any(tag in self.labels.get(self.roles.get(p), "")
+                                          for tag in ("法師", "魔攻", "坦克"))]
         return gear_holders(item, candidates,
                             lambda p: self.stats.get(self.roles.get(p), {}).get("range"),
                             lambda p: record(p).gear,
                             lambda p: (record(p).slots or p in self.itemized or p in self.visible_items
                                        or self.same_tile(p, self.equipment_slots) is not None),
-                            route=getattr(getattr(self, "formation_coach", None), "primary", None),
+                            route=route,
                             identity=self.roles.get,
                             frontline=lambda p: self._frontline_holder(self.roles.get(p)))
 
@@ -1652,22 +1680,47 @@ class BoardPlan:
             if abs(p_pos[0] - bx) < 35 and abs(p_pos[1] - by) < 35:
                 self.pending_pair = None
 
+    def _recipe_stamp(self, pos):
+        name = self.roles.get(pos)
+        rec = self.memory.lookup(pos, True, name)
+        if name and rec.part and rec.gear_source == "component" and rec.equipped:
+            return name, rec.part, rec.equipped
+
     def equip(self,frame,board,strict=False):
         """兩件已知組件交給同一隻棋子，第一件移出道具欄後才送第二件；已失敗目標本回合自動跳過換人。"""
         parts = self.components(frame)
         avail_board = [p for p in board if not self._is_equip_blacklisted(p)]
         if not avail_board:
             return
+        counts = Counter(k for k, _ in parts)
         if self.pending_pair:
             need, pos, result = self.pending_pair
             pos = self.same_tile(pos, avail_board)
             if not pos or self.failed.get(need,0)>=2:
                 return
-            # 同類組件取最後一格，扣件後才不會被下一個相同圖示補位。
-            for kind,src in reversed(parts):
-                if kind==need:
-                    return "EQUIP",src,(pos[0],pos[1]+48),(kind,None,sum(k==kind for k,_ in parts),result)
-            return
+            if not counts[need]:
+                stamp = self._recipe_stamp(pos)
+                if not stamp:
+                    return
+                # Pandora can replace the partner between rounds. Never reuse
+                # the recipe by tile alone after a swap, sale or another drag.
+                self.waiting_recipes[stamp] = need, result
+                self.pending_pair = None
+                print(f"[配裝] {stamp[0]} 暫缺{COMPONENT_ITEMS[need]}，保留{result}，檢查其他持有人")
+        if not self.pending_pair and self.waiting_recipes:
+            for pos in avail_board:
+                stamp = self._recipe_stamp(pos)
+                if stamp in self.waiting_recipes:
+                    need, result = self.waiting_recipes[stamp]
+                    if counts[need] and self.failed.get(need,0)<2:
+                        self.pending_pair = need, pos, result
+                        del self.waiting_recipes[stamp]
+                        break
+        if self.pending_pair:
+            need, pos, result = self.pending_pair
+            pos = self.same_tile(pos, avail_board)
+            src = next(src for kind,src in reversed(parts) if kind==need)
+            return "EQUIP",src,(pos[0],pos[1]+48),(need,None,counts[need],result)
         # 第二件未扣時，原持有人身上仍有散件。再送另一組的第一件會先與舊件合成。
         # 既有合裝的第二件在上方獨立處理，不能因散件佔第三格而擋下。
         avail_board = [p for p in avail_board
@@ -1737,9 +1790,19 @@ class BoardPlan:
                                                             holder_rank(p),
                                                             self.priority(self.roles.get(p))))
                     fallback = "EQUIP",src,(x,y+48),key
-                    if policy is None:
-                        return fallback
                 candidates.extend(("EQUIP", src, (x, y+48), key) for x,y in sorted(targets))
+        if candidates and (self.guide.comp or (coach and coach.primary)):
+            def preference(plan):
+                x, y = plan[2]
+                pos = x, y-48
+                name = self.roles.get(pos)
+                item = plan[3][3]
+                gear = self.memory.lookup(pos, True, name).gear
+                return (item not in gear, self.guide.holder_fit(item, name))
+            best = max(map(preference, candidates))
+            candidates = [plan for plan in candidates if preference(plan) == best]
+            if fallback not in candidates:
+                fallback = candidates[0]
         if policy is not None:
             try:
                 return policy.choose(self, parts, candidates, fallback)
