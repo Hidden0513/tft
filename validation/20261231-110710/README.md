@@ -7,8 +7,8 @@
 | 階段 | 能確認的範圍 |
 |---|---|
 | 本場實戰 | Git 基底 `6cfbe5d` 加當時本機的選秀及晶球修正。24576 PPO `09889e00`，唯讀。 |
-| 賽後修正 | 本機工作區修改後跑了 [798 項離線測試](offline.txt#L230-L233)，全部通過。沒有修後實戰。 |
-| 本次推送 | 文件及文字紀錄。未包含未提交程式、測試原始碼、圖片與權重。PPO、配裝及晶球模型驗收前後 SHA-256 一致。 |
+| 賽後修正 | [87af26e](https://github.com/Hidden0513/tft/commit/87af26e1e850ae5027a5c07121bf2166e2701d48) 收錄 5 個程式檔和 3 個測試檔。[798 項離線測試](offline.txt#L230-L233) 通過，提交前重跑也全部通過。尚無修後實戰。 |
+| 驗收資料 | `9b7d9a8` 收錄本場文件及文字紀錄，原始截圖和模型權重留在本機。PPO、配裝及晶球模型驗收前後 SHA-256 一致。 |
 
 [對局 log](ranked.log.txt) 共 2,678 行，保留原行號，兩處族群目錄識別碼已遮蔽。[事件紀錄](metrics.tsv) 共 2,009 行，第一欄是 Unix 秒，第二欄是訊息或事件名，後續欄位依事件種類而定。搜尋 `-pair`、`-mark`、`-track`、`-click` 可對照選秀，搜尋 `-orb` 可查晶球。晶球落點採 1920×1057 標準座標，選秀的實際滑鼠落點依遊戲視窗尺寸換算。截圖回放數據來自本機存檔，文字資料無法重跑影像辨識。
 
@@ -25,9 +25,9 @@
 
 三輪選秀分別右鍵 6、7、5 次，進入抵達暫停後均無追點，沒有觸發追蹤中斷退出。畫面顯示 2-4、4-4 從下方直穿，可能在抵達判斷前已碰到近側棋子。全場另有 13 次換人、4 次上棋及 2 次站位操作記錄為成功。430 個 LIVE 迴圈最長 8.17 秒，[3-5 有一次商店 OCR 中止](ranked.log.txt#L1686-L1690)。未量遊戲 FPS。
 
-## 賽後本機修改和回放
+## 賽後修正和回放
 
 - **選秀**　`pc_tft_fly_v3_yolo.py` 以 `carousel_waypoint` 繞外圈，`DraftEvidence` 在標記短暫遮擋、誤碰時暫停追點。`DraftBook`、`draft_merge_unit` 用離場與回場雙幀追蹤升星格。兩組 3-5 回場畫面都定位到第 5 格，只供查名。
 - **晶球**　`tft_orbs.py` 及主程式的 `orb_point_blocked`、`orb_route` 遮蔽底座，過濾底座旁假血條，改點球心或下半部。241 張靜態畫面首輪有 216 張可點、25 張暫緩，重試 236 張可點、5 張暫緩，無落點在底座。上一批 `20261231-100334` 上緣遮擋的 18 張樣本有 17 張可繞行、1 張暫緩。未證實拾取獎勵。
 - **配裝**　`tft_strategy.py` 的 `Guide.holder_fit` 先查本陣該棋，再查跨陣同棋。`tft_board.py` 在模型選擇前過濾持有人，缺件時按棋名、散件和穿戴時間保留配方。`tft_live_bridge.py` 和主程式在有至少四件散件且不缺人口、未在騰位時提早檢查配裝。重建 4-2 已認名棋與淚、斗篷、魔棒時，規則選納瑟斯拿適性神盔。只給大劍和腰帶時，史特拉克仍給葛雷夫。
-- **回歸測試**　新增案例在本機 `test_tft_carousel.py`、`test_orb_pickup.py`、`test_equipment_learning.py`。取得相同工作區後可執行 `py -3.14 -X utf8 -m unittest discover -p "test_*.py"`。只拉本次文件提交，測試數會不同。
+- **回歸測試**　新增案例見 [選秀](../../test_tft_carousel.py)、[晶球](../../test_orb_pickup.py)、[配裝](../../test_equipment_learning.py)。在專案根目錄執行 `py -3.14 -X utf8 -m unittest test_tft_carousel test_orb_pickup test_equipment_learning` 可重跑這三組。完整測試使用 `py -3.14 -X utf8 -m unittest discover -p "test_*.py"`。
