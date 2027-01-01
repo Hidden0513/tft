@@ -523,5 +523,144 @@ class TestPPOEnv(unittest.TestCase):
         self.assertIsNone(normal_results(frame_2k, fallback_ocr_ranked))
 
 
+    def test_stage_a8_extended_dirty_match_gates_and_event_deduplication(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_pt = Path(td) / "ppo_extended_dirty.pt"
+            mem_brain = PPOBrain(self.shared.obs_dim, N_ACTIONS)
+            bridge = LiveCommanderBridge(brain="ppo", device="cpu", ppo_path=tmp_pt, ppo_brain=mem_brain)
+            env = TFTEnv(self.shared, 123)
+
+            def _fill_steps(n=18):
+                bridge.reset_match()
+                for _ in range(n):
+                    o = env.obs()
+                    m = env.mask()
+                    bridge.ppo_learner.record_step(o, m, int(np.flatnonzero(m)[0]), -0.1, 0.1)
+
+            # The 12/31 validation numbers are dirty and explain every new gate.
+            _fill_steps()
+            bridge.draft_confirmed_hits = 0
+            bridge.draft_misses = 2
+            bridge.draft_unconfirmed = 1
+            bridge.orb_unconfirmed_episodes = 15
+            bridge.gear_countdown_skips = 9
+            self.assertIsNone(bridge.on_match_end(2, final_gold=10, sell_misses=0))
+            self.assertEqual(bridge.ppo_learner.online_updates, 0)
+            for label in ("選秀未通過", "晶球流程未確認入帳", "配裝倒數略過"):
+                self.assertIn(label, bridge.last_skip_reason)
+            self.assertIn("15", bridge.last_skip_reason)
+            self.assertIn("9", bridge.last_skip_reason)
+
+            # Missing gear identifiers create a source gap and block learning.
+            _fill_steps()
+            self.assertFalse(bridge.record_gear_countdown_skip(None, "日炎"))
+            self.assertIsNone(bridge.on_match_end(2, final_gold=10, sell_misses=0))
+            self.assertEqual(bridge.ppo_learner.online_updates, 0)
+            self.assertIn("事件來源缺失", bridge.last_skip_reason)
+            self.assertIn("缺少回合或配方識別", bridge.last_skip_reason)
+
+            # One confirmed hit does not protect three combined draft failures.
+            bridge.reset_match()
+            bridge.draft_confirmed_hits = 1
+            bridge.draft_misses = 2
+            bridge.draft_unconfirmed = 1
+            dirty, reason = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertFalse(dirty)
+            self.assertIn("failures=3", reason)
+
+            # One orb episode, two gear skips, and one draft failure stay clean.
+            _fill_steps()
+            bridge.draft_confirmed_hits = 1
+            bridge.draft_misses = 1
+            bridge.draft_unconfirmed = 0
+            bridge.orb_unconfirmed_episodes = 1
+            bridge.gear_countdown_skips = 2
+            loss = bridge.on_match_end(2, final_gold=10, sell_misses=0)
+            self.assertIsNotNone(loss)
+            self.assertEqual(bridge.ppo_learner.online_updates, 1)
+
+            # Boundary checks for each new threshold.
+            bridge.reset_match()
+            bridge.draft_confirmed_hits = 1
+            bridge.draft_misses = 1
+            bridge.draft_unconfirmed = 1
+            clean, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertTrue(clean)
+            bridge.draft_unconfirmed = 2
+            dirty, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertFalse(dirty)
+            bridge.reset_match()
+            bridge.draft_confirmed_hits = 0
+            bridge.draft_misses = 1
+            bridge.draft_unconfirmed = 0
+            clean, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertTrue(clean)
+            bridge.draft_unconfirmed = 1
+            dirty, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertFalse(dirty)
+            bridge.reset_match()
+            bridge.draft_confirmed_hits = 1
+            bridge.draft_misses = 2
+            bridge.draft_unconfirmed = 0
+            clean, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertTrue(clean)
+            bridge.draft_unconfirmed = 1
+            dirty, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertFalse(dirty)
+            bridge.reset_match()
+            bridge.orb_unconfirmed_episodes = 1
+            clean, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertTrue(clean)
+            bridge.orb_unconfirmed_episodes = 2
+            dirty, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertFalse(dirty)
+            bridge.reset_match()
+            bridge.gear_countdown_skips = 2
+            clean, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertTrue(clean)
+            bridge.gear_countdown_skips = 3
+            dirty, _ = bridge.check_dirty_match(2, final_gold=10, sell_misses=0, valid_steps=15)
+            self.assertFalse(dirty)
+
+            # The live event adapters are idempotent and reset per match.
+            bridge.reset_match()
+            self.assertTrue(bridge.record_draft_outcome("未命中：前後棋名不符", event_id="3-4"))
+            self.assertFalse(bridge.record_draft_outcome("未命中：前後棋名不符", event_id="3-4"))
+            self.assertEqual(bridge.draft_misses, 1)
+            bridge.reset_match()
+            self.assertTrue(bridge.record_draft_outcome("未確認：回場棋名不可讀", event_id="3-5"))
+            self.assertTrue(bridge.record_draft_outcome("指定棋子命中", event_id="3-5"))
+            self.assertEqual(bridge.draft_confirmed_hits, 1)
+            self.assertEqual(bridge.draft_unconfirmed, 0)
+            bridge.reset_match()
+            self.assertTrue(bridge.record_draft_outcome("未確認：組件證據衝突", event_id="3-6"))
+            self.assertTrue(bridge.record_draft_outcome("未命中：前後棋名不符", event_id="3-6"))
+            self.assertEqual(bridge.draft_misses, 1)
+            self.assertEqual(bridge.draft_unconfirmed, 0)
+            bridge.reset_match()
+            self.assertTrue(bridge.record_draft_outcome("指定棋子命中", event_id="3-7"))
+            self.assertFalse(bridge.record_draft_outcome("未確認：回場棋名不可讀", event_id="3-7"))
+            self.assertEqual(bridge.draft_confirmed_hits, 1)
+            self.assertEqual(bridge.draft_unconfirmed, 0)
+            bridge.reset_match()
+            self.assertFalse(bridge.record_orb_episode(False, episode_id="unfinished", flow_finished=False))
+            self.assertEqual(bridge.orb_unconfirmed_episodes, 0)
+            self.assertTrue(bridge.record_orb_episode(False, episode_id="3-4:(100,200)"))
+            self.assertFalse(bridge.record_orb_episode(False, episode_id="3-4:(100,200)"))
+            self.assertEqual(bridge.orb_unconfirmed_episodes, 1)
+            self.assertTrue(bridge.record_gear_countdown_skip("3-4", "日炎"))
+            self.assertFalse(bridge.record_gear_countdown_skip("3-4", "日炎"))
+            self.assertEqual(bridge.gear_countdown_skips, 1)
+            self.assertFalse(bridge.record_gear_countdown_skip(None, "日炎"))
+            self.assertEqual(bridge.gear_countdown_skips, 1)
+            self.assertTrue(bridge.event_source_gaps)
+            bridge.reset_match()
+            self.assertEqual(bridge.draft_confirmed_hits, 0)
+            self.assertEqual(bridge.draft_misses, 0)
+            self.assertEqual(bridge.draft_unconfirmed, 0)
+            self.assertEqual(bridge.orb_unconfirmed_episodes, 0)
+            self.assertEqual(bridge.gear_countdown_skips, 0)
+            self.assertFalse(bridge.event_source_gaps)
+
 if __name__ == "__main__":
     unittest.main()

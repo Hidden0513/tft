@@ -68,6 +68,10 @@ SWAP_COOLDOWN_ROUNDS = 2
 MIN_CLEAN_MATCH_STEPS = 15
 MAX_CLEAN_SELL_MISSES = 3
 MAX_CLEAN_FINAL_GOLD = 80
+DRAFT_ZERO_HIT_FAILURES = 2
+MAX_DRAFT_FAILURES = 3
+MAX_ORB_UNCONFIRMED_EPISODES = 2
+MAX_GEAR_COUNTDOWN_SKIPS = 3
 
 
 @dataclass(frozen=True)
@@ -224,6 +228,17 @@ class LiveCommanderBridge:
         self.total_sell_misses: int = 0
         self._round_sell_misses_seen: int = 0
         self.last_observed_gold: Optional[int] = None
+        # These counters are fed by the live controller's existing verdicts.
+        # They intentionally do not perform OCR or infer an outcome here.
+        self.draft_confirmed_hits: int = 0
+        self.draft_misses: int = 0
+        self.draft_unconfirmed: int = 0
+        self.orb_unconfirmed_episodes: int = 0
+        self.gear_countdown_skips: int = 0
+        self._gear_countdown_skip_keys: set[tuple[str, str]] = set()
+        self._recorded_event_ids: set[tuple[str, str]] = set()
+        self._draft_event_outcomes: dict[str, str] = {}
+        self.event_source_gaps: list[str] = []
         self.last_skip_reason: str = ""
         self._last_recorded_sig: Optional[tuple[str, int, int]] = None
         self._match_settled: bool = False
@@ -302,22 +317,115 @@ class LiveCommanderBridge:
         valid_steps: Optional[int] = None,
     ) -> tuple[bool, str]:
         """檢查對局是否受手腳故障或殘局汙染；回傳 (is_clean, skip_reason)。"""
+        reasons: list[str] = []
         if not rank_confirmed or rank not in RANK_REWARDS:
-            return False, "名次未經雙幀確認或無效"
+            reasons.append(
+                f"名次未經雙幀確認或無效(rank_confirmed={rank_confirmed}, rank={rank}, "
+                "threshold=rank_confirmed=True且rank∈1..8)"
+            )
         eff_misses = self.total_sell_misses if sell_misses is None else int(sell_misses)
         if eff_misses >= MAX_CLEAN_SELL_MISSES:
-            return False, f"賣出重認失敗過多(sell_misses={eff_misses}>={MAX_CLEAN_SELL_MISSES})"
+            reasons.append(f"賣出重認失敗過多(sell_misses={eff_misses}>={MAX_CLEAN_SELL_MISSES})")
         eff_gold = self.last_observed_gold if final_gold is None else int(final_gold)
         if eff_gold is not None and eff_gold > MAX_CLEAN_FINAL_GOLD:
-            return False, f"結算殘留金幣過高(gold={eff_gold}>{MAX_CLEAN_FINAL_GOLD}，疑似手腳鎖死)"
+            reasons.append(f"結算殘留金幣過高(gold={eff_gold}>{MAX_CLEAN_FINAL_GOLD}，疑似手腳鎖死)")
         eff_steps = (
             (len(self.ppo_learner.act_buf) if self.ppo_learner is not None else 0)
             if valid_steps is None
             else int(valid_steps)
         )
         if eff_steps < MIN_CLEAN_MATCH_STEPS:
-            return False, f"有效決策步數不足(steps={eff_steps}<{MIN_CLEAN_MATCH_STEPS})"
-        return True, ""
+            reasons.append(f"有效決策步數不足(steps={eff_steps}<{MIN_CLEAN_MATCH_STEPS})")
+
+        draft_failures = self.draft_misses + self.draft_unconfirmed
+        if ((self.draft_confirmed_hits == 0 and draft_failures >= DRAFT_ZERO_HIT_FAILURES)
+                or draft_failures >= MAX_DRAFT_FAILURES):
+            reasons.append(
+                "選秀未通過("
+                f"draft_confirmed_hits={self.draft_confirmed_hits}, "
+                f"draft_misses={self.draft_misses}, "
+                f"draft_unconfirmed={self.draft_unconfirmed}, "
+                f"failures={draft_failures}, "
+                f"threshold=zero_hit+{DRAFT_ZERO_HIT_FAILURES}或failures>={MAX_DRAFT_FAILURES})"
+            )
+        if self.orb_unconfirmed_episodes >= MAX_ORB_UNCONFIRMED_EPISODES:
+            reasons.append(
+                f"晶球流程未確認入帳(orb_unconfirmed_episodes={self.orb_unconfirmed_episodes}"
+                f">={MAX_ORB_UNCONFIRMED_EPISODES})"
+            )
+        if self.gear_countdown_skips >= MAX_GEAR_COUNTDOWN_SKIPS:
+            reasons.append(
+                f"配裝倒數略過(gear_countdown_skips={self.gear_countdown_skips}"
+                f">={MAX_GEAR_COUNTDOWN_SKIPS}，以回合＋配方去重)"
+            )
+        if self.event_source_gaps:
+            reasons.append(
+                "事件來源缺失(" + "; ".join(self.event_source_gaps)
+                + "; threshold=event_source_gaps非空)"
+            )
+        return (not reasons, "；".join(reasons))
+
+    def record_draft_outcome(self, verdict: str, *, event_id: Optional[str] = None) -> bool:
+        """記錄選秀結果，允許同一事件由未確認升級為最終判定。"""
+        if verdict == "指定棋子命中":
+            outcome = "hit"
+        elif str(verdict).startswith("未命中"):
+            outcome = "miss"
+        else:
+            outcome = "unconfirmed"
+        if event_id is None:
+            if outcome == "hit":
+                self.draft_confirmed_hits += 1
+            elif outcome == "miss":
+                self.draft_misses += 1
+            else:
+                self.draft_unconfirmed += 1
+            return True
+        event_key = str(event_id)
+        prior = self._draft_event_outcomes.get(event_key)
+        if prior in ("hit", "miss"):
+            # A final verdict is sticky. A later OCR miss must not erase it.
+            return False
+        if prior == outcome:
+            return False
+        if prior == "unconfirmed":
+            self.draft_unconfirmed -= 1
+        if outcome == "hit":
+            self.draft_confirmed_hits += 1
+        elif outcome == "miss":
+            self.draft_misses += 1
+        else:
+            self.draft_unconfirmed += 1
+        self._draft_event_outcomes[event_key] = outcome
+        return True
+
+    def record_orb_episode(self, confirmed: bool, *, episode_id: Optional[str] = None,
+                           flow_finished: bool = True) -> bool:
+        """在既有拾取流程明确结束後記錄未確認入帳，絕不以點擊次數替代。"""
+        if not flow_finished:
+            return False
+        key = ("orb", str(episode_id)) if episode_id is not None else None
+        if key is not None and key in self._recorded_event_ids:
+            return False
+        if key is not None:
+            self._recorded_event_ids.add(key)
+        if not confirmed:
+            self.orb_unconfirmed_episodes += 1
+        return True
+
+    def record_gear_countdown_skip(self, round_id: Optional[str], recipe: Optional[str]) -> bool:
+        """記錄配裝倒數略過，只有既有回合與配方識別都存在才計數。"""
+        if not round_id or not recipe:
+            detail = "配裝倒數略過缺少回合或配方識別，未計數"
+            if detail not in self.event_source_gaps:
+                self.event_source_gaps.append(detail)
+            return False
+        key = (str(round_id), str(recipe))
+        if key in self._gear_countdown_skip_keys:
+            return False
+        self._gear_countdown_skip_keys.add(key)
+        self.gear_countdown_skips = len(self._gear_countdown_skip_keys)
+        return True
 
     def on_match_end(
         self,
@@ -391,6 +499,15 @@ class LiveCommanderBridge:
         self.total_sell_misses = 0
         self._round_sell_misses_seen = 0
         self.last_observed_gold = None
+        self.draft_confirmed_hits = 0
+        self.draft_misses = 0
+        self.draft_unconfirmed = 0
+        self.orb_unconfirmed_episodes = 0
+        self.gear_countdown_skips = 0
+        self._gear_countdown_skip_keys.clear()
+        self._recorded_event_ids.clear()
+        self._draft_event_outcomes.clear()
+        self.event_source_gaps.clear()
         self.last_skip_reason = ""
         self._last_recorded_sig = None
         self._match_settled = False

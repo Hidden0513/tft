@@ -5630,6 +5630,9 @@ def main():
                                   f"庫存吻合={extra_item}，未確認拿到指定棋子")
                             if not inspect_return or not snapshots or not safe():
                                 print(f"[選秀結果] {draft} 未確認：新增格不明或已中止")
+                                if live_bridge is not None:
+                                    live_bridge.record_draft_outcome("未確認：新增格不明或已中止",
+                                                                      event_id=str(draft))
                                 continue
                         scan_cap = scan_budget_for_round(stage, gold, hp)
                         # One field identity and one reserve identity can both be
@@ -5787,6 +5790,8 @@ def main():
                             print(f"[選秀驗收] {draft} {'合星' if merged else '新增'}位置={(ux,uy)} 場上={field} 棋名={name} {name_status} "
                                   f"持裝={component} 目標組件={target_kind} 持裝吻合={matched} "
                                   f"庫存吻合={extra_item} 目標棋名={target_name} 結果={verdict}")
+                            if live_bridge is not None:
+                                live_bridge.record_draft_outcome(verdict, event_id=str(draft))
                             continue
                         def _sell_bench_anvil(ax, ay, reason, *, confirmed=None):
                             indicate("SELL", "開啟鐵砧")
@@ -6096,6 +6101,16 @@ def main():
                                     if orb_stuck[sk] >= 2:
                                         orb_ignore.append(ball[:2])
                                         print(f"[金幣] {stage} 連續多回合未消失，將 ({x},{y}) 加入本場假目標略過名單")
+                            if (live_bridge is not None and kind == "晶球"
+                                    and (orb_confirmed or (orb_tries[key] >= 2 and not orb_confirmed))):
+                                # orb_tries reaching the existing retry cap, or a confirmed
+                                # disappearance is the explicit end of this pickup episode.
+                                # A full-bench handoff only defers the episode.
+                                live_bridge.record_orb_episode(
+                                    orb_confirmed,
+                                    episode_id=f"{stage}:{key}",
+                                    flow_finished=True,
+                                )
                             if live_bridge is not None and live_bridge.think_engine.power_search:
                                 shop_turns.picked_up(kind, orb_confirmed, orb_tries[key], board_plan.blocked)
                             break
@@ -6197,6 +6212,9 @@ def main():
                                     fit = board_plan.guide.holder_fit(item, holder)
                                     print(f"[配裝] {stage} 棋子={holder} 裝備={item} 依據={('通用','跨陣同棋','本陣同棋')[fit]}")
                                 if board_time_short(plan, remaining):
+                                    if (live_bridge is not None and plan and plan[0] == "EQUIP"):
+                                        recipe = plan[3][3] if len(plan) > 3 and len(plan[3]) > 3 else None
+                                        live_bridge.record_gear_countdown_skip(stage, recipe)
                                     print(f"[備戰倒數] {stage} 取幀剩{remaining}秒，略過耗時操作 {plan[0]}")
                                     plan = None
                                 # 同一筆送出前攔截後讓出一輪，避免一直重讀同一格擋住其他操作。
@@ -6215,6 +6233,9 @@ def main():
                                     if plan != _pick_board_plan(fresh) or not safe():
                                         continue
                                     if board_time_short(plan, short_countdown(fresh, stage)):
+                                        if live_bridge is not None and plan[0] == "EQUIP":
+                                            recipe = plan[3][3] if len(plan) > 3 and len(plan[3]) > 3 else None
+                                            live_bridge.record_gear_countdown_skip(stage, recipe)
                                         print(f"[備戰倒數] {stage} 新幀時間不足，不送出 {plan[0]}")
                                         continue
                                     code,(x,y),(tx,ty),key = plan
