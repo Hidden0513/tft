@@ -427,6 +427,20 @@ class LiveCommanderBridge:
         self.gear_countdown_skips = len(self._gear_countdown_skip_keys)
         return True
 
+    def gate_summary(
+        self, rank: int, *, is_clean: bool, final_gold: Optional[int],
+        sell_misses: int, valid_steps: int, updated: bool,
+    ) -> str:
+        """單行結算摘要。選秀依序為命中、未命中、未確認，缺失來源詳見 reason。"""
+        reason = " ".join(self.last_skip_reason.splitlines()) or "-"
+        return (
+            f"[防污染閘門] rank={rank} clean={is_clean} "
+            f"draft={self.draft_confirmed_hits}/{self.draft_misses}/{self.draft_unconfirmed} "
+            f"orb={self.orb_unconfirmed_episodes} gear={self.gear_countdown_skips} "
+            f"gaps={len(self.event_source_gaps)} sell_misses={sell_misses} "
+            f"gold={final_gold} steps={valid_steps} updated={updated} reason={reason}"
+        )
+
     def on_match_end(
         self,
         rank: int,
@@ -439,7 +453,11 @@ class LiveCommanderBridge:
         if self._match_settled:
             return None
         if self.active_brain == "ppo" and self.ppo_learner is not None:
+            # 更新和回滾都會清空軌跡，先保留本場實際送進閘門的數字。
             n_steps = len(self.ppo_learner.act_buf)
+            updates_before = self.ppo_learner.online_updates
+            final_gold = self.last_observed_gold if final_gold is None else int(final_gold)
+            sell_misses = self.total_sell_misses if sell_misses is None else int(sell_misses)
             is_clean, reason = self.check_dirty_match(
                 rank,
                 rank_confirmed=rank_confirmed,
@@ -448,20 +466,25 @@ class LiveCommanderBridge:
                 valid_steps=n_steps,
             )
             self._match_settled = True
-            if not is_clean:
-                self.last_skip_reason = reason
-                print(f"[PPO大腦][防汙染] 跳過本場線上更新並回滾快照：{reason}")
-                self.ppo_learner.restore_snapshot()
-                return None
-            self.last_skip_reason = ""
-            term_r = RANK_REWARDS[rank] / 10.0
-            loss = self.ppo_learner.finish_episode_update(
-                terminal_reward=term_r,
-                min_steps=MIN_CLEAN_MATCH_STEPS,
-                epochs=2,
-            )
-            self.persist_ppo(f"完賽第 {rank} 名 ({n_steps} 步決策)")
-            return loss
+            self.last_skip_reason = reason
+            try:
+                if not is_clean:
+                    print(f"[PPO大腦][防汙染] 跳過本場線上更新並回滾快照：{reason}")
+                    self.ppo_learner.restore_snapshot()
+                    return None
+                term_r = RANK_REWARDS[rank] / 10.0
+                loss = self.ppo_learner.finish_episode_update(
+                    terminal_reward=term_r,
+                    min_steps=MIN_CLEAN_MATCH_STEPS,
+                    epochs=2,
+                )
+                self.persist_ppo(f"完賽第 {rank} 名 ({n_steps} 步決策)")
+                return loss
+            finally:
+                print(self.gate_summary(
+                    rank, is_clean=is_clean, final_gold=final_gold, sell_misses=sell_misses,
+                    valid_steps=n_steps, updated=self.ppo_learner.online_updates > updates_before,
+                ))
         if rank in RANK_REWARDS:
             self._match_settled = True
         return None

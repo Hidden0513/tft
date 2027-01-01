@@ -1,4 +1,6 @@
 import tempfile
+from contextlib import redirect_stdout
+from io import StringIO
 from types import SimpleNamespace
 import unittest
 from pathlib import Path
@@ -530,6 +532,14 @@ class TestPPOEnv(unittest.TestCase):
             bridge = LiveCommanderBridge(brain="ppo", device="cpu", ppo_path=tmp_pt, ppo_brain=mem_brain)
             env = TFTEnv(self.shared, 123)
 
+            def _settle(**kwargs):
+                with redirect_stdout(StringIO()) as output:
+                    loss = bridge.on_match_end(2, **kwargs)
+                    self.assertIsNone(bridge.on_match_end(2, **kwargs))
+                lines = [s for s in output.getvalue().splitlines() if s.startswith("[防污染閘門]")]
+                self.assertEqual(len(lines), 1, output.getvalue())
+                return loss, lines[0]
+
             def _fill_steps(n=18):
                 bridge.reset_match()
                 for _ in range(n):
@@ -544,7 +554,10 @@ class TestPPOEnv(unittest.TestCase):
             bridge.draft_unconfirmed = 1
             bridge.orb_unconfirmed_episodes = 15
             bridge.gear_countdown_skips = 9
-            self.assertIsNone(bridge.on_match_end(2, final_gold=10, sell_misses=0))
+            loss, line = _settle(final_gold=10, sell_misses=0)
+            self.assertIsNone(loss)
+            self.assertEqual(line, "[防污染閘門] rank=2 clean=False draft=0/2/1 orb=15 gear=9 "
+                             "gaps=0 sell_misses=0 gold=10 steps=18 updated=False reason=" + bridge.last_skip_reason)
             self.assertEqual(bridge.ppo_learner.online_updates, 0)
             for label in ("選秀未通過", "晶球流程未確認入帳", "配裝倒數略過"):
                 self.assertIn(label, bridge.last_skip_reason)
@@ -554,7 +567,10 @@ class TestPPOEnv(unittest.TestCase):
             # Missing gear identifiers create a source gap and block learning.
             _fill_steps()
             self.assertFalse(bridge.record_gear_countdown_skip(None, "日炎"))
-            self.assertIsNone(bridge.on_match_end(2, final_gold=10, sell_misses=0))
+            loss, line = _settle(final_gold=10, sell_misses=0)
+            self.assertIsNone(loss)
+            self.assertIn("clean=False draft=0/0/0 orb=0 gear=0 gaps=1 ", line)
+            self.assertIn("updated=False reason=事件來源缺失(配裝倒數略過缺少回合或配方識別", line)
             self.assertEqual(bridge.ppo_learner.online_updates, 0)
             self.assertIn("事件來源缺失", bridge.last_skip_reason)
             self.assertIn("缺少回合或配方識別", bridge.last_skip_reason)
@@ -575,8 +591,21 @@ class TestPPOEnv(unittest.TestCase):
             bridge.draft_unconfirmed = 0
             bridge.orb_unconfirmed_episodes = 1
             bridge.gear_countdown_skips = 2
-            loss = bridge.on_match_end(2, final_gold=10, sell_misses=0)
+            bridge.last_observed_gold = 10
+            bridge.total_sell_misses = 1
+            loss, line = _settle()
+            self.assertEqual(line, "[防污染閘門] rank=2 clean=True draft=1/1/0 orb=1 gear=2 "
+                             "gaps=0 sell_misses=1 gold=10 steps=18 updated=True reason=-")
             self.assertIsNotNone(loss)
+            self.assertEqual(bridge.ppo_learner.online_updates, 1)
+
+            # A previous update must not count again. Explicit zeros override observed values.
+            _fill_steps(14)
+            bridge.last_observed_gold = 90
+            bridge.total_sell_misses = 3
+            loss, line = _settle(final_gold=0, sell_misses=0)
+            self.assertIsNone(loss)
+            self.assertIn("sell_misses=0 gold=0 steps=14 updated=False reason=有效決策步數不足", line)
             self.assertEqual(bridge.ppo_learner.online_updates, 1)
 
             # Boundary checks for each new threshold.
