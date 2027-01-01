@@ -56,6 +56,16 @@ class ShopResultTests(unittest.TestCase):
                             self.assertEqual(self.capture.call_count, 3)
                             self.assertEqual(self.clock.sleep.call_args_list[-3].args, (delay,))
 
+    def test_receipts_keep_only_independent_confirmed_frames(self):
+        a, b = self.clear(1), self.clear(1)
+        for final in (a, b):
+            receipts = []
+            ok, *_ = tft.verify_shop_result(self.before, 1, 50, "3-5", None,
+                                          Mock(side_effect=[self.before, a, final]),
+                                          self.guard, .16, confirmed_frames=receipts)
+            self.assertTrue(ok)
+            self.assertEqual(list(map(id, receipts)), [] if final is a else [id(a), id(b)])
+
     def test_receipt_ignores_xp_animation_but_rechecks_changed_button(self):
         first = self.clear(2)
         for y in (920, 1010):

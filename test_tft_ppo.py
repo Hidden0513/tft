@@ -524,7 +524,6 @@ class TestPPOEnv(unittest.TestCase):
 
         self.assertIsNone(normal_results(frame_2k, fallback_ocr_ranked))
 
-
     def test_stage_a8_extended_dirty_match_gates_and_event_deduplication(self):
         with tempfile.TemporaryDirectory() as td:
             tmp_pt = Path(td) / "ppo_extended_dirty.pt"
@@ -690,6 +689,7 @@ class TestPPOEnv(unittest.TestCase):
             self.assertEqual(bridge.orb_unconfirmed_episodes, 0)
             self.assertEqual(bridge.gear_countdown_skips, 0)
             self.assertFalse(bridge.event_source_gaps)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -389,6 +389,29 @@ class FormationTests(unittest.TestCase):
             result = self.economy([names[10]],bench=bars,blocked_orb=True)
             self.assertEqual(result.sell_target[2], names[9])
 
+    def test_solo_leveling_constrains_simulation_until_two_seven(self):
+        self.board.solo_start = "2-1"
+        self.board.roles = {(620,441):self.names(1)[0]}
+        self.board.known = {408:self.names(1)[1],529:self.names(1)[2]}
+        self.bridge.last_level = 4
+        def review(stage):
+            return self.bridge.decide_economy(
+                self.board,None,[self.names(1)[3]],40,4,[],stage=stage,hp=85,
+                board_positions=list(self.board.roles),board_full_ui=True,
+                bench_positions=[(408,690),(529,690)])
+        with patch.object(self.engine,"_simulate_best_board_fill",
+                          wraps=self.engine._simulate_best_board_fill) as fill:
+            for stage in ("2-1","2-3","2-6"):
+                self.assertNotEqual(review(stage).act_code,"F_LEVEL")
+                self.assertIn("單人限制=True",self.bridge.economy_trace)
+                self.assertTrue(fill.called)
+                self.assertEqual({c.args[2] for c in fill.call_args_list},{1})
+                self.assertEqual(self.bridge.last_level,4)
+                fill.reset_mock()
+            review("2-7")
+            self.assertIn("升等可用=True",self.bridge.economy_trace)
+            self.assertEqual(fill.call_args_list[0].args[2],4)
+
     def test_low_health_full_bench_uses_funded_upgrade_before_sale(self):
         bars = [(408+121*i,690) for i in range(9)]
         self.board.roles = {(500+i*115,441):n for i,n in enumerate(self.names(4)[:7])}
@@ -404,6 +427,8 @@ class FormationTests(unittest.TestCase):
             result = plan()
             self.assertEqual(result.act_code,"F_LEVEL",self.bridge.economy_trace)
             self.assertEqual(result.level_clicks,11)
+            self.assertNotEqual(plan(19).act_code,"F_LEVEL")
+            self.assertEqual(plan(24).act_code,"F_LEVEL")
             self.assertNotEqual(plan(6).act_code,"F_LEVEL")
             self.assertEqual(plan(blocked=True).act_code,"SELL")
 

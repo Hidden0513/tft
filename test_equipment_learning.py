@@ -51,12 +51,58 @@ class TestEquipmentLearning(unittest.TestCase):
         self.assertEqual(b.guide.holder_fit("史特拉克手套","葛雷夫"), 2)
         self.assertEqual(b.guide.holder_fit("適性神盔","葛雷夫"), 0)
 
+    def test_defensive_fallback_does_not_force_items_onto_backliners(self):
+        b = self.board
+        b.guide.choose("古典")
+        p, q = b.roles
+        tank = (903,353)
+        b.roles = {p:"睿娜妲．格萊斯克", q:"伊澤瑞爾", tank:"卡桑帝"}
+        for item in ("石像鬼磐核", "保衛者之誓"):
+            self.assertEqual(b.gear_holders(item,[p,q]), [])
+            self.assertIsNone(b.pick_special_target(dict(kind="equip",name=item),[p,q]))
+            self.assertEqual(b.gear_holders(item,[p,q,tank]), [tank])
+        self.parts = [(3,(32,330)),(2,(32,383))]
+        self.assertFalse(b.equip(None,[p,q]))
+
+    def test_special_title_must_confirm_clipped_item(self):
+        b = self.board
+        def rows(name, prob=.96):
+            return [(name,None,prob)]
+        for fragment, title in (("賊手套","竊賊手套"),("無之力","無盡之力")):
+            first = b.classify_special_tooltip(rows(fragment)+rows("攻擊速度"))
+            self.assertEqual(first["kind"],"unknown")
+            self.assertIs(b.special_from_title(first,rows(title,.7)),first)
+            self.assertIs(b.special_from_title(first,rows("虛空之門")),first)
+            self.assertEqual(b.special_from_title(first,rows(title))["kind"],"equip")
+        for fragment, title in (("重器","重鑄器"),("平底","平底鍋")):
+            first = b.classify_special_tooltip(rows(fragment))
+            self.assertEqual(b.special_from_title(first,rows(title))["kind"],"ignore")
+        self.assertEqual(b.classify_special_tooltip(rows("2")+rows("攻擊速度"))["kind"],"unknown")
+        utility = b.classify_special_tooltip(rows("5")+rows("裝備拆卸器"))
+        self.assertEqual((utility["kind"],utility["name"]),("ignore","裝備拆卸器"))
+
+    def test_glove_retry_needs_complete_title_and_empty_holder(self):
+        b = self.board
+        clipped = b.classify_special_tooltip([("賊手套",None,.9)])
+        retry = b.classify_special_tooltip([("竊賊手套",None,.91)])
+        self.assertEqual(b.resolve_special_retry(clipped,retry)["kind"],"equip")
+        for rows in ([("竊賊手套",None,.7)],[("說明",None,.9),("竊賊手套",None,.95)]):
+            self.assertEqual(b.resolve_special_retry(clipped,b.classify_special_tooltip(rows))["kind"],"unknown")
+        self.assertEqual(b.resolve_special_retry(dict(clipped,name="手套"),retry)["kind"],"unknown")
+        p,q = b.roles
+        b.equipment_slots[p] = 1
+        self.assertEqual(b.pick_special_target(retry,[p,q]),q)
+
     def test_early_equipment_window_has_a_budget_and_rechecks_partner(self):
         from pc_tft_fly_v3_yolo import equipment_window
         b = self.board
         field = list(b.roles)
         self.assertTrue(equipment_window(b,None,field,[]))
         self.assertFalse(equipment_window(b,None,field,["EQUIP_WINDOW"]))
+        self.parts = [(5,(32,330)),(3,(32,383))]
+        self.assertFalse(equipment_window(b,None,field,[]))
+        self.assertTrue(equipment_window(b,None,field,[],urgent=True))
+        self.assertFalse(equipment_window(b,None,field,["EQUIP_WINDOW"],urgent=True))
         self.parts = [(8,(32,330))]
         self.assertFalse(equipment_window(b,None,field,[]))
         b.pending_pair = (8,field[0],"無盡之刃")

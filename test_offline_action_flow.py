@@ -381,7 +381,14 @@ class OfflineActionFlow(unittest.TestCase):
         self.bridge.on_level_click.assert_not_called()
 
     def test_full_bench_sale_returns_to_orb_before_next_economy_decision(self):
+        self._full_bench_sale(None)
+
+    def test_sale_for_visible_shop_unit_reprices_once_after_orb(self):
+        self._full_bench_sale("凱爾")
+
+    def _full_bench_sale(self, target):
         self.tick = 3
+        self.bridge.deliberate_background.return_value = ([0.]*24, None)
         self.board.known[408] = "布郎姆"
         self.board.pressure_inspection = Mock(return_value=None)
         base_frame = self.frame
@@ -407,18 +414,27 @@ class OfflineActionFlow(unittest.TestCase):
                 else:
                     self.assertLess(abs(self.xy[0]-910), 18)
                     self.events.append("orb")
-                    self.looted = self.stop = "sell" in self.events
+                    self.looted = "sell" in self.events
+                    self.stop = self.looted and not target
                 return 1
             return self.send(count, ptr, size)
         self.desktop.SendInput.side_effect = send
         def decide(*args, **kw):
+            if target and self.events == ["orb","sell","orb"]:
+                self.assertFalse(kw["blocked_orb"])
+                self.assertNotIn(target,args[2])
+                self.events.append("reprice")
+                self.stop = True
+                return NS(act_code="WAIT", sell_target=None, summary="WAIT",
+                          review_board=False, neural_24=[0.]*24)
             self.assertEqual(self.events, ["orb"], self.output.getvalue()[-900:])
             self.assertTrue(kw["blocked_orb"])
             return NS(act_code="SELL", sell_target=(408,738,"布郎姆","晶球"),
-                      summary="晶球", neural_24=[0.]*24)
+                      summary="晶球", neural_24=[0.]*24, review_shop_for=target)
         self.bridge.decide_economy.side_effect = decide
         self.run_loop()
-        self.assertEqual(self.events, ["orb","sell","orb"], self.output.getvalue()[-900:])
+        expected = ["orb","sell","orb","reprice"] if target else ["orb","sell","orb"]
+        self.assertEqual(self.events, expected, self.output.getvalue()[-900:])
         self.bridge.confirmed_sale.assert_called_once_with("布郎姆")
 
     def test_simultaneous_income_does_not_lose_bought_unit(self):

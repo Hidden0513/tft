@@ -7,6 +7,26 @@ import tft_auto_queue as queue
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_lone_one_hp_requires_unique_gold_badge_when_ocr_misses(self):
+        img=np.zeros((1440,2560,3),np.uint8)
+        def badge(y):
+            x=2404
+            img[y:y+21,x+4:x+9]=255
+            img[y+4:y+7,x:x+5]=255
+            img[y-13:y-11,x-16:x+26]=(60,110,135)
+            img[y+31:y+33,x-16:x+26]=(60,110,135)
+        badge(688)
+        engine=Mock(return_value=([],None))
+        self.assertEqual(agent.read_stage_hud(img,engine,17,False)[1],1)
+        img[688:709,2420:2427]=255
+        self.assertEqual(agent.read_stage_hud(img,engine,17,False)[1],17)
+        img[688:709,2420:2427]=0
+        badge(420)
+        self.assertFalse(agent.single_hp_badge(img))
+        img[:600]=0
+        img[675:677]=0
+        self.assertFalse(agent.single_hp_badge(img))
+
     bounds = dict(width=2560, height=1440, left=0, top=0)
     replay = ("再來一場", (2300, 1320))
     header = ("積分對戰", (203, 60))

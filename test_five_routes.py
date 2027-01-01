@@ -35,6 +35,32 @@ class FiveRoutesTests(unittest.TestCase):
         self.assertTrue(mask[rec.ppo_action])
         return rec
 
+    def test_five_two_reprice_after_selling_senna(self):
+        from tft_unlocks import UnlockTracker
+        self.engine.shop_tracker = UnlockTracker(self.cat)
+        def unit(n, stars=1, *items):
+            return UnitState(n, stars, len(items), item_names=items, star_source="badge")
+        state = GameState(8,56,hp=36,stage="5-2",
+            board=(unit("斯溫",2,"石像鬼磐核"),unit("賽特",2,"日炎斗篷","死神之刃"),
+                   unit("葛雷夫",1,"死神之刃"),unit("歐拉夫",2,"死神之刃","無盡之刃"),
+                   *units(["洛克","梅爾","賈克斯",""])),
+            bench=(unit("納瑟斯",2),unit("伊莉絲",1,"死亡之帽"),unit("路西恩"),
+                   unit("卡爾瑟斯",2),unit("希格斯",1,"海克斯科技槍刃"),
+                   unit("雷尼克頓",2),unit("路西恩"),unit("巴德")),
+            shop=("","巴德","","凱爾",""))
+        rec = self.decide(state,A_BUY+1,A_BUY+3,A_REROLL,A_LEVEL,used=["SELL"])
+        self.assertEqual(rec.shop_slot,3,self.engine.economy_trace)
+        self.assertTrue(rec.review_board)
+        self.assertIn("補缺核=凱爾",self.engine.economy_trace)
+        self.assertIsNone(self.decide(replace(state,shop=()),A_REROLL,A_LEVEL).shop_slot)
+
+    def test_pivot_requires_distinct_owned_anchors_and_deployment(self):
+        evidence = self.coach.late_anchors
+        self.assertTrue(evidence(self.kayle,{"歐拉夫","約瑞科"},{"歐拉夫"},{"凱爾"}))
+        self.assertFalse(evidence(self.kayle,{"歐拉夫"},{"歐拉夫"},{"約瑞科","凱爾"}))
+        self.assertFalse(evidence(self.kayle,{"歐拉夫","約瑞科"},set(),{"凱爾"}))
+        self.assertFalse(evidence(self.kayle,{"歐拉夫","約瑞科"},{"歐拉夫"},{"約瑞科"}))
+
     def test_level_six_graves_reserve_to_real_dual_unlock_and_pivot(self):
         from tft_unlocks import UnlockTracker
         from tft_evaluator import simulate_add_unit
@@ -298,6 +324,19 @@ class FiveRoutesTests(unittest.TestCase):
         self.assertIsNone(self.coach.spare_helper(replace(state,bench=bench[:2]+(UnitState("歐拉夫",2),)+bench[3:])))
         visible=replace(state,shop=("卡桑帝",None,None,None,None))
         self.assertEqual(self.decide(visible,A_BUY,A_SELL_BENCH+2).act_code,"SHOP_1",self.engine.economy_trace)
+
+    def test_five_three_does_not_lock_last_slot_on_speculative_pair(self):
+        # 20270101-123115: sold Nasus, 14 HP, 76 gold, one vacancy.
+        field = (UnitState("卡桑帝",1,2),UnitState("阿姆姆",1,1),UnitState("馬爾札哈",1,3),
+                 UnitState("布蕾爾",1,2))+units(["葛雷夫","奈德麗",None,"艾克"])
+        reserves = units(["梅爾","拉克絲","拉克絲"])+(UnitState("希格斯",2),)+units([None]*4)
+        state = GameState(8,76,stage="5-3",hp=14,board=field,bench=reserves,
+                          shop=(None,"賈克斯","柔依","馬爾札哈","巴德"))
+        self.assertEqual(self.decide(state,A_BUY+3,A_REROLL).act_code,"D_REROLL")
+        self.assertIn("低血保留最後空位",self.engine.economy_trace)
+        self.assertNotEqual(self.decide(state,A_BUY+3).act_code,"D_REROLL")
+        upgrade = replace(state,bench=reserves[:-1]+units(["馬爾札哈"]))
+        self.assertEqual(self.decide(upgrade,A_BUY+3,A_REROLL).act_code,"SHOP_4")
 
     def test_late_roll_considers_real_pairs_before_max_level(self):
         a,b = self.vayne["carry"],self.vayne["tank"]

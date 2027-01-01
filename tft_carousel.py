@@ -78,13 +78,18 @@ def ring_motion(before, now, dt):
     return pairs, omega
 
 
-def intercept(before, now, dt, heading=None):
+def intercept(before, now, dt, heading=None, *, locked=False):
     """匹配短時間內相鄰的兩幀。優先靠近下方出生點，避免每幀更換目標。"""
     motion = ring_motion(before, now, dt)
     if not motion:
         return
     pairs, omega = motion
     desired = math.pi/2 if heading is None else heading
+    if locked:
+        # A nearby unmatched detection cannot vouch for a different moving unit.
+        pairs = [p for p in pairs if abs(delta(p[1], desired)) < .24]
+        if len(pairs) != 1:
+            return
     u,a,_ = min(pairs,key=lambda p:abs(delta(p[1],desired))-.28*p[0][2])
     ahead = a+omega*.45
     x = u[0]+.111*(math.cos(ahead)-math.cos(a))

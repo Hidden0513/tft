@@ -133,6 +133,29 @@ class RankedCapacityTests(unittest.TestCase):
         self.assertFalse(self.plan.can_fit(None,2,[pos]))
         self.assertTrue(self.plan.can_fit(None,2,[(603,349)]))
 
+    def test_solo_leveling_restores_preparation_and_draft_snapshot(self):
+        p = self.plan
+        field = [(561,566)]
+        bench = [(407,699),(528,708),(646,690),(772,696)]
+        p.observed_stage, p.last_field_size, p.capacity = "2-1", 3, 2
+        with patch.object(board, "roster", return_value=(field,bench)):
+            self.assertFalse(p.observe(self.frame,"2-2"))
+            p.solo_start = "2-1"
+            with patch.object(board, "roster", return_value=(field,bench[:1])):
+                self.assertFalse(p.observe(self.frame,"2-2"))
+            self.assertTrue(p.observe(self.frame,"2-2"))
+            self.assertTrue(game.economy_preparation(p,4,field,bench,False))
+            self.assertFalse(p.can_fit(None,4,field))
+            book = game.DraftBook()
+            for img in (self.frame,self.frame.copy()):
+                ready = p.observe(img,"2-3")
+                book.observe("2-3",img,field,bench,p,ready,p.field_limit("2-3",4))
+            self.assertEqual(book.freeze("2-4")[0][0],{0,1,2,3})
+            self.assertEqual(p.field_limit("2-6",5),1)
+            self.assertTrue(p.observe(self.frame,"2-7"))
+            self.assertTrue(p.can_fit(None,5,field))
+            self.assertEqual(p.field_limit("3-3",6),6)
+
     def test_loot_occlusion_with_full_bench_preserves_field_until_recovery(self):
         p = self.plan
         q, g, e = (903,342), (666,347), (592,425)

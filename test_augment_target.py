@@ -289,6 +289,20 @@ class AugmentTargetTests(unittest.TestCase):
             image[18:41,x:x+4] = 235
         return image
 
+    def test_healing_orb_serif_tier_and_animated_card_edge(self):
+        img = np.zeros((60,482,3),np.uint8)
+        img[:,43:45] = img[:,438:441] = 255
+        for x in range(175,287,28):
+            img[18:45,x:x+26] = 235
+        for x in (288,298):
+            img[22:43,x+1:x+5] = 235
+            img[[22,42],x:x+6] = 235
+        known = tft.augment_catalog_titles()
+        for name in ("治愈靈球","治愈靈球I","治愈靈球II","治癒靈球"):
+            self.assertEqual(tft.visible_augment_tier(name,img,known),"治癒靈球II")
+        img[32:34,298:304] = 0
+        self.assertEqual(tft.visible_augment_tier("治癒靈球",img,known),"治癒靈球")
+
     def test_recover_roman_strokes_only_with_catalog_and_same_stem(self):
         img = self.tier_image(2)
         known = tft.augment_catalog_titles()
@@ -330,6 +344,32 @@ class AugmentTargetTests(unittest.TestCase):
                 before,self.card,self.band,"2-1",None,samples.__next__,25,
                 expected_title="資本利得II",require_text=True,known_titles=tft.augment_catalog_titles())
             self.assertEqual(reason=="通過",valid,reason)
+
+    def test_fight_or_flight_needs_all_four_glyphs_and_tier(self):
+        import base64
+        # 20270101-123115 4-2-field04, title only, 128x28 one-bit mask.
+        data = (
+            "AAcQAAAAAAAHEAAAAAAAAAAHPA/fjmAABzwP+OAAAAAABz4P347gAAc+D/jgAAAAAAcODNmOcAAHDg/4"
+            "4AAAAAAHBgzZjnAABwYOGf/w/D////8P344w////Dhn/8Pge////D9+OIP///w4b//B4Hv///wAADgj/"
+            "//8OH4BweB4AB4AAAA/4AAeAD/8AcHgeAAeAD///+AAHgA/7/nB4Hn/jjg//v/B/444P+f5weB5/444M"
+            "c74Af+OOAMH+cHgef+OeDnOOMH/jngDBjmB4HnDjnA//jnBw45wMwY5geB5w45wP/45wcOOcDPmOYHge"
+            "cOP8DHOH4HDj/Az5/nB4Hn/j+A5zh+B/4/gM+f5geB5/4fgP/4fgf+H4DMH+4Hgef+HwD/+HwH/h8AzB"
+            "h+B4HgAB4gBwB8AAAeIMwYPgeB4AMeMAcAeQADHjDMGDgHgeB/Pjn//HmAfz44z5gAB4Hv/385//z5j/"
+            "9/OP/YAYeB7/3/Of/9/Y///zn/nAOHge/B9/AHB/+Pwffx+B//j8P8A+PwBw+fjAPj8cAf/wAAAAHB4A"
+            "cHDwABgeAAB/4AAAAAAAAFAAYAAAAAAAAAAAAA=="
+        )
+        tile = np.zeros((71,481,3),np.uint8)
+        bits = np.unpackbits(np.frombuffer(base64.b64decode(data),np.uint8))
+        tile[23:51,175:303] = bits.reshape(28,128,1)*255
+        known = tft.augment_catalog_titles()
+        check = tft.confirmed_fight_or_flight
+        self.assertEqual(check("或或跑II",tile,known)[0],"或戰或跑II")
+        for label in ("或或跑I","或或跑III","或或跑1I","戰鬥訓練II"):
+            self.assertIsNone(check(label,tile,known))
+        for start,end in ((203,231),(297,303)):
+            changed = tile.copy()
+            changed[:,start:end] = 0
+            self.assertIsNone(check("或或跑II",changed,known))
 
     def test_title_catalog_is_independent_of_guide(self):
         names = tft.augment_catalog_titles()

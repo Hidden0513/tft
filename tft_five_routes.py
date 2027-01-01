@@ -307,6 +307,10 @@ class FiveCoach:
                     # An offer is weaker evidence than a real pair of distinct
                     # anchors. Never count a shop duplicate as another anchor.
                     score+=sum(.55 for n in r["core"] if n in shop and n not in seen)
+                    if lv >= 7 and r["target"] >= 8 and self.late_anchors(r,seen,board,shop):
+                        # Two different owned anchors plus a reachable third
+                        # are worth one late pivot margin, once per snapshot.
+                        score += 2.6
                     if lv >= r["target"]:
                         anchors = set(r["core"]).intersection(seen)
                         score += 1.5 * max(0, len(anchors)-1)
@@ -338,6 +342,13 @@ class FiveCoach:
             if (self.learning and not self.committed and lv >= leader["target"]
                     and len(set(leader["core"]).intersection(seen)) >= 2
                     and len(set(self.primary["core"]).intersection(seen)) < 2):
+                margin = 0.
+            # A recipe-based commitment can outlive its carry. Only waive
+            # inertia for a stronger line backed by actual units on this read.
+            if (self.learning and lv >= 8 and leader["target"] >= 8
+                    and not self.copies[self.primary["carry"]]
+                    and len(set(self.primary["core"]).intersection(seen)) < 2
+                    and self.late_anchors(leader, seen, board, shop)):
                 margin = 0.
             if self.chasing or ranking[0][0] - old[0] < margin:
                 ranking.remove(old)
@@ -540,6 +551,23 @@ class FiveCoach:
         if not self.primary or not name:
             return 0., False
         return self.strong.get(name,0.), self.committed and name in self.primary["core"]
+
+    @staticmethod
+    def late_anchors(route, seen, board, shop):
+        cores = set(route["core"])
+        owned = cores.intersection(seen)
+        return (len(owned) >= 2 and bool(owned.intersection(board))
+                and cores <= owned.union(shop))
+
+    def missing_anchor(self, state, name):
+        r = self.primary
+        if (not r or state.level < 7 or r["target"] < 8 or name not in r["core"]
+                or self.copies[name]):
+            return False
+        field = {u.name for u in state.board if u.name}
+        owned = field.union(u.name for u in state.bench if u.name)
+        return (bool(field.intersection(r["core"])) and
+                (name == r["carry"] or r["carry"] in field or len(owned.intersection(r["core"])) >= 2))
 
     def need(self, name, pending=0):
         r = self.primary

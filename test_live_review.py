@@ -69,6 +69,11 @@ class LiveReviewTests(unittest.TestCase):
         p.record_completed_item(a,"虛空之門")
         self.assertIsNone(p.pick_special_target(info,[b,c,d,a]))
 
+    def test_second_swap_leaves_time_for_both_postflight_names(self):
+        self.assertTrue(game.swap_retry_fits(8.9,6))
+        self.assertFalse(game.swap_retry_fits(9,None))
+        self.assertFalse(game.swap_retry_fits(7,5))
+
     def test_clock_filters_late_starts_and_allows_finishing_recipe(self):
         frame = np.zeros((1057,1920,3),np.uint8)
         self.assertIsNone(game.short_countdown(frame,"4-1"))

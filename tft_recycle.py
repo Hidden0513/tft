@@ -1,5 +1,6 @@
-"""一次性一般場裝備轉交測試。只在己方備戰、已核對棋名與物品時允許下一步。"""
+"""已驗證成裝的回收，以及獨立的一次性散件轉交測試。"""
 from pathlib import Path
+from time import sleep
 
 import cv2
 import numpy as np
@@ -96,6 +97,108 @@ def disposable(plan,name):
     return (plan.targets and name in plan.stats and name not in plan.targets
             and name not in plan.roles.values() and plan.stats[name]["cost"]<=2
             and list(plan.known.values()).count(name)==1)
+
+
+def recovery_candidate(plan, board, bench, level, protected=()):
+    """Only consider a known cheap singleton already wearing a verified craft."""
+    coach = getattr(plan, "formation_coach", None)
+    if (not coach or not coach.primary or not level or level < 7 or plan.pending_pair
+            or len(bench) < 2 or plan.collapsed(bench) or len(board) < level
+            or len(plan.known) != len(bench)):
+        return
+    options = []
+    for src in bench:
+        name = plan.known.get(src[0])
+        rec = plan.memory.lookup(src, False, name)
+        slot = bench_slot(src[0])
+        if (not name or name in protected or name in plan.targets or name in plan.roles.values()
+                or list(plan.known.values()).count(name) != 1 or coach.reserve_role(name, level)
+                or name not in plan.stats or plan.stats[name]["cost"] > 2
+                or slot in plan.ghost_bench_slots or slot in plan.anvil_slots
+                or rec.star != 1 or rec.candidate > 1 or rec.gear_source != "verified"
+                or len(rec.gear) != 1 or rec.part):
+            continue
+        item, = rec.gear
+        if item == "竊賊手套" or not any(r[3] == item for r in plan.recipes):
+            continue
+        available = []
+        for pos in board:
+            dest = plan.roles.get(pos)
+            worn = plan.memory.lookup(pos, True, dest)
+            if (dest in plan.stats and not worn.part and worn.slots < 3 and item not in worn.gear
+                    and not plan._is_equip_blacklisted(pos)
+                    and plan.guide.holder_fit(item, dest) > 0):
+                available.append(pos)
+        for pos in plan.gear_holders(item, available):
+            dest = plan.roles[pos]
+            options.append((plan.guide.holder_fit(item, dest), dest == coach.primary["carry"],
+                            src, name, item, pos, dest))
+    if options:
+        return max(options)[2:]
+
+
+def recover_craft(plan, choice, stage, used, inspect, read, guard, sell, drag,
+                  confirmed_sale, confirm_space):
+    """One bounded attempt. Never re-issue an unconfirmed sale or drag."""
+    src, name, item, dst, dest = choice
+    if "RECOVER_CRAFT" in used or "SELL_UNCONFIRMED" in used or "SELL" in used:
+        return
+    used.append("RECOVER_CRAFT")
+
+    def stop(reason):
+        print(f"[成裝回收] {stage} {name} {item} → {dest} {reason}")
+        return False
+
+    def details(pos, expected, field):
+        if guard() and inspect(pos[0], pos[1]+48, field, verify_only=True) == expected and guard():
+            return [tile for tile in gear(inspect.panel) if tile.std() > 22]
+
+    def ready():
+        tiles_worn = details(dst, dest, True)
+        return tiles_worn is not None and len(tiles_worn) == len(plan.memory.lookup(dst, True, dest).gear) < 3
+
+    if not ready():
+        return stop("接手者或裝備格不符")
+    worn = details(src, name, False)
+    if (not worn or len(worn) != 1 or not one_star(inspect.panel)
+            or getattr(plan, "panel_star", None) not in (None, (name,1)) or not guard(True)):
+        return stop("候補棋名、一星或單件裝備未確認")
+    ref = cv2.resize(worn[0], (30,30), interpolation=cv2.INTER_AREA)
+    before = read()
+    board, bench = roster(before)
+    if (not plan.same_tile(src, bench) or not plan.same_tile(dst, board)
+            or plan.known.get(src[0]) != name or plan.roles.get(dst) != dest
+            or len(bench) != len(plan.known) or not any(t.std()<25 for t in tiles(before).values())
+            or not guard()):
+        return stop("盤面已變或道具欄無空位")
+    used.append("SELL")
+    if not sell(src):
+        return stop("未送出出售")
+    if not confirm_space(plan, bench, src[0], read, guard, used, sent=True):
+        return stop("未確認騰位")
+    confirmed_sale(name)
+    first = read()
+    sleep(.10)
+    frames = (first, read())
+    y = returned(before, frames[0], ref)
+    if not guard() or not y or returned(before, frames[1], ref) != y:
+        return stop("已騰位，未確認同圖示回到道具欄")
+    if not ready() or not guard(True):
+        return stop("已回收，暫留道具欄")
+    now = read()
+    target = plan.same_tile(dst, roster(now)[0])
+    if not target or returned(before, now, ref) != y or not guard():
+        return stop("已回收，拖曳前盤面改變")
+    used.append("EQUIP")
+    drag((32,y), (target[0],target[1]+48))
+    final = details(target, dest, True)
+    if (not final or len(final) != len(plan.memory.lookup(dst, True, dest).gear)+1
+            or max(similarity(ref, t) for t in final) <= .71
+            or matching(read(), ref) != matching(before, ref)):
+        return stop("轉交結果未確認")
+    plan.record_completed_item(dst, item)
+    print(f"[成裝回收] {stage} {name} {item} → {dest} 騰位、回收、穿裝均已確認")
+    return True
 
 
 class RecycleTrial:

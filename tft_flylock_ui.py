@@ -506,7 +506,7 @@ def _map_ppo_action_to_ui(a: int) -> tuple[str, str]:
     return "POSITION", "POSITION"
 
 
-def demo_brain_loop():
+def demo_brain_loop(*, passive=False):
     demo_keys = [a for a in ACTIONS if a[0] != "WAIT"]
     next_switch = time.time() + 1.4
     burst_until = 0.0
@@ -520,7 +520,8 @@ def demo_brain_loop():
             continue
         now = time.time()
         # 若 ppo_best.pt 存在或更新，DEMO 模式直接由真實 PPOBrain.activity_ui() 驅動點雲
-        if (now - LIVE_STATE.get("last_agent_push", 0.0)) >= AGENT_STALE_SECONDS and ppo_file.exists():
+        if (not passive and now - LIVE_STATE.get("last_agent_push", 0.0) >= AGENT_STALE_SECONDS
+                and ppo_file.exists()):
             try:
                 mt = ppo_file.stat().st_mtime
                 if ppo_demo is None or mt != ppo_mtime:
@@ -559,6 +560,10 @@ def demo_brain_loop():
                 LIVE_STATE["mode"] = "MANUAL TEST"
                 dt_b = max(0.0, now - float(LIVE_STATE.get("last_burst_ts", 0.0)))
                 LIVE_STATE["burst_level"] = round(max(0.0, math.exp(-dt_b * 1.45)), 3)
+            elif passive:
+                # The persistent ranked dashboard must not simulate a second game between pushes.
+                LIVE_STATE.update(mode="待命", action="WAIT", action_label="等待實戰資料",
+                                  burst_level=0., neural=[0.] * 96, activity=None)
             else:
                 LIVE_STATE["mode"] = "PPO PREVIEW" if ppo_demo is not None else "DEMO PREVIEW"
                 if ppo_demo is not None:
@@ -2053,7 +2058,8 @@ def main():
     args = parser.parse_args()
     device = "none" if args.no_yolo else resolve_device(args.device)
     threading.Thread(target=capture_and_yolo_loop, args=(args.image, device, not args.no_yolo), daemon=True).start()
-    threading.Thread(target=demo_brain_loop, daemon=True).start()
+    threading.Thread(target=demo_brain_loop, kwargs={"passive": args.no_yolo and HOST == "127.0.0.1"},
+                     daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), FlylockHandler)
     server.ranked = RankedSession(args.device)
     print(f"=== TFT-FLYLOCK 儀表板已啟動 ===")

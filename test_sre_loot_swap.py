@@ -276,6 +276,24 @@ class IdentityTests(unittest.TestCase):
         self.assertNotIn(self.slot, self.b.ghost_bench_slots)
         self.assertNotIn(self.slot, self.b.bench_unknown_misses)
 
+    def test_coloured_title_requires_complete_name_and_independent_mask_agreement(self):
+        # 014937 4-5: the colour pass reads 贾克斯 at .76, grey drops the first glyph.
+        panel = np.full((780,530,3),30,np.uint8)
+        panel[339:354,303:379] = (0,170,0)
+        panel[310:332,300:365:3] = (135,65,135)
+        old = np.zeros_like(panel)
+        lookup = {"賈克斯":"賈克斯","蓋倫":"蓋倫"}
+        for name, score, expected in [("贾克斯",.93,"賈克斯"),("克斯",1,None),
+                                      ("蓋倫",.99,None),("賈克斯",.85,None)]:
+            with patch("tft_board.read_ocr",side_effect=[
+                    [("贾克斯",None,.76)],[(name,None,score)]]) as read:
+                self.assertEqual(self.b.inspect_title_strip(old,panel,None,lookup),expected)
+                self.assertEqual(read.call_count,2)
+                self.assertGreater(read.call_args.args[1].max(),200)
+        with patch("tft_board.read_ocr") as read:
+            self.assertIsNone(self.b.inspect_title_strip(panel,panel,None,lookup))
+            read.assert_not_called()
+
     def test_swap_reads_both_fresh_titles_without_full_panel_ocr(self):
         before = np.zeros((1057, 1920, 3), np.uint8)
         detail = before.copy()
@@ -304,6 +322,17 @@ class IdentityTests(unittest.TestCase):
         self.assertIsNone(self.b.inspect_name(detail, detail, engine, for_sale=True, swap_title=True))
         self.assertIsNone(self.b.inspect_name(before, detail, engine, for_sale=True))
         self.assertEqual(engine.unit_title_reader.call_count, 5)
+
+    def test_missing_reserve_cancels_before_opening_field_panel(self):
+        self.b.observed_stage = "2-2"
+        read = Mock(return_value=None)
+        pair,reason = self.b.confirm_swap_pair(self.plan,1,read,lambda:2)
+        self.assertIsNone(pair)
+        self.assertIn("場上未開啟",reason)
+        read.assert_called_once()
+        self.assertEqual(self.b.roles[self.dst],"歐拉夫")
+        self.assertNotIn(642,self.b.known)
+        self.assertEqual(self.b.swap_review,("2-2",self.dst,self.slot))
 
     def test_stale_target_cancels_and_repairs_identity(self):
         read = Mock(side_effect=["納瑟斯","希格斯"])

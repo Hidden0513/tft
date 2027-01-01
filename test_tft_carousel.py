@@ -16,6 +16,25 @@ def at(a, score=.8):
 
 
 class CarouselTests(unittest.TestCase):
+    def test_entry_lead_depends_on_motion_and_unique_marker(self):
+        first,player = (.56875,.56806),(.57266,.54167)
+        marker = (6,True,at(1.45))
+        def aim(now=player, icon=marker, age=.1, speed=.42):
+            return game.moving_intercept(first,now,.16,icon,speed,age)
+        self.assertGreater(game.angle(aim()),1.45)
+        self.assertLess(game.angle(aim(speed=-.42)),1.45)
+        self.assertIsNone(aim(icon=(6,True,at(1.15))))
+        self.assertLess(game.angle(aim(age=.32)),game.angle(aim()))
+        self.assertIsNone(aim(now=first))
+        self.assertIsNone(aim(icon=(6,False,at(1.15))))
+        self.assertIsNone(aim(age=.59))
+        self.assertIsNone(aim(icon=None))
+
+    def test_lock_requires_a_unique_paired_moving_unit(self):
+        self.assertIsNone(intercept([at(2.)],[at(.1),at(2.1)],.2,.1,locked=True))
+        self.assertIsNone(intercept([at(0.),at(.3)],[at(.1),at(.38)],.2,.24,locked=True))
+        self.assertIsNotNone(intercept([at(0.),at(2.)],[at(.1),at(2.1)],.2,.1,locked=True))
+
     def test_far_pick_approaches_from_outside_before_entry(self):
         for start, goal in [((.481,.682),(.534,.303)), ((.471,.67),(.48,.30))]:
             p = start
@@ -30,6 +49,29 @@ class CarouselTests(unittest.TestCase):
             self.assertIsNone(game.carousel_waypoint(p, goal, .3))
         self.assertIsNone(game.carousel_waypoint((.5,.68),(.5,.53),.3))
         self.assertIsNone(game.carousel_waypoint((.5,.53),(.5,.29),.3))
+
+    def test_side_spawn_prefers_nearby_unlocked_pick_and_avoids_crossing(self):
+        p = (558/1280,399/720)
+        angle = game.angle(p)
+        self.assertAlmostEqual(game.draft_approach_heading(p, None),angle)
+        self.assertAlmostEqual(game.draft_approach_heading(p, angle+2),angle)
+        self.assertEqual(game.draft_approach_heading(p, angle+.25),angle+.25)
+        far = (555/1280,217/720)
+        q = game.carousel_waypoint(p, far, .3)
+        self.assertIsNotNone(q)
+        for x,y in np.linspace(p, q, 21):
+            self.assertGreater(math.hypot((x-.5)/.111,(y-.397)/.132),1.2)
+
+    def test_orbit_cooldown_expires_after_motion_timeout_or_direct_pick(self):
+        ev = game.DraftEvidence()
+        p, q = (.25,.55), (.37,.60)
+        ev.last_orbit = p,q,10
+        self.assertTrue(ev.repeat_orbit((.251,.55),(.365,.61),11))
+        self.assertFalse(ev.repeat_orbit((.30,.55),q,11))
+        self.assertFalse(ev.repeat_orbit(p,(.4,.3),11))
+        self.assertFalse(ev.repeat_orbit(p,q,12.5))
+        ev.clicked(at(0),11,(2,True))
+        self.assertFalse(ev.repeat_orbit(p,q,11.5))
 
     def test_side_spawn_is_outside_ring(self):
         from tft_carousel import on_ring
@@ -119,6 +161,61 @@ class CarouselTests(unittest.TestCase):
 
 
 class DraftBookTests(unittest.TestCase):
+    def test_single_pixel_requires_calibration_and_full_frame(self):
+        hsv = np.zeros((720,1280,3),np.uint8)
+        def stripe(x):
+            hsv[428:436,x]=(60,110,95)
+            hsv[428:436,[x-2,x+70]]=(0,0,103)
+            hsv[[424,438],x:x+69]=(0,0,103)
+        def locate(h=56):
+            return game.own_tactician(cv2.cvtColor(hsv,cv2.COLOR_HSV2BGR),h)
+        stripe(591)
+        self.assertEqual(locate(),(625/1280,488/720))
+        self.assertIsNone(locate(None))
+        self.assertIsNone(locate(50))
+        hsv[424]=0
+        self.assertIsNone(locate())
+        stripe(591)
+        stripe(781)
+        self.assertIsNone(locate())
+
+    def test_board_merge_needs_same_tile_upgrade_and_one_lost_reserve(self):
+        base = ({0,2,4},self.field,[])
+        a,b = self.field
+        drift = [(501,392),b]
+        frames = [(self.field,self.bench(0,2),object()),(drift,self.bench(0,2),object())]
+        def merged():
+            return game.draft_merge_unit(base,{0:1,2:1,4:1},frames,BoardPlan.same_tile,
+                                         field_stars={a:1,b:1})
+        with patch.object(game,"draft_bench_stars",return_value={0:1,2:1}), \
+                patch.object(game,"draft_field_stars") as field:
+            field.side_effect=[{a:2,b:1},{drift[0]:2,b:1}]
+            self.assertEqual(merged(),(True,drift[0]))
+            for second in ({drift[0]:1,b:2},{drift[0]:2,b:2},{drift[0]:2,b:0}):
+                field.side_effect=[{a:2,b:1},second]
+                self.assertIsNone(merged())
+            frames[1]=(drift,self.bench(0,4),object())
+            field.side_effect=[{a:2,b:1},{drift[0]:2,b:1}]
+            self.assertIsNone(merged())
+
+    def test_last_purchase_silhouette_only_allows_name_check(self):
+        self.book.unsettled="4-3"
+        self.book.baseline=("4-3",(set(range(9)),self.field,[1]))
+        img=np.zeros((1057,1920,3),np.uint8)
+        rng=np.random.default_rng(7)
+        for i in set(range(9))-{6}:
+            x=408+121*i
+            img[710:770,x-25:x+25]=rng.integers(0,255,(60,50,1),dtype=np.uint8)
+        img[732:770,408+121*7-25:408+121*7+25]=0
+        x=408+121*7
+        for offset in (-16,-4,8,20):
+            img[732:770,x+offset:x+offset+2]=190
+        self.book.combat_bench("4-3",img)
+        self.assertIsNone(self.book.freeze("4-4")[0])
+        self.book.combat_bench("4-3",img)
+        self.book.combat_bench("4-3",img.copy())
+        self.assertEqual(self.book.freeze("4-4")[0], (set(range(9))-{6},(),None))
+
     def setUp(self):
         self.book = game.DraftBook()
         self.book.hue = 55
@@ -216,12 +313,39 @@ class DraftBookTests(unittest.TestCase):
                          (False,self.bench(2)[0]))
         self.assertFalse(game.draft_complete_field(base,[returned]*2,False,BoardPlan.same_tile))
 
+    def test_last_shop_receipts_require_stable_changed_bench_and_full_field(self):
+        old = self.bench(0,1)
+        new = self.bench(0,1,2)
+        for earlier, latest, field, valid in [
+                (new, new, self.field, True), (old, new, self.field, False),
+                (old, old, self.field, False), (new, new, self.field[:1], False)]:
+            with patch("tft_board.roster", side_effect=[(self.field,latest),
+                       (self.field,old), (field,earlier)]):
+                self.book.purchased("5-3", [], self.plan, 2, prior=[], before=[])
+                snapshot, _ = self.book.freeze("5-4")
+                self.assertEqual(snapshot is not None, valid)
+                if valid:
+                    self.assertEqual(snapshot[0], {0,1,2})
+
     def test_unsettled_purchase_invalidates_departure(self):
         for _ in range(2):
             self.observe("5-3",(0,1,2))
         frame = np.zeros((1057,1920,3),np.uint8)
         self.book.purchased("5-3",frame,self.plan,2)
         self.assertIsNone(self.book.freeze("5-4")[0])
+
+    def test_low_hp_requires_known_hue_and_empty_framed_rail(self):
+        hsv = np.zeros((720,1280,3),np.uint8)
+        hsv[498:506,611:615] = (105,205,190)
+        def img():
+            return cv2.cvtColor(hsv,cv2.COLOR_HSV2BGR)
+        self.assertIsNone(game.own_tactician(img(),105))
+        hsv[496:508,680:682] = (0,0,140)
+        self.assertEqual(game.player_bars(img()),[])
+        self.assertEqual(game.own_tactician(img(),105),(645/1280,558/720))
+        self.assertIsNone(game.own_tactician(img(),98))
+        hsv[498:506,620:660] = (0,0,140)
+        self.assertIsNone(game.own_tactician(img(),105))
 
     def test_calibrate_yellow_without_following_green_or_ambiguous_players(self):
         def image(*stripes):
@@ -247,6 +371,39 @@ class DraftEvidenceTests(unittest.TestCase):
         self.item = (3,True)
         self.target = at(0)
 
+    def test_late_stationary_entry_suppresses_chase_without_confirming_name(self):
+        dest = (1575/2560,599/1440,.60)
+        player = (794/1280,282/720)
+        self.ev.clicked(dest,10,(5,True),approach=True)
+        self.ev.observe_pair(at(1),player,11.9,.17,0,[at(1)])
+        self.assertIsNone(self.ev.hold)
+        self.ev.observe_pair(player,player,12.1,.17,0,[at(1)])
+        self.assertEqual(self.ev.after_contact(player,12.1,[at(1)]),"wait")
+        self.assertEqual(self.ev.after_contact(player,12.5,[at(1)]),"stop")
+        self.assertIsNone(self.ev.reached)
+        self.assertIsNone(self.ev.arrival)
+
+    def test_unclassified_icon_gap_requires_reacquisition_before_click(self):
+        panels = object()
+        self.ev.probe = 6,0,10.,.4,panels
+        with patch.object(game,"draft_marker",side_effect=[
+                (-7,True,at(.12)),(-7,True,at(.184)),(6,True,at(.28))]):
+            self.ev.track_pair(None,10.3,None,10.46,None)
+            self.assertTrue(self.ev.probe_gap)
+            self.assertFalse(self.ev.accepts_marker((6,True,at(.184)),10.46))
+            self.ev.track_probe(None,10.7,None)
+            self.assertTrue(self.ev.accepts_marker((6,True,at(.28)),10.7))
+            self.ev.clicked(at(.28),10.7,(6,True),heading=.28)
+            self.assertIs(self.ev.proposed,panels)
+
+    def test_overlapping_contacts_hold_without_borrowing_identity(self):
+        self.ev.clicked(self.target,10,self.item)
+        self.ev.proposed = object()
+        self.ev.arrive(self.target,10.3,0,[at(.01),at(-.01)])
+        self.assertIsNotNone(self.ev.hold)
+        self.assertIsNone(self.ev.reached)
+        self.assertIn("重疊",self.ev.panel_state)
+
     def test_disappearing_target_stops_before_another_click(self):
         self.ev.clicked(self.target, 10, self.item)
         self.ev.arrive(self.target,10.3,0,[at(1)])
@@ -261,6 +418,20 @@ class DraftEvidenceTests(unittest.TestCase):
         self.assertEqual(self.ev.after_contact(None,10.6,[at(1)]),"wait")
         self.assertIsNone(self.ev.reached)
         self.assertEqual(self.ev.after_contact(None,10.9,[at(1)]),"stop")
+
+    def test_two_intervals_of_following_before_retarget(self):
+        def pt(x,y):
+            return x/1280,y/720
+        for end, delay, expected in [((560,267),.87,True), ((570,339),.87,False),
+                                     ((560,267),1.6,False)]:
+            ev = game.DraftEvidence()
+            ev.clicked(self.target, 10, self.item)
+            self.assertIsNone(ev.moving_follower(None,pt(579,317),10.1))
+            with patch.object(game, "carousel_badges", side_effect=[
+                    [(*pt(570,339),.8)], [(*pt(*end),.8)]]):
+                self.assertIsNone(ev.moving_follower(None,pt(568,240),10.95))
+                eye = ev.moving_follower(None,pt(561,195),10.95+delay)
+                self.assertEqual(bool(eye),expected)
 
     def test_off_ring_follower_suppresses_retarget_without_inheriting_name(self):
         prior = (693/1280,351/720)
@@ -293,6 +464,57 @@ class DraftEvidenceTests(unittest.TestCase):
             click.assert_not_called()
             game.draft_probe(self.ev,marker,10.,0,None,capture,click,lambda: True,24,released=True)
             click.assert_called_once()
+
+    def test_only_one_nearby_replacement_during_long_wait(self):
+        marker = (2,True,(.571875,.5069444444,.6))
+        self.ev.probes = 1
+        self.ev.first_sent = 10.
+        click = Mock(return_value=False)
+        with (patch.object(game.time,"monotonic",return_value=23.1),
+              patch.object(game,"carousel_visible",return_value=True),
+              patch.object(game,"draft_marker",return_value=marker),
+              patch.object(game,"own_tactician",side_effect=[(.5,.82),(.5328,.678)])):
+            for _ in range(3):
+                game.draft_probe(self.ev,marker,23.,0,None,lambda:np.zeros((720,1280,3),np.uint8),
+                                 click,lambda:True,24)
+        click.assert_called_once()
+        self.assertFalse(self.ev.approach_probed)
+
+    def test_rim_probe_and_last_frame_identity_guard(self):
+        # 3-4 pair 27 was on the outer rim, short of the release threshold.
+        player = (.60078125,.5694444444444444)
+        self.assertTrue(game.on_ring(player))
+        self.assertFalse(game.carousel_entered(None, player))
+        marker = (8,True,(.601345,.466246,.6))
+        self.ev.probes = 1
+        click = Mock(return_value=False)
+        with (patch.object(game.time,"monotonic",return_value=10.2),
+              patch.object(game,"carousel_visible",return_value=True),
+              patch.object(game,"draft_marker",return_value=marker),
+              patch.object(game,"own_tactician",return_value=player)):
+            game.draft_probe(self.ev,marker,10.,0,None,lambda:np.zeros((720,1280,3),np.uint8),
+                             click,lambda:True,24,entering=True)
+        click.assert_called_once()
+        self.ev.probe = 8,game.angle(marker[2]),10.,.3,object()
+        self.assertTrue(self.ev.accepts_marker(marker,10.2))
+        for other in [None,(7,True,marker[2]),(8,False,marker[2]),(8,True,at(2.))]:
+            self.assertFalse(self.ev.accepts_marker(other,10.2))
+        self.assertFalse(self.ev.accepts_marker(marker,10.8))
+
+    def test_truncated_mono_title_requires_two_matching_colour_reads_per_frame(self):
+        old=np.zeros((780,530,3),np.uint8)
+        panel=old.copy()
+        panel[307:336,291:466]=(70,60,50)
+        panel[339:354,303:379]=(0,200,0)
+        plan=SimpleNamespace(stats={"達瑞文":{}},inspect_title_strip=Mock(return_value=None))
+        frames=(old,panel,panel.copy())
+        short=[("瑞文",None,1.)]
+        full=[("達瑞文",None,.85)]
+        with patch("tft_auto_queue.read_ocr",side_effect=[short,full,full]*2):
+            self.assertEqual(game.draft_title(frames,plan,None),"達瑞文")
+        for mismatch in (short, [("達瑞文",None,.78)], [("達瑞文",None,.95),("艾克",None,.91)]):
+            with patch("tft_auto_queue.read_ocr",side_effect=[short,full,full,short,full,mismatch]):
+                self.assertIsNone(game.draft_title(frames,plan,None))
 
     def test_low_confidence_glyph_requires_two_changed_purple_titles(self):
         old=np.zeros((780,530,3),np.uint8)

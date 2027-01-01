@@ -8,6 +8,54 @@ import pc_tft_fly_v3_yolo as game
 
 
 class OrbSpaceTests(unittest.TestCase):
+    def test_late_orb_gain_needs_independent_confirmation(self):
+        from types import SimpleNamespace
+        from tft_board import BoardPlan
+        frames = [object() for _ in range(5)]
+        slots = [[(408,690)]]*3 + [[(408,690),(529,690)]]*2
+        plan = SimpleNamespace(components=lambda f: [], same_tile=BoardPlan.same_tile,
+                               collapsed=lambda b: False)
+        with patch("tft_board.preparation",return_value=True), \
+             patch("tft_board.roster",side_effect=lambda f: ([(500,400)],slots[frames.index(f)])), \
+             patch.object(game,"bench_anvil_slots",return_value=set()):
+            for extra in (None, frames[3]):
+                self.assertIsNone(game.orb_reward_delta(frames[:4], plan, lambda: extra))
+            self.assertEqual(game.orb_reward_delta(frames[:4],plan,lambda: frames[4]),"候補新增第2格")
+            slots[4] = slots[0]
+            self.assertIsNone(game.orb_reward_delta(frames[:4],plan,lambda: frames[4]))
+
+    def test_pve_reward_uses_stable_tray_not_missing_bench_bars(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from tft_board import BoardPlan
+        # 014937, 2-7, orb (744,388). Empty tray through the first
+        # disappearance, then a rod in row 330 on two consecutive frames.
+        images = [np.zeros((400,80,3),np.uint8) for _ in range(5)]
+        for img in images[3:]:
+            img[315:345,17:47] = (140,50,170)
+        plan = SimpleNamespace(components=lambda f: [(5,(32,330))] if f[330,32,0] else [],
+                               same_tile=BoardPlan.same_tile)
+        check = Mock(return_value=images[4])
+        def delta(stage="2-7"):
+            return game.pve_orb_component(images[:4],plan,stage,check)
+        with patch("tft_board.roster",return_value=([(1077,309),(831,581),(1093,585)],[])) as roster:
+            self.assertIsNone(delta("2-6"))
+            check.assert_not_called()
+            self.assertEqual(delta(),"野怪雙幀散件新增=巨型魔棒")
+            check.assert_called_once()
+            for invalid in (None,images[3],images[2]):
+                check.return_value=invalid
+                self.assertIsNone(delta())
+            check.return_value=images[4]
+            images[4][315:345,17:47]=(100,190,50)
+            self.assertIsNone(delta())
+            images[4][:]=images[3]
+            images[0][315:345,17:47]=(0,170,150)
+            self.assertIsNone(delta())
+            images[0][:]=0
+            roster.return_value=([(1077,309)],[(530,690)])
+            self.assertIsNone(delta())
+
     def test_only_target_disappeared_among_other_orbs(self):
         ball, other = (.4,.5,.91), (.6,.5,.87)
         scans = ([ball,other], [other,ball], [(.601,.5,.85)], [other])
@@ -70,6 +118,17 @@ class OrbSpaceTests(unittest.TestCase):
             self.assertIsNone(game.orb_reward_delta(frames,plan))
             self.assertIsNone(game.orb_reward_delta([frames[0]]*4,plan))
 
+    def test_reprice_after_overflow_refill_precedes_optional_inspections(self):
+        turns = game.ShopTurns()
+        turns.observed()
+        turns.pending = turns.refill_review = True
+        self.assertTrue(turns.take(shop_open=True,home=True,board=True,bench=True,
+                                    transferring=False,resumed=False))
+        self.assertTrue(turns.defer_inspection("5-5",5,71,8,False))
+        self.assertFalse(turns.defer_inspection("5-5",5,71,8,True))
+        turns.observed()
+        self.assertFalse(turns.defer_inspection("5-5",5,71,8,False))
+
     def test_bench_review_before_roll_is_bounded_and_resumes_fresh_shop(self):
         from types import SimpleNamespace
         turns = game.ShopTurns()
@@ -119,6 +178,34 @@ class OrbSpaceTests(unittest.TestCase):
         self.ball = (908/1920, 472/1057, .709)
         self.other = (984/1920, 132/1057, .66)
         self.bars = [(408+121*i, 690) for i in range(9)]
+
+    def test_shop_first_sale_requires_same_unserviced_ball_and_free_slot(self):
+        detector = unittest.mock.Mock()
+        for after,ignored,free,allowed in (([],[],True,False),([self.other],[],True,False),
+                ([self.ball],[self.ball],True,False),([self.ball],[],False,False),
+                ([self.ball],[],True,True)):
+            detector.find.side_effect = [[self.ball],after]
+            with patch("tft_board.roster",side_effect=[([],self.bars),([],self.bars[int(free):])]):
+                self.assertEqual(self.space.sale_candidate(None,None,detector,ignored),allowed)
+        self.space.released(game.ShopTurns(),review_shop_for="葛雷夫")
+        self.assertEqual(self.space.take_retry([self.ball],self.bars[1:]),self.ball)
+        self.assertIsNone(self.space.take_retry([self.ball],self.bars[1:]))
+
+    def test_orb_vacancy_is_not_consumed_by_pending_purchase(self):
+        turns = game.ShopTurns()
+        turns.observed()
+        self.assertTrue(self.space.observe_stuck(self.ball,self.bars,[self.ball]))
+        self.space.released(turns,review_shop_for="葛雷夫")
+        def shop():
+            return turns.take(shop_open=True,home=True,board=True,bench=True,
+                              transferring=False,resumed=False,orb_retry=self.space.retry)
+        self.assertFalse(shop())
+        self.assertEqual(turns.purchase_target,"葛雷夫")
+        self.assertEqual(self.space.take_retry([self.ball],self.bars[1:]),self.ball)
+        self.assertTrue(shop())
+        self.assertFalse(shop())
+        turns.observed()
+        self.assertIsNone(turns.purchase_target)
 
     def test_sale_yields_to_original_ball_once_on_a_new_frame(self):
         turns = game.ShopTurns()
@@ -180,6 +267,32 @@ class OrbSpaceTests(unittest.TestCase):
 
 
 class ShopTurnTests(unittest.TestCase):
+    def test_two_seven_expired_shop_does_not_replan_same_card(self):
+        turns = game.ShopTurns()
+        for seconds in (3,1,0):
+            self.assertTrue(turns.shop_closed(seconds,True))
+            self.assertFalse(turns.shop_closed(seconds,False))
+        for seconds in (4,None):
+            self.assertFalse(turns.shop_closed(seconds,True))
+
+    def test_deadline_uses_capture_age_and_only_reserves_one_shop(self):
+        turns = game.ShopTurns()
+        with patch.object(game,"short_countdown",side_effect=[8,None,None,None,1]), \
+             patch.object(game.time,"monotonic",side_effect=[12,13,13,20,30]):
+            self.assertEqual(turns.seconds_left(None,"3-1",10),6)
+            self.assertEqual(turns.seconds_left(None,"3-1"),5)
+            self.assertIsNone(turns.seconds_left(None,"3-2"))
+            self.assertIsNone(turns.seconds_left(None,"3-1"))
+            self.assertEqual(turns.seconds_left(None,"3-1",26),0)
+        for seconds in (None,9,3,0):
+            self.assertFalse(turns.due_for_shop(seconds))
+        self.assertTrue(turns.due_for_shop(8))
+        self.assertTrue(turns.pending)
+        self.assertFalse(turns.due_for_shop(6))
+        turns = game.ShopTurns()
+        turns.observed()
+        self.assertFalse(turns.due_for_shop(4))
+
     def test_late_shop_keeps_time_for_a_fresh_read_after_board_veto(self):
         turns = game.ShopTurns()
         turns.observed()
@@ -190,6 +303,23 @@ class ShopTurnTests(unittest.TestCase):
         self.assertFalse(turns.reserve_shop_time(None))
         self.assertFalse(turns.reserve_shop_time(6, blocked_orb=True))
         self.assertFalse(turns.pending)
+
+    def test_low_health_window_includes_post_deploy_and_xp(self):
+        turns = game.ShopTurns()
+        with patch.object(game.time, "monotonic", return_value=turns.started+17):
+            self.assertEqual(turns.budget("5-3",17,69,None),8)
+            self.assertEqual(turns.budget("5-3",17,69,4),4)
+            self.assertIsNone(turns.budget("5-3",36,69,None))
+        turns.observed()
+        turns.deployed("5-5",1,18)
+        self.assertTrue(turns.pending)
+        turns.observed()
+        turns.deployed("5-5",1,18)
+        self.assertFalse(turns.pending)
+        turns.review_purchase("凱爾")
+        self.assertTrue(turns.defer_inspection("5-2",36,56,8,False))
+        turns.observed()
+        self.assertIsNone(turns.purchase_target)
 
     def test_four_six_at_seven_hp_does_not_spend_first_turn_inspecting(self):
         t = game.ShopTurns()

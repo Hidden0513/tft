@@ -11,6 +11,89 @@ from tft_recycle import ITEMS, RecycleTrial, returned, recipient_score, disposab
 
 
 class RecycleTests(unittest.TestCase):
+    def craft_setup(self):
+        from tft_unit_memory import Evidence
+        from tft_five_routes import FiveCoach
+        from tft_ppo_env import Shared
+        from tft_recycle import recovery_candidate
+        coach = FiveCoach(Shared().catalog)
+        coach.primary = next(r for r in coach.routes if r["name"] == "迅捷凱爾")
+        coach.bind(self.plan)
+        self.plan.known = {408:"伊莉絲",531:"路西恩",654:"巴德"}
+        self.plan.roles = {(573,570):"洛克"}
+        for x in range(680,1390,110):
+            self.frame[568:573,x-31:x+31] = (0,220,0)
+        self.frame[527:557,17:47] = 0
+        self.plan.memory.put((408,708),False,Evidence("伊莉絲",1,"badge",
+                             gear=("死亡之帽",),gear_source="verified"))
+        return lambda: recovery_candidate(self.plan,*roster(self.frame),8)
+
+    def test_protect_pairs_core_high_star_and_unknown_bench(self):
+        from dataclasses import replace
+        choose = self.craft_setup()
+        self.assertEqual(choose()[1:],("伊莉絲","死亡之帽",(573,570),"洛克"))
+        self.plan.known[531] = "伊莉絲"
+        self.assertIsNone(choose())
+        del self.plan.known[531]
+        self.assertIsNone(choose())
+        self.plan.known[531] = "路西恩"
+        self.plan.targets.add("伊莉絲")
+        self.assertIsNone(choose())
+        self.plan.targets.clear()
+        rec = self.plan.memory.lookup((408,708),False,"伊莉絲")
+        for change in (dict(star=2),dict(candidate=2),dict(gear_source=""),
+                       dict(gear=("死亡之帽","嗜血者")),dict(part="反曲弓")):
+            self.plan.memory.put((408,708),False,replace(rec,**change))
+            self.assertIsNone(choose())
+        self.plan.memory.put((408,708),False,rec)
+        self.plan.equipment_slots[(573,570)] = 3
+        self.assertIsNone(choose())
+
+    def recover(self, failure=""):
+        from tft_recycle import recover_craft
+        from pc_tft_fly_v3_yolo import confirm_bench_sale
+        choice = self.craft_setup()()
+        events, used = [], []
+        def inspect(x,y,field=False,verify_only=False):
+            self.assertTrue(verify_only)
+            inspect.panel = np.zeros_like(self.frame)
+            if failure != "star":
+                inspect.panel[191,1802] = (27,86,160)
+            if failure == "two" and not field:
+                self.plan.panel_star = ("伊莉絲",2)
+            if not field or ("give" in events and failure != "verify"):
+                inspect.panel[534:582,1707:1755] = cv2.resize(self.icon,(48,48))
+            if field:
+                return "洛克" if failure != "wrong" else "斯溫"
+            return "伊莉絲"
+        def sell(pos):
+            events.append("sell")
+            if failure != "sale":
+                self.frame[650:723,370:450] = 0
+            self.frame[527:557,17:47] = self.icon if failure != "icon" else 255-self.icon
+            return True
+        def handoff(src,dst):
+            self.assertEqual((src,dst),((32,542),(573,618)))
+            events.append("give")
+            self.frame[527:557,17:47] = 0
+        args = (self.plan, choice, "5-2", used, inspect, self.frame.copy, lambda *_:True,
+                sell, handoff, events.append, confirm_bench_sale)
+        outcome = recover_craft(*args)
+        self.assertIsNone(recover_craft(*args))
+        gear = self.plan.memory.lookup((573,570),True,"洛克").gear
+        self.assertEqual(gear,("死亡之帽",) if outcome else ())
+        return events
+
+    def test_live_craft_from_reserve_verified_once(self):
+        self.assertEqual(self.recover(),["sell","伊莉絲","give"])
+
+    def test_failed_handoff_never_retries_sale_or_credits_gear(self):
+        for failure, expected in (("wrong",[]),("star",[]),("two",[]),("sale",["sell"]),
+                                  ("icon",["sell","伊莉絲"]),("verify",["sell","伊莉絲","give"])):
+            with self.subTest(failure):
+                self.setUp()
+                self.assertEqual(self.recover(failure),expected)
+
     def setUp(self):
         self.plan = BoardPlan(0)
         self.plan.targets={"凱爾"}

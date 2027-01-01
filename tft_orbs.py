@@ -87,9 +87,23 @@ def crossing(frame, ball, *, accept=None, scene=None):
     routes = []
     pairs = [((x-dx,y-dy),(x+dx,y+dy)) for dx,dy in
              ((90,0),(83,32),(83,-32),(64,64),(64,-64),(0,84),(36,80),(36,-80))]
+    if accept is not None and 142 < y <= 148:
+        # All diagonals leave the board here. Shift just the obstructed end.
+        pairs.extend(((x-left,y),(x+right,y)) for left,right in
+                     ((90,120),(120,90),(90,180),(180,90)))
+    if accept is not None and 1311 <= x <= 1371 and 270 <= y <= 580:
+        # The right-side stand can cover the far end of a vertical crossing.
+        # Shorten only the obstructed leg, preserving the through path.
+        pairs.extend([((x,y-46),(x,y+84)),((x,y-84),(x,y+46))])
     if y > .59*h and accept is not None:
         # 備戰席旁一端可能連著兩條血條。另一端不動，只往外找空地。
         pairs.extend(((x-left,y),(x+right,y)) for left,right in ((72,200),(200,72)))
+        # At a lower corner the short side of a diagonal can fit even
+        # though neither a full-radius diagonal nor a horizontal line fits.
+        if x < .30*w or x > .70*w:
+            side = 1 if x < w/2 else -1
+            for dx,dy in ((24,40),(26,36),(36,28),(44,16)):
+                pairs.append(((x-side*dx,y+dy),(x+side*dx*3,y-dy*3)))
     for pair in pairs:
         if not all(.25*w<u<.75*w and .135*h<v<.67*h for u,v in pair):
             continue
@@ -97,7 +111,8 @@ def crossing(frame, ball, *, accept=None, scene=None):
             continue
         noise = max(gray[v-14:v+14,u-14:u+14].std() for u,v in pair)
         if noise < 36:
-            routes.append((noise + (40 if pair[1][0]-pair[0][0] > 200 else 0),pair))
+            corner = pair[0][1]+pair[1][1] != 2*y
+            routes.append((noise + (80 if corner else 40 if pair[1][0]-pair[0][0] > 200 else 0),pair))
     # An otherwise quiet endpoint can still be occupied in the preceding frame.
     # Try the remaining orientations before giving up on this centre.
     return next((pair for _, pair in sorted(routes) if accept is None or accept(pair)), ())

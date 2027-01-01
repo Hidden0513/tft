@@ -88,6 +88,57 @@ def scene(*bodies, color=(0, 220, 0)):
 
 
 class OrbRouteTests(unittest.TestCase):
+    def test_upper_rim_first_pass_and_one_sided_obstruction(self):
+        a,b = scene(),scene()
+        ball = orb(1008,132,.67)
+        for first,second in ((a,b),(b,a)):
+            for retry in (False,True):
+                with patch.object(game,"orb_point_blocked",side_effect=lambda f,p:
+                                  f is b and 1090 <= p[0] <= 1175):
+                    route = game.orb_route(first,second,ball,retry,crossing,released=True,
+                                           alternatives=game.orb_crossings(first,crossing))
+                    self.assertTrue(game.orb_segment_reaches(route,(1008,132)))
+                    self.assertEqual(set(route),{(918,144),(1188,144)})
+        with patch.object(game,"orb_point_blocked",return_value=True):
+            self.assertEqual(game.orb_route(a,b,ball,False,crossing,
+                             alternatives=game.orb_crossings(a,crossing)),())
+
+    def test_right_wall_after_sale_crosses_short_clear_leg(self):
+        img = scene()
+        def blocked(frame,point):
+            return point[1]<390
+        with patch.object(game,"orb_point_blocked",side_effect=blocked):
+            for retry in (False,True):
+                route = game.orb_route(img,img,orb(1344,436),retry,crossing,released=True,
+                                       alternatives=game.orb_crossings(img,crossing))
+                self.assertTrue(game.orb_segment_reaches(route,(1344,436)))
+                self.assertTrue(all(x<1344 and y>=390 for x,y in route))
+                self.assertEqual(route[0][1]>route[1][1],retry)
+
+    def test_side_orb_uses_in_bounds_line_not_ui_click(self):
+        # 032601 3-7 and 1-3: projected path only, never move the target.
+        for x,y in ((470,508),(472,500)):
+            img = scene((x,y))
+            route = game.orb_route(img,img,orb(x,y),True,crossing,
+                                   alternatives=game.orb_crossings(img,crossing))
+            self.assertTrue(game.orb_segment_reaches(route,(x,y)))
+            self.assertTrue(all(px>480 for px,py in route))
+            for bad in (orb(468,y),orb(x,y,.55),orb(x,350)):
+                self.assertEqual(game.orb_route(img,img,bad,False,crossing,
+                    alternatives=game.orb_crossings(img,crossing)),())
+            with patch.object(game,"orb_point_blocked",return_value=True):
+                self.assertEqual(game.orb_route(img,img,orb(x,y),True,crossing,
+                    alternatives=game.orb_crossings(img,crossing)),())
+
+    def test_lower_left_corner_can_cross_on_unequal_diagonal(self):
+        for y in (665,669):
+            img = scene((508,614))
+            route = game.orb_route(img,img,orb(508,y),True,crossing,
+                                   alternatives=game.orb_crossings(img,crossing))
+            self.assertTrue(game.orb_segment_reaches(route,(508,y)))
+            self.assertTrue(all(not game.orb_point_blocked(img,p) for p in route))
+            self.assertNotEqual(route[0][1]+route[1][1],2*y)
+
     def test_first_click_avoids_bench_at_recorded_669_row(self):
         img = scene()
         ball = orb(1112,669)

@@ -84,6 +84,7 @@ class LiveDecision:
     summary: str = ""
     level_clicks: int = 0
     review_board: bool = False
+    review_shop_for: Optional[str] = None
 
 
 def _shop_slots_bought_since_roll(used: Sequence[str]) -> set[int]:
@@ -1639,14 +1640,26 @@ class LiveCommanderBridge:
             # Mirror the final input guard before scoring. A carousel overflow or
             # unreadable level must not win the same impossible XP action every tick.
             level_ok = level is not None and level == self.last_level and level >= occupied
+            solo = (search and getattr(board_plan, "solo_start", None) == "2-1"
+                    and board_plan.field_limit(stage, safe_level + 1) == 1)
             xp_time_ok = True
+            xp_seconds = None
             if search and level_ok and safe_level < MAX_LEVEL and prep_seconds is not None:
                 # The HUD only reports the final single-digit seconds. Budget for
                 # verified XP chunks and one deployment, leaving shop buys legal.
                 clicks = max(1, (self.catalog.xp_needed(safe_level) - state.xp + 3) // 4)
-                if clicks * 4 <= gold and prep_seconds < 5 + clicks:
-                    xp_time_ok = False
-            if level_ok and xp_time_ok and gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
+                xp_seconds = 5 + clicks
+                if stage and stage[:1] in "456789" and 0 < (hp or 0) <= 30:
+                    from tft_strategy import MAX_LEVEL_KEYS_PER_BURST
+                    bursts = (clicks + MAX_LEVEL_KEYS_PER_BURST - 1) // MAX_LEVEL_KEYS_PER_BURST
+                    # Each group needs a HUD check and payment confirmation,
+                    # followed by a new decision. Keep five seconds to deploy.
+                    if bursts > 1:
+                        xp_seconds = max(xp_seconds, 5 + 6 * bursts)
+                    xp_time_ok = clicks * 4 <= gold and clicks + used.count("F_LEVEL") <= 16
+                if clicks * 4 <= gold:
+                    xp_time_ok = xp_time_ok and prep_seconds >= xp_seconds
+            if not solo and level_ok and xp_time_ok and gold >= 4 and safe_level < MAX_LEVEL and used.count("F_LEVEL") < 16:
                 m[A_LEVEL] = True
             overflow = search and level is not None and occupied > level
             if (allow_reroll and not overflow and gold >= 2 and used.count("D_REROLL") < min(12, MAX_ROLLS_PER_ROUND)
@@ -1665,6 +1678,7 @@ class LiveCommanderBridge:
                 component_ids=comp_ids,
                 blocked_orb=blocked_orb,
                 shop_after_sale=shop_after_sale,
+                **({"deployment_cap": 1} if solo else {}),
             )
             if self.think_engine.five:
                 self.think_engine.five.bind(board_plan)
@@ -1672,8 +1686,9 @@ class LiveCommanderBridge:
             sale_gate = ("前次空位未確認" if sale_pending else "已騰位" if space_ready else
                          "未允許賣出" if not allow_sell else "本輪賣出上限" if sells_done >= sell_limit
                          else "重認失敗上限" if sell_misses >= 2 else "開放")
-            roll_gate = ("開放" if m[A_REROLL] else "上場數超過等級" if overflow else "晶球騰位" if blocked_orb and bench_full and sell_meta
+            roll_gate = ("開放" if m[A_REROLL] else "上場數超過等級" if overflow
                          else "倒數不足以刷後買入" if not allow_reroll
+                         else "晶球騰位" if not search and blocked_orb and bench_full and sell_meta
                          else "金幣不足" if gold < 2 else "本輪買滿" if total_buys >= buy_limit else "本輪刷新上限")
             details = []
             for label, group in (("場",state.board),("備",state.bench)):
@@ -1688,8 +1703,8 @@ class LiveCommanderBridge:
                 f"推演席位={len(state.bench)}/{state.max_bench} 判滿={bench_full} "
                 f"買格=[{','.join(buy_trace)}] 賣出={sale_gate} 可賣={len(sell_meta)} "
                 f"候補索引=[{','.join(sale_trace)}] 刷新={roll_gate} 升等可用={bool(m[A_LEVEL])} "
-                f"等級核對={level}/{self.last_level} 上場={len(board)} 衝突={not level_ok} "
-                f"升等補人時間足夠={xp_time_ok} "
+                f"等級核對={level}/{self.last_level} 上場={len(board)} 衝突={not level_ok} 單人限制={solo} "
+                f"升等補人時間足夠={xp_time_ok} 預算秒={prep_seconds} 升等含補人秒={xp_seconds} "
                 f"已辨人口={occupied} 皮納塔扣除={len(board)-len(population)} {formation} "
                 f"{getattr(self.think_engine, 'economy_trace', '')}"
             )
@@ -1752,6 +1767,7 @@ class LiveCommanderBridge:
                     weights=weights,
                     candidate=cand,
                     sell_target=(bx, by + 48, uname, rec.reason),
+                    review_shop_for=rec.review_shop_for,
                     summary=f"THINK:SELL({uname} | {rec.reason})",
                 )
             if rec.act_code == "F_LEVEL" and m[A_LEVEL]:
@@ -2009,6 +2025,7 @@ class LiveCommanderBridge:
                     weights=weights,
                     candidate=cand,
                     sell_target=(bx, by + 48, cand.unit_name, reason),
+                    review_shop_for=cand.target_name if cand.kind == "SELL_BUY" else None,
                     summary=f"{cand.kind}({cand.unit_name}->{cand.target_name or '金幣'}, Δ={cand.delta:+.2f})",
                 )
             if cand.kind == "F_LEVEL":

@@ -16,6 +16,22 @@ from tft_ppo_brain import PPOBrain
 
 
 class DashboardRefreshTest(TestCase):
+    def test_passive_dashboard_does_not_load_preview_or_simulate_inputs(self):
+        with patch.dict(ui.LIVE_STATE,last_agent_push=0.,manual_until=0.,action="SHOP_1"), \
+                patch.object(ui,"panel_idle",return_value=False), \
+                patch.object(ui.Path,"exists") as weights, \
+                patch.object(ui.time,"sleep",side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                ui.demo_brain_loop(passive=True)
+            weights.assert_not_called()
+            self.assertEqual(ui.LIVE_STATE["action"],"WAIT")
+            self.assertIsNone(ui.LIVE_STATE["activity"])
+            ui.LIVE_STATE.update(last_agent_push=ui.time.time(),action="F_LEVEL")
+            with self.assertRaises(StopIteration):
+                ui.demo_brain_loop(passive=True)
+            self.assertEqual(ui.LIVE_STATE["mode"],"LIVE AGENT")
+            self.assertEqual(ui.LIVE_STATE["action"],"F_LEVEL")
+
     def setUp(self):
         self.server = ui.ThreadingHTTPServer(("127.0.0.1", 0), ui.FlylockHandler)
         self.server.ranked = Mock()

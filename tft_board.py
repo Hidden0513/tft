@@ -591,6 +591,7 @@ class BoardPlan:
         self.ghost_bench_slots = set()
         self.bench_failed_slots = set()
         self.golden_dragon = False
+        self.solo_start = None
         self.pinata = False
         self.anvil_slots = set()
         self.last_field_size = 0
@@ -652,6 +653,23 @@ class BoardPlan:
         rows=[(normalize(t),p) for t,_,p in read_ocr(reader,crop) if p>=.55]
         if len(rows)==1 and rows[0][1]>=.90:
             return lookup.get(clean(rows[0][0]))
+        # Coloured outlines on the first glyph can disappear in luminance.
+        # Require an exact full name in colour AND in the brightest channel.
+        if len(rows)!=1 or rows[0][1]<.70:
+            return
+        candidate = lookup.get(clean(rows[0][0]))
+        if not candidate:
+            return
+        mask = cv2.threshold(img[strip].max(axis=2),105,255,cv2.THRESH_BINARY)[1]
+        if not .015 < np.mean(mask > 0) < .55:
+            return
+        mask = cv2.copyMakeBorder(mask,6,6,6,6,cv2.BORDER_CONSTANT)
+        glyphs = cv2.resize(cv2.cvtColor(mask,cv2.COLOR_GRAY2BGR),None,
+                            fx=3,fy=3,interpolation=cv2.INTER_CUBIC)
+        check = read_ocr(reader,glyphs)
+        if (len(check)==1 and check[0][2]>=.90
+                and lookup.get(clean(normalize(check[0][0]))) == candidate):
+            return candidate
 
     def inspect_name(self, before, after, engine, *, for_sale=False, zoom=False, swap_title=False):
         """只在新出現的詳情面板中找攻略庫已知棋名。"""
@@ -706,10 +724,18 @@ class BoardPlan:
             if not for_sale and len(labels)==1:
                 self.labels[name]=labels.pop()
             return name
+        if not names and not for_sale and not zoom:
+            return self.inspect_title_strip(old,img,engine,lookup)
 
     def collapsed(self,bench):
         # 開戰時候補血條可能不同時隱藏，不能把殘留的一兩條當作可用空位。
         return len(bench)<self.capacity-2
+
+    def field_limit(self, stage, level):
+        # Confirmed 2-1 Solo Leveling lasts five fights. 2-4 is the carousel.
+        if self.solo_start == "2-1" and stage in ("2-1","2-2","2-3","2-4","2-5","2-6"):
+            return 1
+        return level
 
     def partial_field(self, board, gap):
         # Loot overlays can briefly hide a whole row with all nine reserves
@@ -724,7 +750,9 @@ class BoardPlan:
             return False
         # At combat end a survivor can cross the bench region. Do not replace a
         # full formation with the one field and one reserve bar still visible.
-        if (not confirmed_merge and len(board)+1 < self.last_field_size
+        solo_return = (self.field_limit(stage, None) == 1 and len(board) == 1
+                       and len(bench) >= self.last_field_size - 1)
+        if (not confirmed_merge and not solo_return and len(board)+1 < self.last_field_size
                 and self.partial_field(board, has_space(frame))):
             return False
         self.last_field_size = len(board)
@@ -1044,6 +1072,7 @@ class BoardPlan:
         return board
 
     def can_fit(self, name, level, board):
+        level = self.field_limit(self.observed_stage, level)
         board = self.population_bars(board)
         occupied = sum(self.stats.get(self.roles.get(p),{}).get("slots",1) for p in board)
         if self.golden_dragon:
@@ -1246,11 +1275,51 @@ class BoardPlan:
         self.special_cache.append((sig.copy(), info))
 
     @staticmethod
+    def special_title_crop(before, tip):
+        """Canonical hover crop starts at x=52. Locate the long top rim, not sidebar text."""
+        if before.shape != tip.shape or tip.shape[:2] != (400,588):
+            return
+        b,g,r = cv2.split(tip)
+        gold = (r > 65) & (r > g) & (g > b) & ((r.astype(int)-b) >= 20)
+        changed = cv2.absdiff(before,tip).max(axis=2)
+        # The icon centre is 220 px down the capture, 36 px under the rim.
+        rows = np.where((gold[:,95:394].mean(1) > .80) &
+                        ((changed[:,95:394] > 15).mean(1) > .55))[0]
+        rows = rows[(rows>=163)&(rows<=199)]
+        if not rows.size or rows[-1]-rows[0]>5:
+            return
+        top = int(rows[0])
+        title = tip[top+6:top+43,92:395]
+        if ((title.max(2)<85).mean()<.65 or (title.min(2)>150).sum()<28
+                or (changed[top+6:top+43,92:395]>24).mean()<.20):
+            return
+        return cv2.resize(title,None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC)
+
+    def special_from_title(self, first, rows):
+        """A high-confidence standalone title must corroborate the full-panel fragment."""
+        if len(rows)!=1 or rows[0][2]<.90 or first["kind"] not in ("unknown","boost"):
+            return first
+        title, fragment = normalize(rows[0][0]), first["name"]
+        if title in ("重鑄器","裝備重鑄器","裝備拆卸器","平底鍋","金鏟鏟"):
+            return {"kind":"ignore","name":title,"role":"none"}
+        if (len(fragment)<2 or not (fragment in title or
+                (fragment=="無之力" and title=="無盡之力"))):
+            return first
+        result = self.classify_special_tooltip(rows)
+        if (result["kind"]=="equip" and result["name"]==title and
+                (title!="竊賊手套" or result.get("exact_gloves_title"))):
+            return result
+        return first
+
+    @staticmethod
     def resolve_special_retry(first, retry):
         """成批道具補讀只補原標題，不因屬性說明將殘缺的徽章當成消耗品。"""
         if retry["kind"] == "ignore":
             return retry
         name = first["name"].replace("／", "/")
+        if (first["kind"] == "unknown" and name == "賊手套" and retry["kind"] == "equip"
+                and retry["name"] == "竊賊手套" and retry.get("exact_gloves_title")):
+            return retry
         if retry["kind"] == "equip" and retry["name"] == name == "虛空之門":
             return retry
         if retry["kind"] == "masterwork" and name in retry["name"]:
@@ -1290,7 +1359,17 @@ class BoardPlan:
         ignore_kws = ("拆卸", "重鑄", "複製", "移除", "分解", "假人", "魔像", "黃金收集", "裝備重", "訓練假人")
         compact = "".join(texts)
         if any(kw in compact for kw in ignore_kws):
-            return {"kind": "ignore", "name": texts[0], "role": "none"}
+            # A stack count may precede the heading. Keep the veto even if
+            # only the description identifies a utility item.
+            name = texts[0]
+            if name.isdigit():
+                name = next((t for t in texts[1:] if len(t)<=9 and
+                             any(kw in t for kw in ignore_kws)), "功能道具（標題未確認）")
+            return {"kind": "ignore", "name": name, "role": "none"}
+        if texts[0] in ("平底鍋","金鏟鏟"):
+            return {"kind":"ignore","name":texts[0],"role":"none"}
+        if texts[0] in ("重器","賊手套","平底","無之力") or texts[0].isdigit():
+            return {"kind":"unknown","name":texts[0],"role":"none"}
         if lines[0][1] >= .75 and texts[0] in ("蒙多醫生的唱片合約","蒙多的唱片合約"):
             return {"kind":"contract","name":"蒙多醫生的唱片合約","role":"carry"}
         if texts[0] == "虛空之門":
@@ -1360,6 +1439,8 @@ class BoardPlan:
             return {"kind": "unknown", "name": texts[0], "role": "carry"}
 
         if matched_item is not None:
+            if texts[0] == "竊賊手套" and lines[0][1] >= .85:
+                return {"kind":"equip", "name":texts[0], "role":"carry", "exact_gloves_title":True}
             zh = matched_item.get("zh") or texts[0]
             return {"kind": "equip", "name": zh, "role": infer_role(joined, zh)}
 
@@ -1425,8 +1506,12 @@ class BoardPlan:
                 tanks = [p for p in candidates if self.guide.holder_role(self.roles.get(p)) == "坦"
                          or (self._frontline_holder(self.roles.get(p))
                              and self.guide.holder_role(self.roles.get(p)) != "C")]
-                if tanks or base == "適性神盔":
+                if tanks or base not in TANK_ITEMS:
                     return tanks
+                # Without a recommended holder keep defensive gear off unknown
+                # backliners, even when the generic selector has no melee option.
+                candidates = [p for p in candidates if 0 < (self.stats.get(
+                    self.roles.get(p), {}).get("range") or 0) <= 2]
                 if self.guide.comp:
                     candidates = [p for p in candidates if self.guide.holder_role(self.roles.get(p)) != "C"]
             elif base in {"無盡之刃", "最後耳語", "死神之刃", "海妖之怒", "鬼索的狂暴之刃"}:
@@ -2440,6 +2525,13 @@ class BoardPlan:
             return None, "原配對不明"
         (fx, fy), (bx, by) = pair
         reserve = inspect_slot(bx, by + 48, verify_only=True)
+        if not reserve:
+            # No second panel can authorize this swap. Leave the field
+            # identity untouched and request a fresh review of the missing slot.
+            self.remember_unit(pair[1], None)
+            self.swap_review = (self.observed_stage, pair[0], slot)
+            self.swap_failed.add((slot,round(board_pos[0]/40),round(board_pos[1]/40)))
+            return None, "棋名不符或未讀到 候補=None 場上未開啟"
         field = inspect_slot(fx, fy + 48, field=True, verify_only=True)
         final = current()
         if final is None:

@@ -620,7 +620,7 @@ def short_countdown(frame, stage):
         return digit
 
 
-def equipment_window(plan, frame, board, used, *, shop_checked=False, seconds=None):
+def equipment_window(plan, frame, board, used, *, urgent=False, shop_checked=False, seconds=None):
     """Prioritize one backlog craft, including its second drag, on a full field."""
     if used.count("EQUIP") >= 4 or used.count("EQUIP_WINDOW") >= 2:
         return False
@@ -629,13 +629,21 @@ def equipment_window(plan, frame, board, used, *, shop_checked=False, seconds=No
     parts = [k for k, _ in plan.components(frame)]
     if plan.pending_pair and plan.pending_pair[0] in parts:
         return True
+    # A last-life board may not get another chance to use its last two
+    # components. Reserve one recipe before optional swaps and positioning.
     if "EQUIP_WINDOW" in used or "EQUIP" in used or len(parts) < 2:
         return False
-    if len(parts) >= 4:
+    if urgent or len(parts) >= 4:
         return True
     # After the first shop read, a complete pair can fit before a slow swap.
     # Only reserve time. The normal planner still selects the recipe and holder.
     return shop_checked and (seconds is None or seconds > 5) and plan.can_start_recipe(parts, board)
+
+
+def swap_retry_fits(elapsed, seconds=None):
+    # Reserve six seconds for a corrected drag and both identity checks
+    # before the 15-second loop watchdog, even if the clock is unreadable.
+    return elapsed < 9 and (seconds is None or seconds >= 6)
 
 
 def board_time_short(plan, seconds, *, pair_checked=False):
@@ -650,28 +658,65 @@ def board_time_short(plan, seconds, *, pair_checked=False):
     return plan[0] == "POSITION" and seconds <= 3
 
 
-def player_bars(frame):
+def _last_hp_bars(small, hsv, hue):
+    """A 1 HP bar can shrink to one desaturated column at 720p."""
+    mask = cv2.inRange(hsv, (max(0,hue-8), 45, 70), (min(179,hue+8), 255, 255))
+    stripes = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5,1), np.uint8))
+    for x,y,w,h,n in cv2.connectedComponentsWithStats(stripes)[2][1:]:
+        if not (194 < x < 1040 and 65 < y < 550 and w == 1 and 6 <= h <= 10):
+            continue
+        if abs(float(np.median(hsv[y:y+h,x,0]))-hue) > 6:
+            continue
+        rail = small[y:y+h,x+3:x+68].max(2)
+        if (rail < 52).mean() < .96:
+            continue
+        # Require both end caps and the two horizontal strokes of the empty rail.
+        if any((small[y:y+h,col].max(1) > 76).mean() < .85 for col in (x-2,x+70)):
+            continue
+        if any((small[top:top+5,x+4:x+66].max(2) > 76).mean(1).max() < .9
+               for top in (y-5,y+h)):
+            continue
+        yield int(x)+34, int(y)+60, hue
+
+
+def player_bars(frame, *, known_hue=None):
     small = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (0, 118, 108), (179, 255, 255))
     bars = []
     for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:]:
-        if not (6 <= h <= 11 and 6 <= w <= 71 and n >= .78*w*h
+        narrow = w < 6
+        if not (6 <= h <= 11 and 2 <= w <= 71 and n >= .78*w*h
                 and 65 < y < 550 and 194 < x < 1040):
+            continue
+        if narrow and (known_hue is None or not 7 <= h <= 10):
             continue
         # The coloured portion shrinks towards the left. The dark rail stays fixed.
         rail = small[y-4:y+h+4,x:x+68].max(2)
         if min((rail[:4]<100).sum(1).max(),(rail[-4:]<100).sum(1).max()) < 55:
             continue
-        hue = int(np.median(hsv[y+1:y+h-1,x+1:x+w-1,0]))
+        if narrow:
+            # At 5 HP only 3–4 coloured columns remain. Require a nearly
+            # empty, dark, framed bar and the previously calibrated colour.
+            if ((rail[4:-4,6:] < 65).mean() < .94
+                    or (small[y-5:y+h+5,x+69:x+72].max(2)>78).sum(0).max() < h):
+                continue
+            tile = hsv[y:y+h,x:x+w,0]
+            hue = int(np.median(tile[mask[y:y+h,x:x+w] != 0]))
+            if abs(hue-known_hue) > 3:
+                continue
+        else:
+            hue = int(np.median(hsv[y+1:y+h-1,x+1:x+w-1,0]))
         bars.append((int(x)+34,int(y)+60,hue))
+    if known_hue is not None:
+        bars.extend(_last_hp_bars(small, hsv, known_hue))
     return bars
 
 
 def own_tactician(frame, hue):
     if hue is None:
         return None
-    matches = [(x/1280, y/720) for x,y,h in player_bars(frame) if abs(h-hue) <= 4]
+    matches = [(x/1280, y/720) for x,y,h in player_bars(frame, known_hue=hue) if abs(h-hue) <= 4]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -751,6 +796,7 @@ def rotating_candidates(before, now, dt):
 
 def carousel_pair(capture, predict, safe, heading, *, locate=None, track=None):
     """先取兩幀再整批推論。時間戳記是截圖開始時間，不用推論結束時間冒充新幀。"""
+    use_spawn = locate is not None
     locate = locate or tactician
     frames = []
     stamps = []
@@ -779,26 +825,52 @@ def carousel_pair(capture, predict, safe, heading, *, locate=None, track=None):
         tracked = track(first_raw, stamps[0], raw, stamps[1])
         if tracked is not None:
             heading = tracked
+    if use_spawn and tracked is None and player is not None:
+        heading = draft_approach_heading(player, heading)
     elapsed = time.monotonic() - start
     age = time.monotonic() - stamps[1]
-    pick = intercept(before, candidates, dt, heading) if age < .55 and safe() else None
-    # A valid detection on the far side must not silently replace the inspected
-    # champion. Try the same-angle badge pair before accepting a different pick.
-    if (tracked is not None and pick is not None and
-            not any(abs(delta(angle(p), tracked)) < .24 for p in candidates)):
-        pick = None
+    pick = intercept(before, candidates, dt, heading, locked=tracked is not None) if age < .55 and safe() else None
     # The tactician marker can disappear at the same moment as YOLO boxes.
     # Badge pairs remain valid evidence because they require the same icon and
     # a matching angular movement across both frames.
     if pick is None and age < .55 and .045 <= dt <= .85 and safe():
         a,b = carousel_badge_pairs(first_raw, raw, dt)
-        extra = intercept(a, b, dt, heading)
+        extra = intercept(a, b, dt, heading, locked=tracked is not None)
         age = time.monotonic() - stamps[1]
-        if (extra is not None and age < .55 and safe() and
-                (tracked is None or any(abs(delta(angle(p), tracked)) < .24 for p in b))):
+        if extra is not None and age < .55 and safe():
             before, now, pick = a, b, extra
             print(f"[選秀補讀] 兩幀眼睛標記與裝備吻合={len(b)} 末幀年齡={age:.2f}s")
     return before, now, stamps[1], dt, age, elapsed, player, pick, results[1], first_player
+
+
+def draft_approach_heading(player, heading):
+    """Prefer the reachable side until a specific unit is being tracked."""
+    if math.hypot((player[0]-.5)/.111, (player[1]-.397)/.132) >= .75:
+        start = angle(player)
+        if heading is None or abs(delta(heading, start)) > .95:
+            return start
+    return heading
+
+
+def moving_intercept(first, player, dt, marker, omega, age):
+    """Lead a unique item using measured travel time after leaving spawn."""
+    if (first is None or player is None or not marker or not marker[1]
+            or not .045 <= dt <= .85 or not 0 <= age < .55 or not .08 <= abs(omega) <= .85):
+        return
+    def distance(p,q):
+        return math.hypot((p[0]-q[0])*1280,(p[1]-q[1])*720)
+    speed = distance(first,player)/dt
+    pos = marker[2]
+    if not 68 <= speed <= 235 or distance(player,pos) <= 42:
+        return
+    a = angle(pos)
+    point = pos
+    for _ in range(3):
+        lead = min(.95,max(.12,(distance(player,point)-30)/speed-age))
+        point = (pos[0]+.111*(math.cos(a+omega*lead)-math.cos(a)),
+                 pos[1]+.132*(math.sin(a+omega*lead)-math.sin(a)))
+    if .33 < point[0] < .67 and .18 < point[1] < .61:
+        return (*point,pos[2])
 
 
 def carousel_waypoint(player, target, omega):
@@ -808,7 +880,7 @@ def carousel_waypoint(player, target, omega):
     radius = math.hypot((player[0]-.5)/.111, (player[1]-.397)/.132)
     start = angle(player)
     turn = delta(angle(target), start)
-    if radius < 1.35 or abs(turn) <= .95:
+    if radius < 1.2 or abs(turn) <= .95:
         return
     direction = -omega if abs(turn) > 2.85 and abs(omega) > .1 else turn
     step = start + math.copysign(min(.82, abs(turn)-.25), direction)
@@ -859,6 +931,11 @@ class ShopTurns:
     """One round of scheduling. Never store a shop image, action or click target."""
 
     def __init__(self):
+        self.started = time.monotonic()
+        self.purchase_target = None
+        self.shop_deadline_used = False
+        self.last_clock = None
+        self.post_deploy = False
         self.pending = False
         self.checked = False
         self.replanned = False
@@ -867,6 +944,7 @@ class ShopTurns:
         self.swap_requested = self.swap_checked = False
         self.late_checked = False
         self.xp_reviews = 0
+        self.refill_review = False
 
     @staticmethod
     def review_balance(stage, gold):
@@ -879,9 +957,11 @@ class ShopTurns:
                     and 0 < hp <= 30 and (gold or 0) >= 4)
 
     def defer_inspection(self, stage, hp, gold, level, blocked_orb):
+        if self.purchase_target:
+            return True
         if blocked_orb:
             return False
-        if self.urgent(stage,hp,gold) and (not self.checked or self.xp_reviews):
+        if self.urgent(stage,hp,gold) and (not self.checked or self.xp_reviews or self.refill_review):
             return True
         return not self.checked and (level or 0) >= 7 and self.review_balance(stage,gold)
 
@@ -890,6 +970,49 @@ class ShopTurns:
         # Fresh HUD + purchase verification + two receipts consume about 5–6s.
         # A nonessential detail panel also invalidates the current shop read.
         return not blocked_orb and seconds is not None and 0 <= seconds <= 8
+
+    def seconds_left(self, frame, stage, captured=None):
+        """Keep a previously seen final countdown through a short OCR gap only."""
+        now = time.monotonic()
+        reading = short_countdown(frame, stage)
+        if reading is not None:
+            self.last_clock = (stage, now if captured is None else captured, reading)
+        if self.last_clock is None:
+            return None
+        observed, stamp, seconds = self.last_clock
+        if observed != stage or (reading is None and now-stamp > seconds+1):
+            return None
+        return max(0, seconds-int(max(0,now-stamp)))
+
+    def due_for_shop(self, seconds):
+        # Use the last viable shop window before optional panels or a swap
+        # preflight which cannot finish. Never replay a previous decision.
+        if self.checked or self.shop_deadline_used or seconds is None or not 3 < seconds <= 8:
+            return False
+        self.shop_deadline_used = self.pending = True
+        return True
+
+    @staticmethod
+    def shop_closed(seconds, in_prep):
+        # Only the actual HUD clock can end the window before inference.
+        return in_prep and seconds is not None and seconds <= 3
+
+    def budget(self, stage, hp, gold, countdown):
+        # Treat a missing countdown as a bounded window, not unlimited time.
+        # The HUD only recognizes the last single digit. A real read wins.
+        if countdown is not None or not self.urgent(stage, hp, gold):
+            return countdown
+        return max(0, int(25 - (time.monotonic() - self.started)))
+
+    def review_purchase(self, name):
+        self.purchase_target = name
+        self.pending = bool(name)
+
+    def deployed(self, stage, hp, gold):
+        if self.urgent(stage, hp, gold) and not self.post_deploy:
+            self.pending = self.post_deploy = True
+        else:
+            self.request_observation()
 
     def late_review(self, stage, last_gold, *, eligible, level=None, hp=None):
         """Prior balance schedules one fresh HUD read. It never authorizes spending."""
@@ -939,14 +1062,16 @@ class ShopTurns:
         if not self.checked:
             self.pending = True
 
-    def take(self, *, shop_open, home, board, bench, transferring, resumed):
-        if not (self.pending and shop_open and home and board and bench
+    def take(self, *, shop_open, home, board, bench, transferring, resumed, orb_retry=None):
+        if orb_retry is not None or not (self.pending and shop_open and home and board and bench
                 and not transferring and not resumed):
             return False
         self.pending = False  # A missed read must not starve later pickups.
         return True
 
     def observed(self):
+        self.purchase_target = None
+        self.refill_review = False
         self.checked = True
         self.pending = False
 
@@ -965,6 +1090,18 @@ def orb_route(frame, fresh, ball, retry, crossing, *, deferred=None, alternative
     x, y = center
     if frame.shape[:2] != (1057, 1920) or fresh.shape != frame.shape:
         return ()
+    if not 480 < x < 1440:
+        # A ball at the foot of the stand can overlap playable ground.
+        # Keep both clicks inside the board and validate against the real
+        # centre, not the in-bounds projection. Never click the UI itself.
+        if not (alternatives and 469 <= x <= 480 and 495 <= y <= 540 and ball[2] >= .62):
+            return ()
+        probe = (481/1920, ball[1], ball[2])
+        route = alternatives(fresh, probe, center)
+        if (orb_segment_reaches(route, center)
+                and not any(orb_point_blocked(img,p) for img in (frame,fresh) for p in route)):
+            return route
+        return ()
     if 480 < x <= 544 and 410 <= y <= 490:
         from tft_orbs import augment_strip
         if all(augment_stand(img, augment_strip(img)) for img in (frame,fresh)):
@@ -976,6 +1113,9 @@ def orb_route(frame, fresh, ball, retry, crossing, *, deferred=None, alternative
                 if dest[0] > 480 and not any(orb_point_blocked(img,dest) for img in (frame,fresh)):
                     return (dest,)
             return ()
+    # Even without health bars, the upper rim is outside walkable ground.
+    # Use the verified crossing search on the first pass, too.
+    upper_rim = alternatives is not None and 132 <= y <= 142 and ball[2] >= .62
     if (retry or released) and alternatives and 648 <= y <= 684 and 480 < x < 1440:
         # The bench hitbox can swallow a click at the bottom of the orb.
         # Cross the upper part instead. Both endpoints must be on clear ground.
@@ -985,7 +1125,15 @@ def orb_route(frame, fresh, ball, retry, crossing, *, deferred=None, alternative
             if (orb_segment_reaches(route, center) and max(p[1] for p in route) < y
                     and not any(orb_point_blocked(img, p) for img in (frame, fresh) for p in route)):
                 return tuple(reversed(route)) if retry else route
-    if not retry and not any(orb_point_blocked(img, center) for img in (frame, fresh)):
+    if (retry or released) and alternatives and 1320 <= x <= 1380 and 270 <= y <= 580:
+        # A centre click can stop at the right wall. Cross along the wall
+        # on the playable side, still validating the true centre on each leg.
+        probe = ((x-9)/1920,ball[1],ball[2])
+        route = alternatives(fresh,probe,center)
+        if (orb_segment_reaches(route,center) and max(p[0] for p in route) <= x
+                and not any(orb_point_blocked(img,p) for img in (frame,fresh) for p in route)):
+            return tuple(reversed(route)) if retry else route
+    if not retry and not upper_rim and not any(orb_point_blocked(img, center) for img in (frame, fresh)):
         if deferred is not None:
             deferred.pop(center, None)
         # Avoid sending the first click into the bench hitbox as well.
@@ -1029,7 +1177,7 @@ def orb_route(frame, fresh, ball, retry, crossing, *, deferred=None, alternative
         if any(orb_point_blocked(frame, p) for p in route):
             # 前幀受阻、此刻剛讓開，等待兩幀一致再走。
             return ()
-        return route
+        return tuple(reversed(route)) if upper_rim and retry else route
     if deferred is not None:
         mask = signature(fresh)
         if mask == signature(frame):
@@ -1050,6 +1198,9 @@ def orb_crossings(frame, crossing, previous=(), *, prepare=None):
             # For an upward-offset bench probe, reject diagonal endpoints
             # below the orb before the planner discards other clear axes.
             upper = 648 <= center[1] <= 684 and round(probe[1]*1057) in (center[1]-6, center[1]-11)
+            if (1320 <= center[0] <= 1380 and 270 <= center[1] <= 580
+                    and round(probe[0]*1920) == center[0]-9 and max(p[0] for p in pair) > center[0]):
+                return False
             return ((not upper or max(p[1] for p in pair) < center[1])
                     and orb_segment_reaches(pair, center)
                     and not any(orb_point_blocked(img, p) for img in (fresh, frame) for p in pair))
@@ -1286,10 +1437,16 @@ def draft_speed(old_angle, new_angle, elapsed, fallback):
     return fallback
 
 
-def draft_probe(evidence, marker, stamp, omega, refs, capture, click, safe, hue, *, released=False):
+def draft_probe(evidence, marker, stamp, omega, refs, capture, click, safe, hue, *, released=False,
+                entering=False, approaching=False):
     """Reserve one eye inspection for the actual approach. OCR runs on return."""
     from tft_board import canonical
-    if (not marker or not marker[1] or evidence.probes >= (2 if released else 1)
+    # After a long wait the first unit often has left this sector. Allow
+    # one replacement near our entry, preserving a separate approach read.
+    replace_lost = (not released and not entering and evidence.probes == 1
+                    and evidence.first_sent is not None and stamp-evidence.first_sent >= 10.)
+    if (not marker or not marker[1] or evidence.approach_probed
+            or (evidence.probes and not (released or entering or approaching or replace_lost))
             or evidence.hold or not safe()
             or time.monotonic()-stamp > .45 or evidence.probe is not None):
         return
@@ -1299,15 +1456,17 @@ def draft_probe(evidence, marker, stamp, omega, refs, capture, click, safe, hue,
     if not safe() or not carousel_visible(fresh):
         return
     player = own_tactician(fresh, hue)
-    if player is None or on_ring(player) != released:
+    if player is None or on_ring(player) != (released or entering):
         return
     check = draft_marker(fresh, angle(old)+omega*(start-stamp), refs, icons=evidence.icons)
     if (not check or check[:2] != (kind, True)
             or abs(delta(angle(check[2]), angle(old))) > .35):
         return
     pos = check[2]
-    if released and (contact(player, [pos]) or
-                     math.hypot((pos[0]-player[0])*1280,(pos[1]-player[1])*720) > 160):
+    distance = math.hypot((pos[0]-player[0])*1280,(pos[1]-player[1])*720)
+    if replace_lost and distance > 140:
+        return
+    if (released or entering or approaching) and (contact(player, [pos]) or distance > 160):
         return
     h,w = fresh.shape[:2]
     x,y = round(pos[0]*w), round((pos[1]-74/720)*h)
@@ -1316,6 +1475,7 @@ def draft_probe(evidence, marker, stamp, omega, refs, capture, click, safe, hue,
     if not valid():
         return
     evidence.probes += 1
+    evidence.approach_probed = released or entering or approaching
     if not click(x, y, valid):
         return
     old_panel = canonical(fresh)[32:812,1390:].copy()
@@ -1378,7 +1538,27 @@ def draft_title(panels, plan, engine):
             b,g,r = np.median(panel[312:329,370:408],axis=(0,1))
             if label == "歐罹拉" and min(b,r) > g+20 and abs(b-r)<22:
                 label = "歐羅拉"
-            return lookup.get(clean(label))
+            exact = lookup.get(clean(label))
+            if exact:
+                return exact
+            # Thresholding can drop the first glyph. Only restore it if two
+            # colour crops independently read the same complete known name.
+            # The outer check also requires agreement across both panel frames.
+            if len(label) >= 2 and any(k.endswith(clean(label)) for k in lookup):
+                names = []
+                for width, pad in ((175, 0), (118, 6)):
+                    tile = panel[307:336,291:291+width]
+                    if pad:
+                        tile = cv2.copyMakeBorder(tile,pad,pad,pad,pad,cv2.BORDER_REPLICATE)
+                    words = read_ocr(reader,cv2.resize(tile,None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC))
+                    if len(words) != 1 or words[0][2] < .80:
+                        return
+                    key = clean(normalize(words[0][0]))
+                    if key not in lookup or not key.endswith(clean(label)):
+                        return
+                    names.append(lookup[key])
+                if names[0] == names[1]:
+                    return names[0]
     name = read(first)
     if name and name == read(second):
         return name
@@ -1406,11 +1586,13 @@ def draft_verdict(target, name, item, gained, worn, *, located, reached):
 class DraftEvidence:
     """Separate a released click, arrival at its position and the actual return."""
     def __init__(self):
-        self.initial = self.arrival = self.pending = None
+        self.initial = self.arrival = self.pending = self.first_approach = None
         self.pause_used = False
         self.hold = None
         self.probe = None
         self.probes = 0
+        self.first_sent = None
+        self.approach_probed = False
         self.probe_gap = False
         self.panel_state = "無可驗證面板"
         self.icons = []
@@ -1418,6 +1600,34 @@ class DraftEvidence:
         self.proposed = None
         self.reached = None
         self.retry_heading = None
+        self.last_orbit = None
+        self.last_sample = None
+
+    def moving_follower(self, frame, player, stamp):
+        # A player may stop between frame pairs. Verify shared movement of
+        # the off-ring eye and avatar across two intervals before holding.
+        prior = self.last_sample
+        self.last_sample = None
+        if self.hold or not on_ring(player) or not (self.pending or self.last_orbit):
+            return
+        eye = None
+        if prior and 0 < stamp-prior[0] <= 1.4:
+            _, start, old_eye = prior
+            eye = trailing_champion(frame, start, player)
+            if eye and old_eye:
+                dx, dy = (eye[0]-old_eye[0])*1280, (eye[1]-old_eye[1])*720
+                sx, sy = (player[0]-start[0])*1280, (player[1]-start[1])*720
+                if math.hypot(dx,dy) >= 12 and math.hypot(dx-sx,dy-sy) <= 35 and dx*sx+dy*sy > 0:
+                    return eye
+        self.last_sample = stamp, player, eye
+
+    def repeat_orbit(self, player, dest, stamp):
+        if not self.last_orbit:
+            return False
+        start, end, sent = self.last_orbit
+        def pixels(a, b):
+            return math.hypot((a[0]-b[0])*1280, (a[1]-b[1])*720)
+        return stamp-sent < 2.4 and pixels(start, player) < 12 and pixels(end, dest) < 24
 
     def track_pair(self, first, start, last, end, refs):
         # A marker may repeatedly be obscured on the second image only.
@@ -1427,7 +1637,7 @@ class DraftEvidence:
             _, observed, when, speed, _ = self.probe
             if 0 < start-when <= 2.4:
                 marker = draft_marker(first, observed+speed*(start-when), refs, icons=self.icons)
-                if marker is not None:
+                if marker is not None and not self.unknown_component(marker, start):
                     self.follow(marker, start, speed)
                     self.probe_gap = False
         return self.track_probe(last, end, refs)
@@ -1440,6 +1650,13 @@ class DraftEvidence:
         if not target:
             return "接觸面板棋名OCR未確認"
         return "同一目標面板雙幀棋名與回場覆核"
+
+    def unknown_component(self, marker, stamp):
+        # A temporary icon ID is not a recognized, conflicting component.
+        kind, observed, when, speed, _ = self.probe
+        dt = stamp - when
+        return (kind >= 0 and marker[0] < 0 and marker[1] and 0 < dt <= 1.2
+                and abs(delta(angle(marker[2]), observed+speed*dt)) < .24)
 
     def track_probe(self, frame, stamp, refs):
         """Refresh the inspected target on the camera clock, even between clicks."""
@@ -1454,7 +1671,7 @@ class DraftEvidence:
             return
         marker = draft_marker(frame, observed+speed*dt, refs, icons=self.icons)
         # Keep a brief prediction for matching only, never click it blind.
-        if marker is None and dt <= .85 and not self.probe_gap:
+        if (marker is None or self.unknown_component(marker, stamp)) and dt <= 1.2 and not self.probe_gap:
             self.probe_gap = True
             return observed+speed*dt
         self.probe_gap = False
@@ -1476,7 +1693,20 @@ class DraftEvidence:
             measured = draft_speed(observed, current, dt, speed if dt < .15 else omega)
             self.probe = kind, current, stamp, measured, panels
 
+    def accepts_marker(self, marker, stamp):
+        if not self.probe:
+            return True
+        kind, observed, when, speed, _ = self.probe
+        dt = stamp - when
+        return bool(not self.probe_gap and marker and marker[:2] == (kind, True)
+                    and 0 <= dt <= .55 and abs(delta(angle(marker[2]), observed+speed*dt)) < .24)
+
     def clicked(self, target, stamp, item, *, heading=None, omega=0., approach=False):
+        self.last_orbit = None
+        if self.first_sent is None:
+            self.first_sent = stamp
+        if self.first_approach is None and approach:
+            self.first_approach = item
         if self.initial is None and not approach:
             self.initial = item
         self.pending = target, stamp, item
@@ -1504,7 +1734,9 @@ class DraftEvidence:
         self.pending = None
         heading = angle(moving[0]) if len(moving) == 1 else angle(target)
         self.hold = stamp, heading, item, 0, 0
-        self.reached = self.proposed
+        self.reached = self.proposed if len(moving) <= 1 else None
+        if len(moving) > 1:
+            self.panel_state = "接觸重疊，無法確認同一棋"
         if self.arrival is None and item[0] is not None:
             self.arrival = item
         # Report the first lost target separately from the ongoing input hold.
@@ -1535,6 +1767,19 @@ class DraftEvidence:
         if self.hold is not None:
             return
         self.arrive(player, stamp, heading, units)
+        # Inspecting the panel during entry can outlast the contact window.
+        # A stationary pair at the actual destination can stop further input,
+        # but cannot establish the identity of the champion that was taken.
+        if (self.hold is None and self.pending and self.initial is None
+                and first_player and on_ring(player) and .045 <= dt <= .85):
+            target, sent, item = self.pending
+            def distance(a, b):
+                return math.hypot((a[0]-b[0])*1280, (a[1]-b[1])*720)
+            if (1.6 < stamp-sent <= 3 and distance(first_player, player) <= 6
+                    and max(distance(p, target) for p in (first_player, player)) <= 26):
+                self.pending = self.reached = self.proposed = None
+                self.hold = stamp, angle(target), item, 0, 0
+                self.panel_state = "入圈落點雙幀停留，接觸身分未確認"
         # The first image can catch contact just before the avatar disappears.
         # It can suppress further input, but cannot certify a named pickup.
         if self.hold is None and player is None and first_player is not None:
@@ -1608,7 +1853,14 @@ def draft_bench_stars(frame, bench):
     return {bench_slot(x): badge(frame[y-10:y+12,x-56:x-33]) for x,y in bench}
 
 
-def draft_merge_unit(baseline, stars, frames, same_tile):
+def draft_field_stars(frame, board):
+    from tft_board import badge
+    if getattr(frame, "shape", ())[:2] != (1057,1920):
+        return {}
+    return {(x,y): badge(frame[y-10:y+12,x-56:x-33]) for x,y in board}
+
+
+def draft_merge_unit(baseline, stars, frames, same_tile, *, field_stars=None):
     """Locate a likely auto-merge for name inspection only, never award a hit."""
     from tft_board import bench_slot
     if not stars or not draft_complete_field(baseline, frames, False, same_tile):
@@ -1617,17 +1869,29 @@ def draft_merge_unit(baseline, stars, frames, same_tile):
     if not old or set(stars) != old or not all(stars.values()):
         return
     found = []
-    for _, bench, frame in frames:
+    for board, bench, frame in frames:
         new = observed_bench_slots(bench)
         if not new or not new < old or len(old-new) != 1 or stars[next(iter(old-new))] != 1:
             return
         after = draft_bench_stars(frame, bench)
         changed = [i for i in new if after.get(i) != stars[i]]
-        if len(changed) != 1 or stars[changed[0]] != 1 or after.get(changed[0]) != 2:
+        if not changed and field_stars and set(field_stars) == set(baseline[1]):
+            current = draft_field_stars(frame, board)
+            mapped = {p: current.get(same_tile(p,board)) for p in field_stars}
+            upgrades = [p for p in mapped if mapped[p] != field_stars[p]]
+            if (not all(field_stars.values()) or len(upgrades) != 1
+                    or field_stars[upgrades[0]] != 1 or mapped[upgrades[0]] != 2):
+                return
+            found.append((True, upgrades[0], old-new))
+        elif len(changed) == 1 and stars[changed[0]] == 1 and after.get(changed[0]) == 2:
+            found.append((False, changed[0], old-new))
+        else:
             return
-        found.append((changed[0], old-new))
     if found[0] == found[1]:
-        return False, next(p for p in frames[-1][1] if bench_slot(p[0]) == found[-1][0])
+        field, key, _ = found[0]
+        if field:
+            return True, same_tile(key, frames[-1][0])
+        return False, next(p for p in frames[-1][1] if bench_slot(p[0]) == key)
 
 
 class DraftBook:
@@ -1635,18 +1899,28 @@ class DraftBook:
     def __init__(self):
         self.baseline = self.fallback = self.last = None
         self.stars = {}
+        self.field_stars = {}
         self.hues = deque(maxlen=5)
         self.hue = None
         self.hue_frame = None
         self.unsettled = self.vacancy = None
 
-    def purchased(self, stage, frame, plan, expected):
+    def purchased(self, stage, frame, plan, expected, *, prior=None, before=None):
         if not stage.endswith("-3"):
             return
         from tft_board import roster
         self.last = self.vacancy = self.fallback = None
         self.unsettled = stage
         board, bench = roster(frame)
+        # A last-second purchase may leave no later planning frame. Reuse the
+        # shop's first receipt only when a bench change is already visible.
+        if prior is not None and prior is not frame and before is not None:
+            old = observed_bench_slots(roster(before)[1])
+            slots = observed_bench_slots(bench)
+            if old is not None and slots and slots != old:
+                field, reserves = roster(prior)
+                if observed_bench_slots(reserves) == slots:
+                    self.observe(stage, prior, field, reserves, plan, bool(field), expected)
         self.observe(stage, frame, board, bench, plan, bool(board and bench), expected)
 
     def combat_bench(self, stage, frame):
@@ -1661,7 +1935,13 @@ class DraftBook:
             x = 408+121*i
             tile = cv2.cvtColor(frame[732:770,x-25:x+25],cv2.COLOR_BGR2GRAY)
             edges = np.mean(cv2.Canny(tile,60,120)>0)
-            if edges > .085 and tile.std() > 20:
+            # Some occupied tiles have a mostly flat lower body. Require
+            # corroborating upper-body detail, never infer an empty tile from it.
+            occupied_tile = edges > .085 and tile.std() > 20
+            if not occupied_tile and edges > .06 and tile.std() > 17:
+                upper = cv2.cvtColor(frame[710:732,x-25:x+25],cv2.COLOR_BGR2GRAY)
+                occupied_tile = np.mean(cv2.Canny(upper,60,120)>0) > .12 and upper.std() > 16
+            if occupied_tile:
                 occupied.add(i)
             elif edges > .018 or tile.std() > 19:
                 self.vacancy = None
@@ -1721,6 +2001,10 @@ class DraftBook:
         self.baseline = draft_departure(prior, stage, slots, board, items, plan.same_tile, stable=True)
         current = draft_bench_stars(frame, bench)
         self.stars = current if current == draft_bench_stars(prev[0], prev[6]) else {}
+        field = draft_field_stars(frame, board)
+        old = draft_field_stars(prev[0], prev[3])
+        self.field_stars = field if all(old.get(plan.same_tile(p,prev[3])) == s
+                                        for p,s in field.items()) else {}
         self.unsettled = self.vacancy = self.fallback = None
 
     def needs_second(self, stage, board, bench, same_tile):
@@ -1876,25 +2160,45 @@ def isolated_orb_change(ball, scans, threshold):
     return True
 
 
-def orb_reward_delta(frames, plan):
+def orb_reward_delta(frames, plan, next_clear=None):
     """Require two stable observations on each side of an isolated pickup."""
     from collections import Counter
     from tft_board import roster, preparation, COMPONENT_ITEMS
     if len(frames) != 4 or len({id(f) for f in frames}) != 4:
         return
-    readings = []
-    for img in frames:
+    def read(img, reference=None):
         if img is None or not preparation(img):
             return
         field, bench = roster(img)
         slots = observed_bench_slots(bench)
         if (not field or slots is None or plan.collapsed(bench)
-                or (readings and not _same_draft_field(readings[0][0], field, plan.same_tile))):
+                or (reference is not None and not _same_draft_field(reference, field, plan.same_tile))):
             return
-        readings.append((field, slots, sorted(k for k,_ in plan.components(img))))
+        return field, slots, sorted(k for k,_ in plan.components(img))
+
+    readings = []
+    for img in frames:
+        row = read(img, readings[0][0] if readings else None)
+        if row is None:
+            return
+        readings.append(row)
     a,b,c,d = readings
-    if a[1:] != b[1:] or c[1:] != d[1:]:
+    if a[1:] != b[1:]:
         return
+    if c[1:] != d[1:]:
+        # A reward can arrive between the disappearance frames. Only check
+        # a pure addition, with no intervening input or other loot change.
+        if (next_clear is None or c[1:] != b[1:] or not b[1] <= d[1]
+                or Counter(b[2])-Counter(d[2])):
+            return
+        extra = next_clear()
+        if extra is None or any(extra is f for f in frames):
+            return
+        last = read(extra, a[0])
+        if last is None or last[1:] != d[1:]:
+            return
+        frames = (*frames,extra)
+        c = d
     prior, current = Counter(a[2]), Counter(c[2])
     if prior-current or not a[1] <= c[1]:
         return
@@ -1904,6 +2208,49 @@ def orb_reward_delta(frames, plan):
     if added and not any(added & bench_anvil_slots(img, roster(img)[1]) for img in frames):
         gains.extend(f"候補新增第{slot+1}格" for slot in sorted(added))
     return "、".join(gains) or None
+
+
+def pve_orb_component(frames, plan, stage, next_clear):
+    """An empty bench HUD during PvE cannot prove a new unit, but the item tray stays visible."""
+    from tft_board import roster, COMPONENT_ITEMS
+    if (not (stage.startswith("1-") or stage.endswith("-7")) or len(frames) != 4
+            or len({id(f) for f in frames}) != 4):
+        return
+    first, fresh, after, confirm = frames
+    field, bench = roster(first)
+    if not field or bench:
+        return
+
+    def tray(img):
+        current, reserve = roster(img)
+        if not reserve and _same_draft_field(field, current, plan.same_tile):
+            return {point: k for k,point in plan.components(img)}
+
+    prior = tray(first)
+    final = tray(confirm)
+    if (prior is None or not final or prior != tray(fresh)
+            or len(final) != len(prior)+1 or not prior.items() <= final.items()):
+        return
+    (x,y), kind = next(iter(final.items()-prior.items()))
+    if kind not in COMPONENT_ITEMS:
+        return
+    tile = np.s_[y-15:y+15,x-15:x+15]
+    # A missed classification of an existing icon is not an empty slot.
+    if any(img[tile].max(axis=2).mean() >= 24 for img in (first, fresh)):
+        return
+    observed = tray(after)
+    if observed == final:
+        other = after
+    elif observed == prior:
+        # The item may arrive between the two disappearance samples. Read
+        # only this positive candidate again, before any subsequent input.
+        other = next_clear()
+        if other is None or any(other is frame for frame in frames) or tray(other) != final:
+            return
+    else:
+        return
+    if cv2.absdiff(other[tile],confirm[tile]).mean() <= 8:
+        return "野怪雙幀散件新增=" + COMPONENT_ITEMS[kind]
 
 
 class OrbSpace:
@@ -2001,12 +2348,35 @@ class OrbSpace:
         self.blocked = None
         return False
 
-    def released(self, turns, slots=None):
+    def sale_candidate(self, before, after, detector, excluded):
+        """A shop-first sale may precede the first loot scan of this round."""
+        if self.blocked or self.retry or not detector:
+            return False
+        from tft_board import roster
+        if (self.occupied(before, roster(before)[1]) != set(range(9))
+                or len(self.occupied(after, roster(after)[1]) or ()) != 8):
+            return False
+        old, new = detector.find(before), detector.find(after)
+        for ball in old:
+            if (ball[2] >= .62 and not any(self.near(ball, p) for p in excluded)
+                    and loot_target_present(ball, old, self.near, .62)
+                    and loot_target_present(ball, new, self.near, .62)
+                    and not any(self.near(ball, p) for p in self.serviced)):
+                self.blocked = ball
+                return True
+        return False
+
+    def released(self, turns, slots=None, *, review_shop_for=None):
         self.retry, self.blocked = self.blocked, None
         self.retry_slots = slots
         self.weak_reads = 0
         self.serviced.append(self.retry)
-        turns.pending = False
+        # Preserve the purchase review, but take() must leave the vacancy for
+        # the original ball until its fresh lookup has completed.
+        if review_shop_for:
+            turns.review_purchase(review_shop_for)
+        else:
+            turns.pending = False
 
     def after_purchase(self, before, after, turns):
         """A verified merge can free space just like a sale. Recheck on the next frame."""
@@ -2640,6 +3010,35 @@ def push_flylock(action_code: str, action_label: str, neural_24: list, hp, gold,
     threading.Thread(target=_send, daemon=True).start()
 
 
+def single_hp_badge(frame):
+    """Recover a lone 1 which the narrow HUD text detector can discard."""
+    h,w = frame.shape[:2]
+    if w < 1280 or not 1.74 <= w/h <= 1.84:
+        return False
+    # The local player's dark badge has a gold rim. Other players' digits
+    # are smaller and farther right. Normalize only this small vertical strip.
+    strip = frame[round(.145*h):round(.765*h), round(w*2368/2560):round(w*2448/2560)]
+    roi = cv2.resize(strip,(80,893),interpolation=cv2.INTER_LINEAR)
+    white = cv2.inRange(roi,(175,175,175),(255,255,255))
+    hits = 0
+    for x,y,bw,bh,n in cv2.connectedComponentsWithStats(white)[2][1:]:
+        if not (7 <= bw <= 12 and 19 <= bh <= 23 and abs(x+bw/2-40) <= 2 and 20 <= y <= 850):
+            continue
+        glyph = cv2.resize(white[y:y+bh,x:x+bw],(9,21),interpolation=cv2.INTER_NEAREST)>0
+        if (glyph[7:19,4:8].mean() < .72 or glyph[8:18,:3].any()
+                or not glyph[3:7,:3].any() or glyph[:2,:3].any()):
+            continue
+        # Reject a 1 in a multi-digit number and overlays without the badge.
+        if (roi[y:y+bh,19:32].max(2).mean() > 52 or roi[y:y+bh,49:63].max(2).mean() > 52):
+            continue
+        def gold_band(top):
+            b,g,r = cv2.split(roi[top:top+7,20:62].astype(np.int16))
+            return ((r > 100) & (r > g+10) & (g > b+25)).mean(1).max() > .8
+        if gold_band(y-16) and gold_band(y+bh+8):
+            hits += 1
+    return hits == 1
+
+
 def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=True):
     h, w = frame_bgr.shape[:2]
     shop_names = [""] * 5
@@ -2672,6 +3071,8 @@ def parse_shop_and_hud(frame_bgr, ocr_engine, prev_hp, prev_gold, *, read_shop=T
         if text.isdigit() and 0 <= int(text) <= 100 and score >= 0.70 and center_x < hp_area.shape[1] * 0.80 and height >= h * 0.018 * sc:
             hp_candidates.append(int(text))
     hp = hp_candidates[0] if len(hp_candidates) == 1 else prev_hp
+    if not hp_candidates and (prev_hp is None or prev_hp > 1) and single_hp_badge(frame_bgr):
+        hp = 1
 
     return shop_names, hp, gold
 
@@ -2967,7 +3368,8 @@ def verify_shop_purchase(before, slot, name, gold, stage, engine, capture, expir
     return reason
 
 
-def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_delay):
+def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_delay, *,
+                       confirmed_frames=None):
     """只觀察一次點擊的結果。回傳成功與否、確認幀、餘額及逐幀原因。中斷時結果為 None。"""
     if not stage or gold is None or not 0 <= slot < 5:
         return None, None, None, "缺少原始回合、金幣或格位"
@@ -3084,9 +3486,11 @@ def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_
                     if not guard():
                         return stopped_at("確認結果")
                     if balance < gold or (added is not None and previous[2] == added):
+                        if confirmed_frames is not None and previous[3] is not frame:
+                            confirmed_frames.extend((previous[3], frame))
                         return True, frame, balance, "→".join(trace)
                     unconfirmed_clear = True
-                previous = balance, card, added
+                previous = balance, card, added, frame
                 continue
         previous = None
     # 保留原有失敗防重送。失焦、換回合或商店未確認時不更新棋盤狀態。
@@ -3785,12 +4189,44 @@ def augment_catalog_titles():
     return frozenset(clean(card["name"]) for card in DATA["cards"])
 
 
+def confirmed_fight_or_flight(label, tile, known):
+    """4-2 capture 20270101-123115. Verify four glyphs and both serif I's."""
+    if (label not in ("或或跑II","或載或跑II","或戰或跑II")
+            or "或戰或跑ii" not in known or not tile.size):
+        return
+    gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+    h,w = gray.shape
+    ink = (gray >= 155).astype(np.uint8)
+    ink[:, :w//6] = ink[:, w-w//6:] = 0
+    x,y,width,height = cv2.boundingRect(ink)
+    if (height < 17 or not .25*h <= height <= .85*h or abs(x+width/2-w/2) > .06*w
+            or abs(y+height/2-h/2) > .18*h or not 4.48 <= width/height <= 4.66):
+        return
+    line = cv2.resize(ink[y:y+height,x:x+width]*255,(128,28),interpolation=cv2.INTER_AREA)
+    # 8x8 luminance fingerprints of 或 戰 或 跑. Require each independently.
+    for i, ref in enumerate((0x0cfe08e8ec0cfe16,0xa0f20efef664fe0a,0x0cfe08e8ec0cfe16,0xc0bef25aded4f00e)):
+        sample = cv2.resize(line[:,28*i:28*i+28],(8,8),interpolation=cv2.INTER_AREA)
+        code = int.from_bytes(np.packbits(sample > 125).tobytes(),"big")
+        if (code ^ ref).bit_count() > 4:
+            return
+    bars = cv2.connectedComponentsWithStats((line[:,110:] >= 155).astype(np.uint8))[2][1:]
+    if len(bars) != 2:
+        return
+    for left,top,bw,bh,area in bars:
+        if not (4<=bw<=7 and 2<=top<=6 and 19<=bh<=23 and area>=.55*bw*bh):
+            return
+    return "或戰或跑II", (x,y,x+width,y+height)
+
+
 def visible_augment_tier(label, tile, known):
     """Only restore a catalog II/III suffix with matching, isolated vertical strokes."""
     match = re.fullmatch(r"([一-鿿]{2,10})([I1|l]{0,3}|I川I|[！!]I)", label)
     if not match or not tile.size:
         return label
     stem, suffix = match.groups()
+    if stem == "治愈靈球" and "治癒靈球ii" in known:
+        stem = "治癒靈球"
+        label = stem + suffix
     if suffix in ("II", "III") or not any(stem + "i"*n in known for n in (2, 3)):
         return label
     gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
@@ -3798,7 +4234,8 @@ def visible_augment_tier(label, tile, known):
     # Avoid the animated frame. The stem and suffix must form one centred line.
     threshold = max(80, int(gray.max() * .62))
     mask = (gray >= threshold).astype(np.uint8)
-    mask[:, :w//12] = mask[:, w-w//12:] = 0
+    edge = w//6 if len(stem) <= 5 else w//12
+    mask[:, :edge] = mask[:, w-edge:] = 0
     points = cv2.findNonZero(mask)
     if points is None:
         return label
@@ -3812,8 +4249,16 @@ def visible_augment_tier(label, tile, known):
                                          key=lambda row: -int(row[0]+row[2])):
         if left + bw != right and (not bars or not .04*height <= right-left-bw <= .30*height):
             break
-        if not (.055*height <= bw <= .24*height and bh >= .70*height and area >= .83*bw*bh):
+        if not (.055*height <= bw <= .24*height and bh >= .70*height):
             break
+        if area < .83*bw*bh:
+            # Serif I: a centred, continuous stem with wider caps at both ends.
+            glyph = mask[top:top+bh, left:left+bw]
+            if (bw < 4 or area < .58*bw*bh or bh > .88*height
+                    or not glyph[:, bw//2-1:bw//2+1].all()
+                    or min(glyph[0].sum(), glyph[-1].sum()) < .85*bw
+                    or glyph[bh//3:2*bh//3].mean() > .78):
+                break
         if bars and (abs(top-bars[0][1]) > 2 or abs(bh-bars[0][3]) > 2 or abs(bw-bars[0][2]) > 1):
             break
         bars.append((left, top, bw, bh))
@@ -3887,7 +4332,11 @@ def read_augment_card(engine, crop, known, *, rows=None, with_band=False, origin
     if height:
         native = original if original is not None and original.size else crop
         ratio = len(native)/len(crop)
-        title = visible_augment_tier(title, native[round(start*ratio):round(end*ratio)], known)
+        native_band = native[round(start*ratio):round(end*ratio)]
+        title = visible_augment_tier(title, native_band, known)
+        verified = confirmed_fight_or_flight(title, native_band, known)
+        if verified:
+            title = verified[0]
     # 未命中時只檢查標題區，不讀取候選的攻略分數。
     if clean(title) in known or end <= start:
         return result()
@@ -4092,6 +4541,11 @@ def augment_anchor_detail(frame, card, band, engine, *, expected="", expires=Non
         return "", None
     engine = getattr(engine, "title_reader", engine)
     rows = read_ocr(engine, tile)
+    if expected == "或戰或跑II" and len(rows) == 1 and rows[0][2] >= .70:
+        verified = confirmed_fight_or_flight(_anchor_text(rows[0][0]),tile,known_titles)
+        if verified:
+            x,y,right,bottom = verified[1]
+            return verified[0], (x,top+y,right,top+bottom)
     original = _anchor_line(rows, w, len(tile), top)
     label = visible_augment_tier(original[0], tile, known_titles)
     if label != original[0]:
@@ -5383,8 +5837,13 @@ def main():
                             carousel_heading = None
                         detector = carousel_cpu if carousel_cpu is not None else yolo
                         tracking_device = "cpu" if carousel_cpu is not None else device
+                        pair_frame = None
+                        def capture_pair_frame():
+                            nonlocal pair_frame
+                            pair_frame = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
+                            return pair_frame
                         pair = carousel_pair(
-                            lambda: cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR),
+                            capture_pair_frame,
                             lambda images: detector.predict(images, imgsz=640, conf=.32,
                                                             device=tracking_device, verbose=False),
                             carousel_safe, carousel_heading,
@@ -5423,6 +5882,11 @@ def main():
                             carousel_fail_since = None
                         if released:
                             draft_evidence.observe_pair(first_player, player, second, dt, carousel_heading, now)
+                            if session:
+                                follower = draft_evidence.moving_follower(pair_frame, player, second)
+                                if follower:
+                                    draft_evidence.hold_trailer(second, follower)
+                                    print(f"[選秀] {stage} 跨幀確認離圈棋子跟隨，停止改追，等待回場覆核")
                             def still_present(predicted, speed, item):
                                 if not carousel_safe():
                                     return False
@@ -5484,8 +5948,12 @@ def main():
                         if session and draft_evidence.probe_gap and draft_evidence.probe:
                             print(f"[選秀] {stage} 標記短暫遮擋，保留角度等下一幀，暫不點擊")
                             continue
+                        approaching = bool(session and not released and first_player and player
+                            and math.hypot((player[0]-first_player[0])*1280,
+                                           (player[1]-first_player[1])*720) >= 10
+                            and math.dist(player[:2],(.5,.397)) < math.dist(first_player[:2],(.5,.397)))
                         if (pick and (player is not None or ("APPROACH" not in used and not released))
-                                and second-last_carousel>=(.42 if released or "ORBIT" in used else 1.65)
+                                and second-last_carousel>=(.42 if released or approaching or draft_evidence.last_orbit else 1.65)
                                 and carousel_contact is None and carousel_safe()):
                             target, heading = pick
                             from tft_carousel import ring_motion
@@ -5502,7 +5970,7 @@ def main():
                                 if released and session:
                                     latest = own_tactician(last_frame, draft_book.hue)
                                     trailer = trailing_champion(last_frame, first_player, latest)
-                                    if trailer and draft_evidence.pending:
+                                    if trailer and (draft_evidence.pending or draft_evidence.last_orbit):
                                         draft_evidence.hold_trailer(second+draft_age, trailer)
                                         print(f"[選秀] {stage} 偵測到離圈棋子跟隨，暫停改追 等待回場覆核")
                                         continue
@@ -5519,29 +5987,46 @@ def main():
                                         used.append("ENTRY_CHECK")
                                         print(f"[選秀] {stage} 入圈時原目標丟失，先覆核是否已帶棋")
                                         continue
+                                if waypoint and draft_evidence.repeat_orbit(player, waypoint, second):
+                                    time.sleep(.15)
+                                    continue
+                                observed_angle = heading - omega*(.75-draft_age) if motion else None
+                                marker = draft_marker(last_frame, observed_angle, board_plan.refs,
+                                                      icons=draft_evidence.icons)
+                                if session and not draft_evidence.accepts_marker(marker, second+draft_age):
+                                    print(f"[選秀] {stage} 送出前裝備或角度不符，重拍再追")
+                                    continue
+                                if session and not waypoint and (released or approaching):
+                                    speed = draft_evidence.probe[3] if draft_evidence.probe else omega
+                                    lead = moving_intercept(first_player,player,dt,marker,speed,draft_age)
+                                    if lead and not carousel_waypoint(player,lead,speed):
+                                        target = lead
+                                        px,py = int(target[0]*scr_w),int(target[1]*scr_h)
+                                        print(f"[選秀攔截] {stage} 進場={approaching} 組件={marker[0]} "
+                                              f"角速={speed:.2f} 落點={(px,py)}")
                                 if not move_and_click(mon_left+px, mon_top+py, right=True, guard=click_safe):
                                     continue
                                 last_carousel = time.monotonic()
                                 carousel_heading = heading
-                                observed_angle = heading - omega*(.75-draft_age) if motion else None
-                                marker = draft_marker(last_frame, observed_angle, board_plan.refs,
-                                                      icons=draft_evidence.icons)
                                 draft_evidence.follow(marker, second+draft_age, omega)
-                                if session and player and on_ring(player) == released and not draft_evidence.hold:
+                                entering = not released and on_ring(player)
+                                if (session and not waypoint and player and (not released or on_ring(player))
+                                        and not draft_evidence.hold):
                                     draft_probe(draft_evidence, marker, second+draft_age, omega,
                                                 board_plan.refs,
                                                 lambda: cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR),
                                                 lambda x,y,guard: move_and_click(mon_left+x, mon_top+y, guard=guard),
-                                                carousel_safe, draft_book.hue, released=released)
+                                                carousel_safe, draft_book.hue, released=released, entering=entering,
+                                                approaching=approaching)
                                 item = marker[:2] if marker else (None, False)
                                 if waypoint:
                                     draft_evidence.pending = draft_evidence.proposed = None
-                                    used.append("ORBIT")
+                                    draft_evidence.last_orbit = player, waypoint, last_carousel
                                     print(f"[選秀繞行] {stage} 外圈落點={(px,py)} 目標={item[0]}，未接觸")
                                     time.sleep(.15)
                                     continue
                                 if released or session:
-                                    draft_evidence.clicked(target, second+draft_age, item,
+                                    draft_evidence.clicked(target, last_carousel, item,
                                                            heading=observed_angle, omega=omega,
                                                            approach=not released)
                                 if released:
@@ -5695,7 +6180,7 @@ def main():
                                 continue
                         home = board_plan.observe(frame,stage)
                         if shop_open:
-                            expected = live_bridge.last_level if live_bridge else 0
+                            expected = board_plan.field_limit(stage, live_bridge.last_level if live_bridge else 0)
                             draft_book.observe(stage, frame, board, bench, board_plan, home, expected)
                             if (home and safe() and draft_book.needs_second(stage, board, bench, board_plan.same_tile)):
                                 confirm = current()
@@ -5723,7 +6208,8 @@ def main():
                                 inspect_return = draft_new_unit(baseline, snapshots, board_plan.same_tile)
                                 if not inspect_return:
                                     inspect_return = draft_merge_unit(baseline, draft_book.stars,
-                                                                      snapshots, board_plan.same_tile)
+                                                                      snapshots, board_plan.same_tile,
+                                                                      field_stars=draft_book.field_stars)
                                     merged = bool(inspect_return)
                                     if merged:
                                         print(f"[選秀合星] {draft} 雙幀一升二 位置={inspect_return[1]} 僅覆核棋名")
@@ -5833,11 +6319,13 @@ def main():
                                     name = board_plan.inspect_name(before, detail, panel_engine,
                                                                    for_sale=verify_only, zoom=attempt == 2,
                                                                    swap_title=swap_title and attempt == 0)
-                                    if not name and verify_only and inspect_return:
+                                    if not name and verify_only and (inspect_return or field or swap_title):
                                         title_frames.append(detail[32:812,1390:].copy())
                                         if attempt == 2 and len(title_frames) >= 2:
                                             panels = (before[32:812,1390:], *title_frames[-2:])
                                             name = draft_title(panels, board_plan, panel_engine)
+                                            if field or swap_title:
+                                                print(f"[棋名補驗] {stage} 場上={field} x={click_x} 雙幀標題={name}")
                                 except MatchFrameExpired:
                                     print(f"[棋名覆核] {stage} 詳情讀取中止 場上={field} x={click_x}")
                                     aborted = True
@@ -5896,6 +6384,10 @@ def main():
                                     target_name = draft_title(draft_evidence.reached, board_plan, frame_engine)
                                 except MatchFrameExpired:
                                     print(f"[選秀詳情] {draft} 標題讀取中止")
+                            if not target_name:
+                                print(f"[選秀詳情] {draft} 無目標棋名 探查次數={draft_evidence.probes} "
+                                      f"接觸時保有同一棋面板={bool(draft_evidence.reached)} "
+                                      f"首次接近組件={draft_evidence.first_approach}")
                             complete = draft_complete_field(baseline, snapshots, field, board_plan.same_tile)
                             verdict = draft_verdict(target_name, name, target_kind, gained, component,
                                                     located=complete, reached=bool(draft_evidence.hold and unique))
@@ -5978,7 +6470,8 @@ def main():
                                     if opened_a:
                                         anvil_pending = True
                                     continue
-                            elif ("GOLD_ANVIL_CHECK" not in used and used.count("ANVIL_PROBE") < 1 and home and preparation(frame)
+                            elif (not shop_turns.purchase_target and not shop_turns.urgent(stage,hp,gold)
+                                  and "GOLD_ANVIL_CHECK" not in used and used.count("ANVIL_PROBE") < 1 and home and preparation(frame)
                                   and (len(bench) == 8 or ((stage.startswith(("1-", "2-")) or stage.endswith("-1"))
                                                           and (hp is None or hp > 35)))):
                                 probe_list = board_plan.anvil_probe_slots(frame, bench, stage)
@@ -6038,17 +6531,31 @@ def main():
                                 and home and shop_open and board and bench and not has_space(frame)
                                 and not board_plan.pending_pair and not orb_space.retry and not orb_space.blocked)):
                             print(f"[後期經濟] {stage} 上次餘額={gold} 先重讀商店、等級與餘額")
+                        prep_left = shop_turns.seconds_left(frame, stage, observed_at) if home and shop_open else None
+                        if (live_bridge is not None and live_bridge.think_engine.power_search
+                                and not check_deploy and home and shop_open and board and bench
+                                and not transferring and stage != resumed_stage and not has_space(frame)
+                                and not board_plan.pending_pair and not orb_space.retry and not orb_space.blocked
+                                and not stage.endswith("-7") and not stage.startswith("1-")
+                                and shop_turns.due_for_shop(prep_left)):
+                            print(f"[操作預算] {stage} 剩{prep_left}秒，保留首次商店讀取")
                         gear_window = (not check_deploy and home and shop_open and board and bench
+                                       and not (shop_turns.pending and shop_turns.shop_deadline_used
+                                                and not board_plan.pending_pair and not shop_turns.checked)
+                                       and not (shop_turns.pending and not board_plan.pending_pair
+                                                and (shop_turns.purchase_target or shop_turns.urgent(stage,hp,gold)))
                                        and live_bridge is not None and live_bridge.think_engine.power_search
                                        and not transferring and stage != resumed_stage and not has_space(frame)
                                        and not orb_space.retry and not orb_space.blocked
                                        and equipment_window(board_plan, frame, board, used,
                                            shop_checked=shop_turns.checked and not shop_turns.pending,
-                                           seconds=short_countdown(frame, stage)))
+                                           seconds=prep_left,
+                                           urgent=bool(stage[:1] in "456789" and hp is not None and 0 < hp <= 20
+                                                       and not shop_turns.pending)))
                         shop_turn = not check_deploy and not gear_window and shop_turns.take(
                             shop_open=shop_open,
                             home=home, board=board, bench=bench, transferring=transferring,
-                            resumed=stage == resumed_stage)
+                            resumed=stage == resumed_stage, orb_retry=orb_space.retry)
                         is_pve_stage = stage.startswith("1-") or stage.endswith("-7")
                         orb_cap = 7 if is_pve_stage else 3
                         if check_deploy:
@@ -6204,7 +6711,19 @@ def main():
                                             elif any(coins(img) for img in (frame, fresh, after, confirm)):
                                                 orb_reason = "同時有金幣"
                                             else:
-                                                gain = orb_reward_delta((frame, fresh, after, confirm), board_plan)
+                                                reward_frames = frame, fresh, after, confirm
+                                                def next_clear():
+                                                    if not safe():
+                                                        return
+                                                    sample = current()
+                                                    if (can_collect(sample) and same_loot_stage(sample)
+                                                            and not coins(sample) and isolated_orb_change(
+                                                                ball, (found_orbs, fresh_loot, final_loot,
+                                                                       detect(sample)), orb_min_sim)):
+                                                        return sample
+                                                gain = orb_reward_delta(reward_frames, board_plan, next_clear)
+                                                if not gain and is_pve_stage:
+                                                    gain = pve_orb_component(reward_frames, board_plan, stage, next_clear)
                                                 if gain:
                                                     orb_space.reward(ball, gain)
                                                 else:
@@ -6258,7 +6777,20 @@ def main():
                                 if board_plan.recovery and board_plan.recovery.state in ("done","stop"):
                                     board_plan.recovery = None
                                 job = board_plan.recovery or recycle
-                                if job and job.state not in ("stop","done"):
+                                craft = None
+                                if (not job and live_bridge is not None and live_bridge.think_engine.power_search
+                                        and shop_turns.checked and not shop_turns.pending and not check_deploy
+                                        and not gear_window and not has_space(frame) and not orb_space.retry
+                                        and not orb_space.blocked and hp is not None and hp > 20
+                                        and "SELL" not in used and "SELL_UNCONFIRMED" not in used
+                                        and "RECOVER_CRAFT" not in used and used.count("EQUIP") < 4
+                                        and short_countdown(frame, stage) is None):
+                                    from tft_recycle import recovery_candidate
+                                    craft = recovery_candidate(board_plan, board, bench, level,
+                                                               live_bridge.just_bought_this_stage)
+                                    if craft and bench_slot(craft[0][0]) in live_bridge.sell_failed_slots:
+                                        craft = None
+                                if craft or (job and job.state not in ("stop","done")):
                                     def ready(recheck=False):
                                         return safe() and (not recheck or (match_stage(current(),ocr_engine)==stage and safe()))
                                     def handoff(src,dst):
@@ -6293,6 +6825,17 @@ def main():
                                                 cv2.imwrite(str(path),current()[max(0,y-214):y+170,0:640])
                                                 user32.SetCursorPos(*screen(955,235))
                                                 time.sleep(.18)
+                                    if craft:
+                                        from tft_recycle import recover_craft
+                                        def craft_ready(recheck=False):
+                                            return ready(recheck) and (not recheck or
+                                                (short_countdown(current(), stage) is None and safe()))
+                                        recover_craft(board_plan, craft, stage, used, inspect_slot, current,
+                                                      craft_ready, sell_holder, handoff, live_bridge.confirmed_sale,
+                                                      confirm_bench_sale)
+                                        if "SELL" in used:
+                                            shop_turns.pending = True
+                                        continue
                                     if job.run(board_plan,stage,frame,used,inspect_slot,current,ready,handoff,sell_holder,tooltip):
                                         continue
                                 if live_bridge is not None and live_bridge.think_mode:
@@ -6307,12 +6850,12 @@ def main():
                                             core_names=_core_now, shop_names=shop_names,
                                         )
                                     return board_plan.plan(img, level, used, allow_swap=True)
-                                remaining = short_countdown(frame, stage)
+                                remaining = shop_turns.seconds_left(frame,stage,observed_at)
                                 if (board_plan.swap_review and not gear_window and not check_deploy and not board_plan.pending_pair
                                         and (remaining is None or remaining > 5)
                                         and scans_done() < scan_cap and level and len(board_plan.population_bars(board)) <= level
                                         and not board_plan.collapsed(bench) and safe()):
-                                    if board_plan.review_swap_slots(frame, stage, inspect_slot,
+                                    if board_plan.review_swap_slots(frame, stage, partial(inspect_slot,swap_title=True),
                                                                     verified_board_frame, used,
                                                                     scan_cap - scans_done()):
                                         continue
@@ -6338,7 +6881,12 @@ def main():
                                             used.append("FIELD_INFO")
                                             inspect_slot(ux, uy+48, True)
                                             continue
+                                plan_start = time.monotonic()
                                 plan = _pick_board_plan(frame)
+                                remaining = shop_turns.seconds_left(frame,stage,observed_at)
+                                if plan:
+                                    print(f"[操作預算] {stage} {plan[0]} 剩餘={remaining} "
+                                          f"取幀後={time.monotonic()-observed_at:.2f}s 推演={time.monotonic()-plan_start:.2f}s")
                                 if plan and plan[0] == "EQUIP":
                                     holder = board_plan.roles.get((plan[2][0], plan[2][1]-48))
                                     item = plan[3][3]
@@ -6365,7 +6913,7 @@ def main():
                                     fresh = current()
                                     if plan != _pick_board_plan(fresh) or not safe():
                                         continue
-                                    if board_time_short(plan, short_countdown(fresh, stage)):
+                                    if board_time_short(plan, shop_turns.seconds_left(fresh, stage)):
                                         if live_bridge is not None and plan[0] == "EQUIP":
                                             recipe = plan[3][3] if len(plan) > 3 and len(plan[3]) > 3 else None
                                             live_bridge.record_gear_countdown_skip(stage, recipe)
@@ -6403,7 +6951,7 @@ def main():
                                             continue
                                         if not safe():
                                             continue
-                                        left = short_countdown(current(), stage)
+                                        left = shop_turns.seconds_left(current(), stage)
                                         if board_time_short(plan, left, pair_checked=True):
                                             print(f"[備戰倒數] {stage} 兩格覆核後剩{left}秒，取消交換")
                                             continue
@@ -6433,7 +6981,10 @@ def main():
                                     # 首件合裝尚有第二件待處理時保留原流程。
                                     if (dragged and live_bridge is not None and live_bridge.think_engine.power_search
                                             and (code != "EQUIP" or key[1] is None)):
-                                        shop_turns.request_observation()
+                                        if code == "BENCH":
+                                            shop_turns.deployed(stage, hp, gold)
+                                        else:
+                                            shop_turns.request_observation()
                                     if code == "EQUIP":
                                         if not dragged:
                                             if board_plan.equipment_learner is not None:
@@ -6490,11 +7041,13 @@ def main():
                                     elif code == "SWAP":
                                         def retry_swap(bench_bar, field_bar):
                                             # 只校正同一對棋子的抓取點，不重新選棋或累加決策次數。
+                                            if not swap_retry_fits(time.monotonic() - loop_started):
+                                                print(f"[交換覆核] {stage} 本輪不足以完成二次拖動與雙格覆核")
+                                                return False
                                             check = verified_board_frame()
                                             if check is None:
                                                 return
-                                            if (time.monotonic() - loop_started >= 12
-                                                    or board_time_short(plan, short_countdown(check, stage), pair_checked=True)):
+                                            if not swap_retry_fits(time.monotonic() - loop_started, short_countdown(check, stage)):
                                                 print(f"[交換覆核] {stage} 本輪耗時或倒數不足，取消追加拖動")
                                                 return False
                                             field_now, bench_now = roster(check)
@@ -6586,7 +7139,17 @@ def main():
                                                 ocr_rows = read_ocr(tooltip_engine, tip_crop) if opened and safe() else []
                                                 ocr_rows = board_plan.new_tooltip_rows(frame[tip_roi], tip_crop, ocr_rows)
                                                 sinfo = board_plan.classify_special_tooltip(ocr_rows, icon=ssig)
-                                                if (opened and safe() and board_plan.special_scan_limit > 1
+                                                if opened and safe() and sinfo["kind"] in ("unknown","boost"):
+                                                    title = board_plan.special_title_crop(frame[tip_roi],tip_crop)
+                                                    if title is not None:
+                                                        rows = read_ocr(getattr(tooltip_engine,"unit_title_reader",tooltip_engine),title)
+                                                        initial = sinfo
+                                                        sinfo = board_plan.special_from_title(initial,rows)
+                                                        print(f"[道具標題] {stage} y={sy} 初讀={initial['name']} "
+                                                              f"標題={[(s,round(float(p),2)) for s,_,p in rows[:3]]} "
+                                                              f"採用={sinfo is not initial}")
+                                                if (opened and safe() and (board_plan.special_scan_limit > 1
+                                                        or sinfo["name"] == "賊手套")
                                                         and sinfo["kind"] in ("unknown", "boost")):
                                                     # 小字徽章可能只讀到屬性。限同次提示補讀，不再移動滑鼠。
                                                     large = cv2.resize(tip_crop, None, fx=1.5, fy=1.5,
@@ -6594,6 +7157,8 @@ def main():
                                                     enlarged_rows = board_plan.new_tooltip_rows(
                                                         frame[tip_roi], tip_crop, read_ocr(tooltip_engine, large), 1.5)
                                                     retry = board_plan.classify_special_tooltip(enlarged_rows, icon=ssig)
+                                                    if sinfo["name"] in ("賊手套", "手套", "重器"):
+                                                        print(f"[道具補讀] {stage} 初讀={sinfo['name']} 放大={retry['name']} 類型={retry['kind']}")
                                                     sinfo = board_plan.resolve_special_retry(sinfo, retry)
                                             except MatchFrameExpired:
                                                 print(f"[特殊道具] {stage} 格y={sy} 提示辨識中止，未登記名稱")
@@ -6959,9 +7524,11 @@ def main():
                 def confirm_purchase_result(source, code, first_delay):
                     slot = int(code[-1]) - 1
                     start = time.monotonic()
+                    receipts = [] if stage.endswith("-3") else None
                     try:
                         ok, after, balance, reason = verify_shop_result(
-                            source, slot, gold, stage, economy_engine(code+"結果"), capture_shop, buy_guard, first_delay)
+                            source, slot, gold, stage, economy_engine(code+"結果"), capture_shop, buy_guard,
+                            first_delay, confirmed_frames=receipts)
                     except MatchFrameExpired:
                         ok, after, balance, reason = None, None, None, "結果不明，不補送"
                     if ok:
@@ -6969,7 +7536,9 @@ def main():
                         board_plan.bought(before_buy, after_buy, shop_names[slot])
                         if stage.endswith("-3"):
                             draft_book.purchased(stage, after_buy, board_plan,
-                                                 live_bridge.last_level if live_bridge else 0)
+                                                 board_plan.field_limit(stage, live_bridge.last_level if live_bridge else 0),
+                                                 prior=canonical(receipts[0]) if receipts else None,
+                                                 before=before_buy)
                         if orb_space.after_purchase(before_buy, after_buy, shop_turns):
                             print(f"[晶球騰位] {stage} 買入後占格減少，下一幀核對空位與原球")
                         if live_bridge is not None:
@@ -7189,6 +7758,7 @@ def main():
                         burst_actions_done = 0
                         burst_consumed = False
                         cur_raw = frame
+                        shop_captured = observed_at
                         for burst_idx in range(MAX_ECON_BURST):
                             if key_pressed_once(VK_F9, key_state):
                                 quit_requested.set()
@@ -7207,6 +7777,7 @@ def main():
                                 if tft_window_foreground(mon) != "tft":
                                     print(f"[經濟診斷] {stage} 連發中止 離開前景")
                                     break
+                                shop_captured = time.monotonic()
                                 cur_raw = cv2.cvtColor(np.array(sct.grab(region)), cv2.COLOR_BGRA2BGR)
                                 burst_engine = (augment_reader.match_engine(stage, args.device, buy_guard, buy_deadline)
                                                 if session else ocr_engine)
@@ -7256,7 +7827,7 @@ def main():
                             in_prep_now = economy_preparation(board_plan, cur_lv, cur_board, cur_bench, has_open_now)
                             if stage.endswith(("-2", "-3")):
                                 draft_book.observe(stage, canon_now, cur_board, cur_bench, board_plan,
-                                                   in_prep_now, cur_lv)
+                                                   in_prep_now, board_plan.field_limit(stage, cur_lv))
                             if cur_bench and board_plan.partial_field(cur_board, has_open_now):
                                 print(f"[人口覆核] {stage} 場上血條 {board_plan.last_field_size}→{len(cur_board)} "
                                       "未見人口空位，保留棋名與持裝，略過本幀營運")
@@ -7270,7 +7841,13 @@ def main():
                                 board_plan.blocked = True
                                 board_plan.blocked_reason = f"{len(cur_bench)}名英雄與{len(board_plan.anvil_slots)}個鐵砧占滿候補"
                             blocked_orb = orb_space.still_blocked(canon_now, cur_bench, orbs)
-                            seconds = short_countdown(canon_now, stage)
+                            seconds = shop_turns.seconds_left(canon_now, stage, shop_captured)
+                            if shop_turns.shop_closed(seconds, in_prep_now):
+                                burst_consumed = True
+                                print(f"[操作預算] {stage} 商店剩{seconds}秒，停止本幀消費推演")
+                                break
+                            if live_bridge.think_engine.power_search:
+                                seconds = shop_turns.budget(stage, hp, gold, seconds)
                             allow_sell = bool(
                                 in_prep_now
                                 and (seconds is None or seconds > 3)
@@ -7318,6 +7895,9 @@ def main():
                                 board_full_ui=(not has_open_now),
                             )
                             if in_prep_now and gold is not None and any(shop_names):
+                                if shop_turns.purchase_target:
+                                    print(f"[換買覆核] {stage} 原目標={shop_turns.purchase_target} "
+                                          f"仍在商店={shop_turns.purchase_target in shop_names} 重估={live_decision.summary}")
                                 shop_turns.observed()
                             print(f"[經濟診斷] {stage} 第{burst_idx+1}拍 金幣={gold} 血量={hp} 等級={cur_lv} "
                                   f"備戰判定={in_prep_now} 上場={len(cur_board)} 候補血條={len(cur_bench)} "
@@ -7424,11 +8004,14 @@ def main():
                                         last_sale, roster(last_sale)[1], orbs)):
                                     print(f"[晶球騰位] {stage} 原球或滿席未確認，取消賣出")
                                     break
-                                if (user32.GetCursorPos(ctypes.byref(cursor))
-                                        and (cursor.x, cursor.y) == screen(tx_s, ty_s) and safe()
-                                        and last_sale is not None and sale_bar(last_sale, sx, sy) is not None
-                                        and observed_bench_slots(roster(last_sale)[1]) == observed_bench_slots(live_bench_bars)
-                                        and safe()):
+                                actual = (cursor.x,cursor.y) if user32.GetCursorPos(ctypes.byref(cursor)) else None
+                                expected_cursor = screen(tx_s, ty_s)
+                                last_bar = sale_bar(last_sale, sx, sy) if last_sale is not None else None
+                                before_slots = observed_bench_slots(live_bench_bars)
+                                last_slots = observed_bench_slots(roster(last_sale)[1]) if last_sale is not None else None
+                                controlled = safe()
+                                if (actual == expected_cursor and last_bar is not None and before_slots is not None
+                                        and last_slots == before_slots and controlled):
                                     used.append("SELL")
                                     sent = tap_key("e")
                                     print(f"[經濟執行] {stage} SELL {'已按鍵' if sent else '按鍵失敗'} {sname} 候補血條={before_bench_len}")
@@ -7446,7 +8029,7 @@ def main():
                                             # Only release the sale veto. The bench is still full.
                                             used.remove("SELL_UNCONFIRMED")
                                             live_bridge.confirmed_sale(sname)
-                                            shop_turns.pending = True
+                                            shop_turns.pending = shop_turns.refill_review = True
                                             print(f"[經濟執行] {stage} 選秀超員回補 仍滿席，排除原格後重讀")
                                         break
                                     if safe():
@@ -7458,11 +8041,22 @@ def main():
                                                 board_plan, inspect_slot.panel, before_sale, refreshed
                                             )
                                         print(f"[賣出] 裝備欄新增候選格={changes}")
+                                        if (not blocked_orb and before_slots == set(range(9)) and orbs
+                                                and not board_plan.recovery and not board_plan.pending_pair
+                                                and (not recycle or recycle.state in ("search","stop","done"))
+                                                and can_collect_loot(before_sale, stage, home, board_plan)
+                                                and can_collect_loot(refreshed, stage, home, board_plan)):
+                                            blocked_orb = orb_space.sale_candidate(before_sale, refreshed, orbs, orb_ignore)
                                     live_bridge.confirmed_sale(sname)
                                     burst_actions_done += 1
+                                    review = getattr(live_decision, "review_shop_for", None)
                                     if blocked_orb:
-                                        orb_space.released(shop_turns)
-                                        print(f"[晶球騰位] {stage} 已確認空位，停止商店連發，下一幀先覆核原球")
+                                        orb_space.released(shop_turns, review_shop_for=review)
+                                        next_step = "覆核原球" + (f"，再重估換買 {review}" if review else "")
+                                        print(f"[晶球騰位] {stage} 已確認空位，停止商店連發，下一幀先{next_step}")
+                                        break
+                                    if review:
+                                        shop_turns.review_purchase(review)
                                         break
                                     if (live_bridge.think_engine.power_search and not board_plan.recovery
                                             and shop_turns.review_balance(stage,gold)):
@@ -7471,7 +8065,8 @@ def main():
                                         break
                                     continue
                                 else:
-                                    print(f"[經濟執行] {stage} SELL 未送出 滑鼠、血條或控制未通過")
+                                    print(f"[經濟執行] {stage} SELL 未送出 棋名={sname} 游標={actual}/{expected_cursor} "
+                                          f"原格={live_bar}→{last_bar} 格位={before_slots}→{last_slots} 控制={controlled}")
                                 break
 
                             # B. WAIT 或單場測試模式：交回外層迴圈
@@ -7766,6 +8361,10 @@ def main():
                                     print(f"[海克斯] 選擇後商店恢復={recovered}")
                                     if recovered and live_bridge is not None and 0 <= aug_idx < len(labels):
                                         confirmed = live_bridge.confirm_augment(labels[aug_idx])
+                                        if confirmed and labels[aug_idx] == "獨自升等":
+                                            board_plan.solo_start = stage
+                                            if stage == "2-1":
+                                                print("[人口覆核] 獨自升等已確認，至 2-6 限一人，保留真實等級")
                                         if confirmed and labels[aug_idx] == "皮納塔":
                                             board_plan.pinata = True
                                         if labels[aug_idx] == "黃金巨龍":
