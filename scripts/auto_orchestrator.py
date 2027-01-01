@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
 """Unattended local auto-improvement orchestrator for TFT auto-exp.
 
-Safety guarantees:
+Supports two modes:
+1. Pure offline loop (default): eval_gate -> primary/Codex edit -> eval_gate -> commit/push or rollback.
+2. Full-auto serial live-ranked loop (`--live-ranked`):
+   a) Stage 1 (offline baseline): eval_gate.py verifies tests + anti-cheat.
+   b) Stage 2 (live ranked sampling): launches Start-Ranked.cmd, monitors log until
+      `--live-games` completed matches or `--live-timeout-min`, cleanly stops live python
+      processes and verifies log file unlock.
+   c) Stage 3 (evidence-driven fix): feeds fresh live log summary + debug_snapshots/
+      to primary CLI (or Codex after 2 consecutive failures) for ONE targeted edit.
+   d) Stage 4 (offline verify & commit): re-runs eval_gate.py; accepts iff tests pass +
+      anti-cheat passes + free_mode avg_rank did not regress. Commits + pushes or rolls back.
+
+Mutual exclusion guarantees:
+- NEVER edits code or runs git rollback while a live ranked agent is running.
+- NEVER starts Start-Ranked.cmd while working tree is dirty or another agent is running.
 - Refuses to run on `main`/`master`; requires branch `auto-exp`.
-- Never modifies `scripts/eval_gate.py` or `scripts/auto_orchestrator.py`.
-- Reverts all changes immediately (`git checkout -- .` + new untracked cleanup) on failure or regression.
-- Protects Codex quota: invokes `codex exec` ONLY after 2 consecutive failures and capped by `--max-codex-calls`.
 """
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 import glob
 import json
 import os
@@ -26,14 +37,24 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPORTS_DIR = REPO_ROOT / "reports" / "auto_exp"
 HISTORY_FILE = REPORTS_DIR / "history.jsonl"
+PHASE_LOCK_FILE = REPORTS_DIR / "phase.lock"
 HANDOFF_FILE = REPO_ROOT / "HANDOFF.md"
 EVAL_GATE_SCRIPT = REPO_ROOT / "scripts" / "eval_gate.py"
+START_RANKED_CMD = REPO_ROOT / "Start-Ranked.cmd"
+START_RANKED_PS1 = REPO_ROOT / "Start-Ranked.ps1"
 AGENTAPI_DEFAULT_BAT = Path(r"C:\Users\Admin\.gemini\antigravity\bin\agentapi.bat")
 TZ_TW = timezone(timedelta(hours=8))
+
+MATCH_SETTLED_RE = re.compile(r"\[學習\]\s*第\s*\d+\s*場結算\s*第\s*(\d+)\s*名")
 
 
 def _now_str() -> str:
     return datetime.now(TZ_TW).strftime("%Y-%m-%d %H:%M:%S UTC+8")
+
+
+def _set_phase(phase: str) -> None:
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    PHASE_LOCK_FILE.write_text(f"{phase} {_now_str()}\n", encoding="utf-8")
 
 
 def _run_git(args: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
@@ -65,6 +86,81 @@ def ensure_auto_exp_branch(*, require_clean: bool = True) -> str:
                 "Commit or stash them on 'auto-exp' before running orchestrator."
             )
     return branch
+
+
+def list_live_agent_pids(*, include_ui: bool = False) -> list[int]:
+    """Return PIDs of running live ranked python/launcher processes (never TFT client)."""
+    pattern = r"pc_tft_fly_v3_yolo\.py|Start-Ranked\.ps1"
+    if include_ui:
+        pattern += r"|tft_flylock_ui\.py"
+    ps = (
+        f"Get-CimInstance Win32_Process | "
+        f"Where-Object {{ ($_.Name -match '^(pythonw?|powershell)\\.exe$') -and ($_.CommandLine -match '{pattern}') }} | "
+        f"Select-Object -ExpandProperty ProcessId"
+    )
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", ps],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+    )
+    pids: list[int] = []
+    for ln in (proc.stdout or "").splitlines():
+        s = ln.strip()
+        if s.isdigit():
+            pid = int(s)
+            if pid != os.getpid():
+                pids.append(pid)
+    return pids
+
+
+def _is_file_unlocked(path: Path) -> bool:
+    if not path.exists():
+        return True
+    try:
+        with path.open("r+b"):
+            return True
+    except (PermissionError, OSError):
+        return False
+
+
+def ensure_no_live_agents(*, timeout_sec: float = 15.0, include_ui: bool = True, log_path: Path | None = None) -> bool:
+    """Cleanly stop live ranked python processes and confirm log file unlock."""
+    pids = list_live_agent_pids(include_ui=include_ui)
+    if pids:
+        pid_list = ",".join(str(p) for p in pids)
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", f"Stop-Process -Id {pid_list} -ErrorAction SilentlyContinue"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        remaining = list_live_agent_pids(include_ui=include_ui)
+        if not remaining and (log_path is None or _is_file_unlocked(log_path)):
+            return True
+        time.sleep(0.5)
+
+    # Force kill only if still lingering after graceful timeout
+    remaining = list_live_agent_pids(include_ui=include_ui)
+    if remaining:
+        pid_list = ",".join(str(p) for p in remaining)
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", f"Stop-Process -Id {pid_list} -Force -ErrorAction SilentlyContinue"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        time.sleep(1.0)
+    return not list_live_agent_pids(include_ui=include_ui) and (log_path is None or _is_file_unlocked(log_path))
 
 
 def _find_codex_exe() -> str | None:
@@ -119,7 +215,6 @@ def detect_clis(preferred_primary: str = "auto", custom_cmd: str | None = None) 
         elif agentapi and agentapi_env_ready:
             primary_kind, primary_path = "agentapi", agentapi
         elif agentapi:
-            # Detected on disk, but missing Antigravity session env vars
             primary_kind, primary_path = "agentapi_unconfigured", agentapi
 
     return {
@@ -170,24 +265,72 @@ def probe_clis(clis: dict[str, Any]) -> dict[str, Any]:
     return probes
 
 
+def _summarize_log_file(log_path: Path) -> dict[str, Any]:
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    ranks = [int(m.group(1)) for m in MATCH_SETTLED_RE.finditer(text)]
+    skip_hits = len(re.findall(r"\[略過\]", text))
+    input_fail_hits = len(re.findall(r"\[輸入\].*未完成", text))
+    unconfirmed_hits = len(re.findall(r"未確認|UNCONFIRMED", text))
+    err_hits = len(re.findall(r"ERROR|Exception|Traceback|失敗|錯誤", text))
+    warn_hits = len(re.findall(r"WARN|WARNING|逾時|超時|timeout", text, re.IGNORECASE))
+    tail = [ln for ln in text.splitlines() if ln.strip()][-15:]
+    return {
+        "file": log_path.name,
+        "size_bytes": log_path.stat().st_size,
+        "completed_games": len(ranks),
+        "ranks": ranks,
+        "skip_hits": skip_hits,
+        "input_fail_hits": input_fail_hits,
+        "unconfirmed_hits": unconfirmed_hits,
+        "error_hits": err_hits,
+        "warn_or_timeout_hits": warn_hits,
+        "tail": tail,
+    }
+
+
+def _collect_snapshots(session_dirs: list[Path], *, limit: int = 10) -> list[dict[str, Any]]:
+    json_files: list[Path] = []
+    for d in session_dirs:
+        if d.is_dir():
+            json_files.extend(d.glob("*.json"))
+    json_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    out: list[dict[str, Any]] = []
+    for jf in json_files[:limit]:
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+            img = jf.parent / str(data.get("image_file", ""))
+            out.append({
+                "json_path": str(jf.relative_to(REPO_ROOT)),
+                "image_path": str(img.relative_to(REPO_ROOT)) if img.is_file() else None,
+                "stage": data.get("stage"),
+                "hp": data.get("hp"),
+                "gold": data.get("gold"),
+                "act_code": data.get("act_code"),
+                "idle_items_count": data.get("idle_items_count"),
+                "triggers": data.get("triggers", []),
+                "decision_summary": data.get("decision_summary", ""),
+            })
+        except Exception:
+            continue
+    return out
+
+
 def scan_live_diagnostics() -> dict[str, Any]:
-    """Scan debug_snapshots/, newest validation/*, and newest pc_tft_fly_v3_yolo.*.log."""
+    """Scan nested debug_snapshots/<session>/*.json, newest validation/*, and newest log."""
     diag: dict[str, Any] = {
-        "debug_snapshots": {"exists": False, "recent_items": []},
+        "debug_snapshots": {"exists": False, "recent_sessions": [], "recent_items": []},
         "latest_validation": None,
         "latest_log": None,
     }
 
     snap_dir = REPO_ROOT / "debug_snapshots"
     if snap_dir.is_dir():
-        items = sorted(snap_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)[:5]
-        recent: list[dict[str, Any]] = []
-        for it in items:
-            entry: dict[str, Any] = {"name": it.name, "is_dir": it.is_dir()}
-            if it.is_file() and it.suffix.lower() in (".json", ".txt", ".log"):
-                entry["excerpt"] = it.read_text(encoding="utf-8", errors="replace")[:400]
-            recent.append(entry)
-        diag["debug_snapshots"] = {"exists": True, "recent_items": recent}
+        dirs = sorted((p for p in snap_dir.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+        diag["debug_snapshots"] = {
+            "exists": True,
+            "recent_sessions": [d.name for d in dirs[:5]],
+            "recent_items": _collect_snapshots(dirs[:3], limit=8),
+        }
 
     val_dir = REPO_ROOT / "validation"
     if val_dir.is_dir():
@@ -204,24 +347,159 @@ def scan_live_diagnostics() -> dict[str, Any]:
 
     logs = sorted(REPO_ROOT.glob("pc_tft_fly_v3_yolo.*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
     if logs:
-        newest_log = logs[0]
-        text = newest_log.read_text(encoding="utf-8", errors="replace")
-        err_count = len(re.findall(r"ERROR|Exception|Traceback|失敗|錯誤", text))
-        warn_count = len(re.findall(r"WARN|WARNING|逾時|超時|timeout|未確認", text, re.IGNORECASE))
-        diag["latest_log"] = {
-            "file": newest_log.name,
-            "size_bytes": newest_log.stat().st_size,
-            "error_hits": err_count,
-            "warn_or_timeout_hits": warn_count,
-        }
+        summary = _summarize_log_file(logs[0])
+        summary.pop("tail", None)
+        diag["latest_log"] = summary
     return diag
 
 
-def select_bottleneck(baseline: dict[str, Any], diagnostics: dict[str, Any]) -> dict[str, Any]:
-    """Select the single biggest bottleneck and map it to 1-2 target files."""
+def run_live_ranked_session(*, games: int = 1, timeout_min: float = 50.0) -> dict[str, Any]:
+    """Launch Start-Ranked.cmd, monitor log until N games or timeout, cleanly stop & verify unlock."""
+    ensure_auto_exp_branch(require_clean=True)
+    if list_live_agent_pids():
+        raise RuntimeError("Refusing to start live ranked: another live agent process is already running.")
+
+    _set_phase("LIVE_RANKED")
+    start = time.monotonic()
+    deadline = start + max(1.0, float(timeout_min)) * 60.0
+    before_logs = {p.resolve() for p in REPO_ROOT.glob("pc_tft_fly_v3_yolo.*.log")}
+    snap_root = REPO_ROOT / "debug_snapshots"
+    before_snaps = {p.resolve() for p in snap_root.iterdir() if p.is_dir()} if snap_root.is_dir() else set()
+
+    log_path: Path | None = None
+    timed_out = False
+    launch_error = ""
+    launcher_proc: subprocess.Popen[str] | None = None
+
+    try:
+        launcher_proc = subprocess.Popen(
+            ["cmd.exe", "/c", str(START_RANKED_CMD)],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+        # Wait up to 45s for the newly created log file
+        wait_deadline = time.monotonic() + 45.0
+        while time.monotonic() < wait_deadline:
+            new_logs = sorted(
+                (p for p in REPO_ROOT.glob("pc_tft_fly_v3_yolo.*.log") if p.resolve() not in before_logs),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if new_logs:
+                log_path = new_logs[0]
+                break
+            if launcher_proc.poll() is not None and launcher_proc.returncode not in (0, None):
+                out, err = launcher_proc.communicate(timeout=5)
+                launch_error = ((err or "") + "\n" + (out or "")).strip()[:500]
+                break
+            time.sleep(1.0)
+
+        if log_path is None:
+            return {
+                "ok": False,
+                "reason": launch_error or "Start-Ranked.cmd did not produce a live agent log within 45s.",
+                "completed_games": 0,
+                "ranks": [],
+                "timed_out": False,
+                "elapsed_sec": round(time.monotonic() - start, 2),
+                "log_file": None,
+                "log_summary": None,
+                "snapshots": [],
+            }
+
+        print(f"[LIVE-RANKED] Monitoring {log_path.name} (target={games} game(s), timeout={timeout_min}m)...")
+        # Monitor until target completed games, timeout, or agent exit
+        while True:
+            summary = _summarize_log_file(log_path)
+            if summary["completed_games"] >= games:
+                print(f"[LIVE-RANKED] Completed {summary['completed_games']} game(s), ranks={summary['ranks']}.")
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                print(f"[LIVE-RANKED] Timeout reached ({timeout_min}m).")
+                break
+            if not list_live_agent_pids():
+                print("[LIVE-RANKED] Live agent exited before reaching target game count.")
+                break
+            time.sleep(5.0)
+    finally:
+        unlocked = ensure_no_live_agents(timeout_sec=15.0, include_ui=True, log_path=log_path)
+        _set_phase("IDLE")
+        print(f"[LIVE-RANKED] Clean shutdown complete (agents_stopped_and_unlocked={unlocked}).")
+
+    log_summary = _summarize_log_file(log_path) if log_path and log_path.is_file() else None
+    after_snaps = sorted(
+        (p for p in snap_root.iterdir() if p.is_dir() and p.resolve() not in before_snaps),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    ) if snap_root.is_dir() else []
+    snapshots = _collect_snapshots(after_snaps, limit=10)
+
+    return {
+        "ok": bool(log_summary and log_summary["completed_games"] >= games),
+        "completed_games": log_summary["completed_games"] if log_summary else 0,
+        "ranks": log_summary["ranks"] if log_summary else [],
+        "timed_out": timed_out,
+        "elapsed_sec": round(time.monotonic() - start, 2),
+        "log_file": log_path.name if log_path else None,
+        "log_summary": log_summary,
+        "snapshots": snapshots,
+    }
+
+
+def select_bottleneck(
+    baseline: dict[str, Any],
+    diagnostics: dict[str, Any],
+    live_report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Select the single biggest bottleneck from live evidence (if available) or offline metrics."""
+    if live_report and live_report.get("log_summary"):
+        ls = live_report["log_summary"]
+        snaps = live_report.get("snapshots") or []
+        trigger_counts: dict[str, int] = {}
+        for s in snaps:
+            for t in s.get("triggers", []):
+                trigger_counts[t] = trigger_counts.get(t, 0) + 1
+
+        if ls.get("skip_hits", 0) + ls.get("input_fail_hits", 0) + ls.get("unconfirmed_hits", 0) >= 3:
+            return {
+                "metric": "live_action_execution_reliability",
+                "severity": round(float(ls["skip_hits"] + ls["input_fail_hits"] + ls["unconfirmed_hits"]), 2),
+                "value": {
+                    "skip": ls.get("skip_hits", 0),
+                    "input_fail": ls.get("input_fail_hits", 0),
+                    "unconfirmed": ls.get("unconfirmed_hits", 0),
+                },
+                "target_files": ["pc_tft_fly_v3_yolo.py", "tft_board.py"],
+                "goal": "Fix the root cause of skipped/unconfirmed/incomplete live actions observed in the log and blackbox snapshots.",
+                "source": "live_ranked",
+            }
+        if trigger_counts.get("ocr_anomaly", 0) > 0:
+            return {
+                "metric": "live_ocr_anomaly",
+                "severity": float(trigger_counts["ocr_anomaly"]),
+                "value": trigger_counts["ocr_anomaly"],
+                "target_files": ["pc_tft_fly_v3_yolo.py"],
+                "goal": "Fix missing or out-of-range OCR gold/hp readings captured in debug_snapshots.",
+                "source": "live_ranked",
+            }
+        if trigger_counts.get("idle_items_over_2_rounds", 0) > 0:
+            return {
+                "metric": "live_idle_items_over_2_rounds",
+                "severity": float(trigger_counts["idle_items_over_2_rounds"]),
+                "value": trigger_counts["idle_items_over_2_rounds"],
+                "target_files": ["pc_tft_fly_v3_yolo.py", "tft_think_engine.py"],
+                "goal": "Ensure unequipped items are assigned promptly instead of idling across >2 stages.",
+                "source": "live_ranked",
+            }
+
     summary = baseline["summary"]
     free = baseline["tracks"]["free_mode"]
-
     candidates = [
         (
             "invalid_action_ratio",
@@ -260,6 +538,7 @@ def select_bottleneck(baseline: dict[str, Any], diagnostics: dict[str, Any]) -> 
         "value": value,
         "target_files": files,
         "goal": goal,
+        "source": "offline",
         "has_live_warnings": bool(
             (diagnostics.get("latest_log") or {}).get("warn_or_timeout_hits", 0) > 0
             or diagnostics.get("latest_validation")
@@ -267,11 +546,26 @@ def select_bottleneck(baseline: dict[str, Any], diagnostics: dict[str, Any]) -> 
     }
 
 
+def _format_live_evidence(live_report: dict[str, Any] | None) -> str:
+    if not live_report:
+        return ""
+    compact = {
+        "log_file": live_report.get("log_file"),
+        "completed_games": live_report.get("completed_games"),
+        "ranks": live_report.get("ranks"),
+        "timed_out": live_report.get("timed_out"),
+        "log_summary": live_report.get("log_summary"),
+        "snapshots": (live_report.get("snapshots") or [])[:6],
+    }
+    return "\nFresh live ranked evidence:\n" + json.dumps(compact, ensure_ascii=False, indent=2)[:2000] + "\n"
+
+
 def build_primary_prompt(
     round_idx: int,
     baseline: dict[str, Any],
     bottleneck: dict[str, Any],
     diagnostics: dict[str, Any],
+    live_report: dict[str, Any] | None = None,
 ) -> str:
     free = baseline["tracks"]["free_mode"]
     five = baseline["tracks"]["five_routes"]
@@ -280,21 +574,22 @@ def build_primary_prompt(
     return (
         f"[AUTO-EXP Round {round_idx} - PRIMARY]\n"
         f"Repository: {REPO_ROOT} (branch: auto-exp)\n\n"
-        "Current baseline metrics:\n"
+        "Current offline baseline metrics:\n"
         f"- free_mode avg_rank={free['avg_rank']}, gold_waste={free['gold_waste_rate']}, "
         f"idle_item={free['idle_item_rate']}, invalid_action={free['invalid_action_ratio']}\n"
         f"- five_routes avg_rank={five['avg_rank']}, gold_waste={five['gold_waste_rate']}, "
         f"idle_item={five['idle_item_rate']}, invalid_action={five['invalid_action_ratio']}\n"
         f"- composite_score={summ['composite_score']}\n\n"
-        f"Single biggest bottleneck: {bottleneck['metric']} (value={bottleneck['value']})\n"
+        f"Single biggest bottleneck ({bottleneck.get('source', 'offline')}): {bottleneck['metric']} (value={bottleneck['value']})\n"
         f"Goal: {bottleneck['goal']}\n"
-        f"Preferred target files: {target_str}\n\n"
-        f"Live diagnostics summary:\n{json.dumps(diagnostics, ensure_ascii=False, indent=2)[:1200]}\n\n"
+        f"Preferred target files: {target_str}\n"
+        f"{_format_live_evidence(live_report)}"
+        f"\nLive diagnostics summary:\n{json.dumps(diagnostics, ensure_ascii=False, indent=2)[:1200]}\n\n"
         "Strict rules:\n"
         "1. Make ONE focused, generalizable improvement targeting ONLY the bottleneck above.\n"
         "2. ANTI-CHEAT: Do NOT hardcode champion names, fixed comp lists, or fixed-stage buy/roll logic.\n"
         "3. Do NOT modify scripts/eval_gate.py, scripts/auto_orchestrator.py, or git branch/history.\n"
-        "4. Do NOT commit or push; the orchestrator handles evaluation, commit, push, and rollback.\n"
+        "4. Do NOT start live games or commit/push; the orchestrator handles evaluation, commit, push, and rollback.\n"
     )
 
 
@@ -303,6 +598,7 @@ def build_codex_prompt(
     baseline: dict[str, Any],
     bottleneck: dict[str, Any],
     failure_reasons: list[str],
+    live_report: dict[str, Any] | None = None,
 ) -> str:
     locked_files = bottleneck["target_files"][:2]
     file_list = "\n".join(f"- {f}" for f in locked_files)
@@ -317,8 +613,9 @@ def build_codex_prompt(
         f"{file_list}\n\n"
         f"Bottleneck: {bottleneck['metric']} (value={bottleneck['value']})\n"
         f"Goal: {bottleneck['goal']}\n"
-        f"Baseline: free_mode avg_rank={free['avg_rank']}, composite_score={summ['composite_score']}\n\n"
-        "Prior 2 consecutive failure reasons:\n"
+        f"Baseline: free_mode avg_rank={free['avg_rank']}, composite_score={summ['composite_score']}\n"
+        f"{_format_live_evidence(live_report)[:800]}"
+        "\nPrior 2 consecutive failure reasons:\n"
         f"{reasons_text}\n\n"
         "Anti-cheat rules:\n"
         "- No hardcoded champion names, fixed comp lists, or fixed-stage buy/roll logic.\n"
@@ -366,11 +663,13 @@ def _untracked_snapshot() -> set[str]:
 
 
 def rollback_changes(pre_untracked: set[str]) -> None:
-    """Revert tracked changes and remove newly created untracked files (preserving reports/auto_exp/)."""
+    """Revert tracked changes and remove newly created untracked files (preserving reports/auto_exp/ & debug_snapshots/)."""
+    if list_live_agent_pids():
+        raise RuntimeError("Mutual-exclusion violation: refusing to rollback while live ranked agent is running!")
     _run_git(["checkout", "--", "."])
     current = _untracked_snapshot()
     for rel in sorted(current - pre_untracked):
-        if rel.startswith("reports/auto_exp/") or rel.startswith("reports\\auto_exp\\"):
+        if rel.startswith(("reports/auto_exp/", "reports\\auto_exp\\", "debug_snapshots/", "debug_snapshots\\")):
             continue
         p = REPO_ROOT / rel
         if p.is_file() or p.is_symlink():
@@ -386,6 +685,7 @@ def prepend_handoff(
     bottleneck: dict[str, Any],
     base: dict[str, Any],
     cand: dict[str, Any],
+    live_report: dict[str, Any] | None = None,
     handoff_path: Path = HANDOFF_FILE,
 ) -> list[str]:
     """Prepend a concise 3-line summary at the very top of HANDOFF.md."""
@@ -395,10 +695,13 @@ def prepend_handoff(
     c_five = cand["tracks"]["five_routes"]
     b_s = base["summary"]
     c_s = cand["summary"]
+    live_tag = ""
+    if live_report and live_report.get("ranks"):
+        live_tag = f" | live_ranks={live_report['ranks']}"
 
     lines = [
         f"### [{_now_str()}] auto-exp Round {round_idx} ({agent_label}) — PASS",
-        f"- 瓶頸：{bottleneck['metric']} | 目標檔：{', '.join(bottleneck['target_files'])}",
+        f"- 瓶頸：{bottleneck['metric']} ({bottleneck.get('source', 'offline')}) | 目標檔：{', '.join(bottleneck['target_files'])}{live_tag}",
         (
             f"- 指標：free {b_free['avg_rank']:.2f}→{c_free['avg_rank']:.2f} | "
             f"five {b_five['avg_rank']:.2f}→{c_five['avg_rank']:.2f} | "
@@ -462,6 +765,8 @@ def _invoke_agentapi(agentapi_path: str, prompt: str, round_idx: int, timeout_se
 
 
 def invoke_primary(clis: dict[str, Any], prompt: str, round_idx: int, prompt_file: Path) -> tuple[bool, str, str]:
+    if list_live_agent_pids():
+        raise RuntimeError("Mutual-exclusion violation: cannot invoke code-editing agent while live ranked agent is running!")
     kind = clis.get("primary_kind")
     path = clis.get("primary_path")
     prompt_file.parent.mkdir(parents=True, exist_ok=True)
@@ -505,6 +810,8 @@ def invoke_primary(clis: dict[str, Any], prompt: str, round_idx: int, prompt_fil
 
 
 def invoke_codex(codex_exe: str, prompt: str, round_idx: int) -> tuple[bool, str]:
+    if list_live_agent_pids():
+        raise RuntimeError("Mutual-exclusion violation: cannot invoke Codex while live ranked agent is running!")
     out_file = REPORTS_DIR / f"codex_round_{round_idx}_last.txt"
     out_file.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -534,13 +841,80 @@ def invoke_codex(codex_exe: str, prompt: str, round_idx: int) -> tuple[bool, str
 
 
 def run_dry_run(args: argparse.Namespace, clis: dict[str, Any]) -> int:
-    """Verify branch guard, CLI probes, eval_gate.py, rollback, and HANDOFF.md 3-line prepend."""
-    print(f"[DRY-RUN] Started at {_now_str()} on branch 'auto-exp'")
+    """Verify branch guard, CLI probes, live-ranked hook, blackbox snapshot read, eval_gate, rollback, HANDOFF."""
+    print(f"[DRY-RUN] Started at {_now_str()} on branch 'auto-exp' (live_ranked={args.live_ranked})")
+    live_pids = list_live_agent_pids()
+    if live_pids:
+        print(f"[DRY-RUN] ERROR: residual live agent PIDs detected: {live_pids}")
+        return 1
+    print("[DRY-RUN] Residual live agent check: clean (0 PIDs).")
+
     print("[DRY-RUN] CLI detection:", json.dumps(clis, ensure_ascii=False))
     probes = probe_clis(clis)
     print("[DRY-RUN] CLI probes:", json.dumps(probes, ensure_ascii=False, indent=2))
 
-    # 1. Real eval_gate.py run
+    # Optional live-ranked launcher & blackbox probe
+    fake_live_report: dict[str, Any] | None = None
+    if args.live_ranked:
+        print("[DRY-RUN] Probing Start-Ranked.ps1 -CheckOnly...")
+        chk = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(START_RANKED_PS1), "-CheckOnly"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        print(f"[DRY-RUN] Start-Ranked.ps1 -CheckOnly rc={chk.returncode}")
+        for ln in (chk.stdout or "").splitlines()[-6:]:
+            print("  " + ln)
+
+        print("[DRY-RUN] Verifying BlackboxRecorder snapshot write + nested scan...")
+        probe_dir = REPO_ROOT / "debug_snapshots" / "_dry_run_probe"
+        try:
+            sys.path.insert(0, str(REPO_ROOT))
+            import numpy as np
+            from live_blackbox import BlackboxRecorder
+
+            rec = BlackboxRecorder(REPO_ROOT / "debug_snapshots", session_id="_dry_run_probe", max_snapshots=20)
+            rec.observe(
+                frame=np.zeros((16, 16, 3), dtype=np.uint8),
+                stage="2-1",
+                hp=None,
+                gold=10,
+                shop_names=["probe"],
+                dets={"my_unit": [1]},
+                act_code="WAIT",
+                act_label="probe",
+                idle_items_count=1,
+            )
+            snaps = _collect_snapshots([probe_dir], limit=5)
+            assert len(snaps) == 1 and snaps[0]["image_path"], f"Snapshot readback failed: {snaps}"
+            fake_live_report = {
+                "ok": True,
+                "completed_games": 1,
+                "ranks": [4],
+                "timed_out": False,
+                "elapsed_sec": 0.1,
+                "log_file": "dry_run_probe.log",
+                "log_summary": {
+                    "completed_games": 1,
+                    "ranks": [4],
+                    "skip_hits": 0,
+                    "input_fail_hits": 0,
+                    "unconfirmed_hits": 0,
+                    "error_hits": 0,
+                    "warn_or_timeout_hits": 0,
+                },
+                "snapshots": snaps,
+            }
+            print("[DRY-RUN] Blackbox snapshot readback OK:", json.dumps(snaps[0], ensure_ascii=False))
+        finally:
+            if probe_dir.exists():
+                shutil.rmtree(probe_dir, ignore_errors=True)
+
+    # Real eval_gate.py run
     dry_games = args.games
     print(f"[DRY-RUN] Running real eval_gate.py (games={dry_games}, device={args.device})...")
     eval_out = REPORTS_DIR / "dry_run_eval.json"
@@ -557,25 +931,24 @@ def run_dry_run(args: argparse.Namespace, clis: dict[str, Any]) -> int:
         print("[DRY-RUN] ERROR: baseline eval_gate failed!", json.dumps(baseline, ensure_ascii=False, indent=2))
         return 1
 
-    # 2. Diagnostics & prompt generation
+    # Diagnostics & prompt generation
     diagnostics = scan_live_diagnostics()
-    bottleneck = select_bottleneck(baseline, diagnostics)
+    bottleneck = select_bottleneck(baseline, diagnostics, fake_live_report)
     print("[DRY-RUN] Diagnostics scanned; selected bottleneck:", json.dumps(bottleneck, ensure_ascii=False))
-    p_primary = build_primary_prompt(1, baseline, bottleneck, diagnostics)
-    p_codex = build_codex_prompt(1, baseline, bottleneck, ["dry-run reason 1", "dry-run reason 2"])
-    print("[DRY-RUN] Primary prompt preview:\n" + "\n".join(p_primary.splitlines()[:10]))
+    p_primary = build_primary_prompt(1, baseline, bottleneck, diagnostics, fake_live_report)
+    p_codex = build_codex_prompt(1, baseline, bottleneck, ["dry-run reason 1", "dry-run reason 2"], fake_live_report)
+    print("[DRY-RUN] Primary prompt preview:\n" + "\n".join(p_primary.splitlines()[:12]))
     print("[DRY-RUN] Codex fallback prompt preview (1-2 file lock):\n" + "\n".join(p_codex.splitlines()[:10]))
 
-    # 3. Rollback self-test
+    # Rollback self-test
     print("[DRY-RUN] Testing rollback (`git checkout -- .`)...")
     pre_untracked = _untracked_snapshot()
     marker = "\n# auto-exp dry-run rollback probe\n"
-    target_probe = EVAL_GATE_SCRIPT
-    original_probe = target_probe.read_text(encoding="utf-8")
-    target_probe.write_text(original_probe + marker, encoding="utf-8")
+    original_probe = EVAL_GATE_SCRIPT.read_text(encoding="utf-8")
+    EVAL_GATE_SCRIPT.write_text(original_probe + marker, encoding="utf-8")
     diff_before = _run_git(["diff", "--name-only"]).stdout.strip()
     if not diff_before:
-        target_probe.write_text(original_probe, encoding="utf-8")
+        EVAL_GATE_SCRIPT.write_text(original_probe, encoding="utf-8")
         print("[DRY-RUN] ERROR: git diff did not detect rollback probe edit!")
         return 1
     rollback_changes(pre_untracked)
@@ -585,13 +958,13 @@ def run_dry_run(args: argparse.Namespace, clis: dict[str, Any]) -> int:
         return 1
     print(f"[DRY-RUN] Rollback verified clean (detected={diff_before}, after=<clean>).")
 
-    # 4. HANDOFF.md 3-line prepend test (restored immediately)
+    # HANDOFF.md 3-line prepend test (restored immediately)
     print("[DRY-RUN] Testing HANDOFF.md 3-line prepend...")
     orig_handoff = HANDOFF_FILE.read_text(encoding="utf-8") if HANDOFF_FILE.is_file() else None
     try:
         fake_cand = json.loads(json.dumps(baseline))
         fake_cand["summary"]["composite_score"] = round(baseline["summary"]["composite_score"] + 0.1234, 4)
-        written = prepend_handoff(1, "dry-run", bottleneck, baseline, fake_cand, HANDOFF_FILE)
+        written = prepend_handoff(1, "dry-run", bottleneck, baseline, fake_cand, fake_live_report, HANDOFF_FILE)
         read_back = HANDOFF_FILE.read_text(encoding="utf-8").splitlines()[:3]
         assert len(written) == 3 and read_back == written, "HANDOFF prepend mismatch"
         print("[DRY-RUN] HANDOFF.md top 3 lines verified:\n  " + "\n  ".join(read_back))
@@ -615,6 +988,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-codex-calls", type=int, default=2, help="Max codex exec fallback calls (default: 2)")
     parser.add_argument("--games", type=int, default=None, help="Games per track for eval_gate (default: 4, or 2 in --dry-run)")
     parser.add_argument("--device", default="auto", help="Device for eval_gate: auto, cuda, or cpu")
+    parser.add_argument("--live-ranked", action="store_true", help="Enable 4-stage offline + live ranked serial loop")
+    parser.add_argument("--live-games", type=int, default=1, help="Completed ranked games per round (default: 1)")
+    parser.add_argument("--live-timeout-min", type=float, default=50.0, help="Timeout minutes per live ranked session (default: 50)")
     parser.add_argument(
         "--primary-cli",
         default="auto",
@@ -623,7 +999,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--primary-cli-cmd", default=None, help="Custom CLI template (optional {prompt_file})")
     parser.add_argument("--skip-push", action="store_true", help="Commit accepted rounds locally without git push")
-    parser.add_argument("--dry-run", action="store_true", help="Verify CLI, eval_gate, rollback, and HANDOFF without editing")
+    parser.add_argument("--dry-run", action="store_true", help="Verify CLI, hooks, eval_gate, rollback, and HANDOFF without editing")
     args = parser.parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -641,7 +1017,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         return run_dry_run(args, clis)
 
-    print(f"[AUTO-EXP] Starting loop: max_rounds={args.max_rounds}, sleep={args.sleep_sec}s, max_codex={args.max_codex_calls}")
+    print(
+        f"[AUTO-EXP] Starting loop: live_ranked={args.live_ranked}, max_rounds={args.max_rounds}, "
+        f"live_games={args.live_games}, live_timeout_min={args.live_timeout_min}, "
+        f"sleep={args.sleep_sec}s, max_codex={args.max_codex_calls}"
+    )
     print("[AUTO-EXP] Detected CLIs:", json.dumps(clis, ensure_ascii=False))
 
     baseline: dict[str, Any] | None = None
@@ -652,10 +1032,15 @@ def main(argv: list[str] | None = None) -> int:
     for r in range(1, args.max_rounds + 1):
         print(f"\n=== [AUTO-EXP] Round {r}/{args.max_rounds} ({_now_str()}) ===")
         ensure_auto_exp_branch(require_clean=True)
+        if list_live_agent_pids():
+            print("[AUTO-EXP] Stopping lingering live agent before starting round...")
+            ensure_no_live_agents(timeout_sec=15.0, include_ui=True)
         pre_untracked = _untracked_snapshot()
 
+        # Stage 1: Offline baseline
+        _set_phase("OFFLINE_BASELINE")
         if baseline is None:
-            print("[AUTO-EXP] Running baseline eval_gate.py...")
+            print("[AUTO-EXP] Stage 1: Running baseline eval_gate.py...")
             baseline = run_eval_gate(
                 games=args.games,
                 device=args.device,
@@ -666,18 +1051,42 @@ def main(argv: list[str] | None = None) -> int:
                 print("[AUTO-EXP] Baseline eval_gate FAILED. Aborting loop.")
                 return 1
 
+        # Stage 2: Optional live ranked sampling
+        live_report: dict[str, Any] | None = None
+        if args.live_ranked:
+            print(f"[AUTO-EXP] Stage 2: Running live ranked session (games={args.live_games}, timeout={args.live_timeout_min}m)...")
+            live_report = run_live_ranked_session(games=args.live_games, timeout_min=args.live_timeout_min)
+            (REPORTS_DIR / f"round_{r}_live.json").write_text(
+                json.dumps(live_report, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            print(
+                f"[AUTO-EXP] Stage 2 done: ok={live_report['ok']} "
+                f"games={live_report['completed_games']} ranks={live_report['ranks']} "
+                f"snapshots={len(live_report['snapshots'])}"
+            )
+            if live_report.get("log_file") is None and not live_report.get("ok"):
+                reason = f"live ranked failed to launch: {live_report.get('reason')}"
+                _append_history({"time": _now_str(), "round": r, "agent": "live_ranked", "status": "live_launch_failed", "reason": reason})
+                print(f"[AUTO-EXP] {reason}")
+                if r < args.max_rounds and args.sleep_sec > 0:
+                    time.sleep(args.sleep_sec)
+                continue
+
+        # Stage 3: Evidence-driven single targeted fix (strictly after live agents are stopped)
+        _set_phase("EDITING")
         diagnostics = scan_live_diagnostics()
-        bottleneck = select_bottleneck(baseline, diagnostics)
-        print(f"[AUTO-EXP] Bottleneck: {bottleneck['metric']}={bottleneck['value']} -> {bottleneck['target_files']}")
+        bottleneck = select_bottleneck(baseline, diagnostics, live_report)
+        print(f"[AUTO-EXP] Stage 3: Bottleneck ({bottleneck.get('source', 'offline')}): {bottleneck['metric']}={bottleneck['value']} -> {bottleneck['target_files']}")
 
         use_codex = consecutive_failures >= 2 and codex_calls_used < args.max_codex_calls and bool(clis.get("codex"))
         if use_codex:
             codex_calls_used += 1
             agent_label = f"codex#{codex_calls_used}"
-            prompt = build_codex_prompt(r, baseline, bottleneck, failure_reasons)
+            prompt = build_codex_prompt(r, baseline, bottleneck, failure_reasons, live_report)
             ok_call, call_msg = invoke_codex(clis["codex"], prompt, r)
         else:
-            prompt = build_primary_prompt(r, baseline, bottleneck, diagnostics)
+            prompt = build_primary_prompt(r, baseline, bottleneck, diagnostics, live_report)
             prompt_file = REPORTS_DIR / f"round_{r}_prompt.txt"
             ok_call, agent_label, call_msg = invoke_primary(clis, prompt, r, prompt_file)
 
@@ -697,6 +1106,8 @@ def main(argv: list[str] | None = None) -> int:
                 consecutive_failures += 1
                 _append_history({"time": _now_str(), "round": r, "agent": agent_label, "status": "noop", "reason": reason})
             else:
+                # Stage 4: Offline verify & commit/rollback
+                _set_phase("OFFLINE_VERIFY")
                 cand = run_eval_gate(
                     games=args.games,
                     device=args.device,
@@ -705,10 +1116,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 free_ok = cand["tracks"]["free_mode"]["avg_rank"] <= baseline["tracks"]["free_mode"]["avg_rank"]
                 score_ok = cand["summary"]["composite_score"] > baseline["summary"]["composite_score"]
-                accepted = bool(cand["passed"]) and free_ok and score_ok
+                accepted = bool(cand["passed"]) and free_ok and (True if args.live_ranked else score_ok)
 
                 if accepted:
-                    prepend_handoff(r, agent_label, bottleneck, baseline, cand)
+                    prepend_handoff(r, agent_label, bottleneck, baseline, cand, live_report)
                     _run_git(["add", "-u"])
                     _run_git(["add", "HANDOFF.md"])
                     _run_git(["commit", "-m", f"auto-exp(r{r}): improve {bottleneck['metric']} via {agent_label}"], check=True)
@@ -722,12 +1133,14 @@ def main(argv: list[str] | None = None) -> int:
                         "agent": agent_label,
                         "status": "accepted",
                         "bottleneck": bottleneck["metric"],
+                        "live_ranks": (live_report or {}).get("ranks"),
                         "base_score": baseline["summary"]["composite_score"],
                         "cand_score": cand["summary"]["composite_score"],
                     })
                     print(
-                        f"[AUTO-EXP] ACCEPTED! score {baseline['summary']['composite_score']:.4f} -> "
-                        f"{cand['summary']['composite_score']:.4f}"
+                        f"[AUTO-EXP] ACCEPTED! free {baseline['tracks']['free_mode']['avg_rank']:.2f}->"
+                        f"{cand['tracks']['free_mode']['avg_rank']:.2f}, score "
+                        f"{baseline['summary']['composite_score']:.4f}->{cand['summary']['composite_score']:.4f}"
                     )
                     baseline = cand
                     consecutive_failures = 0
@@ -743,7 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
                             f"free_mode rank regressed ({baseline['tracks']['free_mode']['avg_rank']} -> "
                             f"{cand['tracks']['free_mode']['avg_rank']})"
                         )
-                    if not score_ok:
+                    if not args.live_ranked and not score_ok:
                         reasons.append(
                             f"composite_score did not improve ({baseline['summary']['composite_score']} -> "
                             f"{cand['summary']['composite_score']})"
@@ -755,6 +1168,7 @@ def main(argv: list[str] | None = None) -> int:
                     _append_history({"time": _now_str(), "round": r, "agent": agent_label, "status": "rejected", "reason": reason})
                     print(f"[AUTO-EXP] REJECTED & ROLLED BACK: {reason}")
 
+        _set_phase("IDLE")
         if r < args.max_rounds and args.sleep_sec > 0:
             print(f"[AUTO-EXP] Sleeping {args.sleep_sec}s before next round...")
             time.sleep(args.sleep_sec)

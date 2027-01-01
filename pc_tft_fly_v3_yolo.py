@@ -35,6 +35,10 @@ from tft_auto_queue import NormalSession, read_end_dialog, recover_post_match, r
 from tft_strategy import reserve as bank_reserve, MAX_LEVEL_KEYS_PER_BURST
 from tft_fly_learning import NormalSessionLearner, resting_pn
 from tft_flylock_ui import ReadoutMonitor, measured_activity
+try:
+    from live_blackbox import BlackboxRecorder
+except Exception:
+    BlackboxRecorder = None
 
 # =========================
 # 0. DPI 感知與 Windows 原生虛擬輸入（適用 2K 全螢幕）
@@ -5322,6 +5326,7 @@ def main():
         return pop.active_fly.activity(resting_pn(last_pn, hp, gold, controlling=ctrl))
 
     last_neural = [0.] * 24
+    blackbox = BlackboxRecorder(BASE_DIR / "debug_snapshots") if BlackboxRecorder is not None else None
 
     def emit_flylock(action_code, action_label, neural_24, hp_val, gold_val, *, controlling=False, lobby_buttons=None):
         nonlocal last_neural
@@ -5669,6 +5674,8 @@ def main():
                                 settled_fit = learner.report(end_rank)
                                 if settled_fit is not None:
                                     session.after_result = True
+                                    if blackbox is not None:
+                                        blackbox.reset_match()
                                     if live_bridge is not None:
                                         ppo_loss = live_bridge.on_match_end(end_rank)
                                         if board_plan.equipment_learner is not None:
@@ -8333,10 +8340,14 @@ def main():
                                           lambda: client_bounds(hwnd)==region and not interrupted.is_set() and not stopped.is_set())
                     if not sent:
                         print(f"[輸入] {stage} {act_code} 未完成，等待重新辨識")
+                        if blackbox is not None:
+                            blackbox.note_action_outcome(ok=False, reason=f"{act_code}_not_sent")
                         time.sleep(.6)
                         continue
                     if playing:
                         used.append(act_code)
+                        if blackbox is not None:
+                            blackbox.note_action_outcome(ok=True)
                         if learner:
                             learner.commit(act_id)
                         print(f"[單場] {stage} 執行={act_code} HP={hp} 金幣={gold} 商店={shop_names} 本回合={used}")
@@ -8393,6 +8404,8 @@ def main():
                     continue
                 elif playing:
                     print(f"[略過] {stage} {act_code} 未通過送出檢查 (stable={stable}, dt={time.monotonic()-last_hud:.1f}s, fg={tft_window_foreground(mon)})")
+                    if blackbox is not None:
+                        blackbox.note_action_outcome(ok=False, reason=f"{act_code}_skipped")
             if stage:
                 print(f"[對局] {stage} HP={hp} 金幣={gold} 商店={shop_names} 建議={act_code}")
 
@@ -8436,6 +8449,26 @@ def main():
                 + (f" | 時間={time.strftime('%H:%M:%S')} 單輪={time.time()-t0:.2f}s" if session else ""),
                 flush=bool(session),
             )
+            if blackbox is not None and stage and (playing or acting):
+                idle_items_cnt = 0
+                try:
+                    if board_plan is not None and frame is not None:
+                        idle_items_cnt = len(list(board_plan.items(frame)))
+                except Exception:
+                    idle_items_cnt = 0
+                blackbox.observe(
+                    frame=frame,
+                    stage=stage,
+                    hp=hp,
+                    gold=gold,
+                    shop_names=list(shop_names or ()),
+                    dets=dets,
+                    act_code=act_code,
+                    act_label=act_label,
+                    decision_summary=(live_decision.summary if live_decision is not None else ""),
+                    idle_items_count=idle_items_cnt,
+                    used=used,
+                )
 
             step_count += 1
             if step_count % 30 == 0 and dirty and acting:
