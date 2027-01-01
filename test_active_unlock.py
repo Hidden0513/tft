@@ -3,7 +3,8 @@ import unittest
 from tft_evaluator import GameState, UnitState as U
 from tft_five_routes import FiveCoach
 from tft_ppo_env import Shared
-from tft_unlock_hud import progress, LiveObjectives, locked_portraits, champion_panel
+from tft_unlock_hud import (progress, LiveObjectives, locked_portraits, champion_panel,
+                            read_portrait, confirm_portraits)
 from unittest.mock import Mock, patch
 import numpy as np
 from tft_unlocks import UnlockTracker
@@ -16,6 +17,59 @@ class ActiveUnlocks(unittest.TestCase):
 
     def setUp(self):
         self.t = UnlockTracker(self.cat)
+
+    def panel(self, label, lines, title_score=.99):
+        rows = [(s,None,.99 if i else title_score) for i,s in enumerate(lines)]
+        with patch("tft_unlock_hud.read_ocr",return_value=rows):
+            return read_portrait(None,None,label,diagnostic=True)
+
+    def test_overnight_weak_title_needs_exact_objective_and_agreement(self):
+        # 032601 lines 746 and 3709. The 014937 2-3 portrait pair reads 凱爾 at .75.
+        kayle = ["凱爾","魔攻射手","殺五社","迅捷先鋒","門中：","需達等級：7",
+                 "4名不同的殺五社或迅捷先鋒英雄。","2/4"]
+        vayne = ["物攻射手","搖滾樂","炫技射手","門中：","需達等級：7",
+                 "5個不重複星等的搖滾樂或炫技射","手。","1/5"]
+        for label, lines, score, expected in [("迅捷先鋒",kayle,.75,{"Kayle":2}),
+                                                ("搖滾",vayne,.99,{"Vayne":1})]:
+            a = self.panel(label,lines,score)
+            self.assertEqual(confirm_portraits(self.t,7,"3-2",a,a),(expected,"not_met"))
+            for bad in (lines[:-1],lines[:4]+lines[-1:],["其他棋子",*lines],lines[:-1]+["6/1"]):
+                self.assertFalse(self.panel(label,bad,score)[0])
+            b = self.panel(label,[*lines[:-1],"0/"+lines[-1][-1]],score)
+            self.assertEqual(confirm_portraits(self.t,7,"3-3",a,b),({},"frame_disagree"))
+            self.assertEqual(self.t.hud_field[next(iter(expected))][0],"3-2")
+        self.assertFalse(self.t.opened)
+
+    def test_overnight_alternative_portraits_and_panel_only_conditions(self):
+        for label, lines, expected in [
+                ("主唱",["柯布柯","裝備1件道具的2星希格斯","0/1"],{"Kobuko_condition":0}),
+                ("編舞者",["銳空","男團","在等級8以上時連贏4場門","0/4",
+                         "在等級8以上時連輸3場門","0/3"],{"Rakan_wins":0,"Rakan_losses":0}),
+                ("不世之才",["亞虛妮","心鋼之聲","4名不同的心鋼之聲或不世之才英","雄。","1/4"],{"Alune":1}),
+                ("不世之才",["珍娜","部署剎雅時獲得25利息。","0/25"],{"xayah_interest":0}),
+                ("TrueDamage",["宿","TrueDamage","殺戮者","6位不重複星等的×TrueDamage或",
+                                 "殺戮者英雄。","1/6"],{"Yasuo":1}),
+                ("迅捷先鋒",["艾希","0/2"],{"Ashe":0}),
+                ("古典樂",["煞蜜拉","0/2"],{"Samira":0}),
+                ("殺五社",["魔門凱薩","殺五社","9個不重複星等的殺五社單位。","2/9"],{"Mordekaiser":2}),
+                ("K/DA",["阿卡莉","1/12"],{"AkaliKDA":1}),
+                ("殺五社",["索娜","0/20"],{"pvp_inspirations":0})]:
+            a = self.panel(label,lines)
+            self.assertEqual(confirm_portraits(self.t,7,"3-2",a,a),(expected,"not_met"))
+        self.assertNotIn("Kobuko",self.t.hud_field)
+        self.assertNotIn("Rakan",self.t.hud_field)
+        self.assertFalse(self.t.opened)
+
+    def test_distinguish_missing_fraction_wrong_panel_and_unsupported(self):
+        for label, lines, why in [
+                ("殺五社",["索娜","舞。"],"ocr_missing_or_invalid"),
+                ("殺五社",["魔門凱薩","殺五社","9個不重複星等的殺五社單位。","6/1"],"ocr_missing_or_invalid"),
+                ("迅捷先鋒",["珍娜","0/25"],"region_or_trait_mismatch"),
+                ("TrueDamage",["亞菲利歐","2星亞虛妮或凝。","0/1"],"unsupported")]:
+            a = self.panel(label,lines)
+            self.assertEqual(confirm_portraits(self.t,7,"3-2",a,a),({},why))
+        self.assertFalse(self.t.hud_field)
+        self.assertFalse(self.t.hud_totals)
 
     def test_qualified_counter_evidence(self):
         for label,text,key,value in [

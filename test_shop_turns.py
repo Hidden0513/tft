@@ -8,6 +8,68 @@ import pc_tft_fly_v3_yolo as game
 
 
 class OrbSpaceTests(unittest.TestCase):
+    def test_only_target_disappeared_among_other_orbs(self):
+        ball, other = (.4,.5,.91), (.6,.5,.87)
+        scans = ([ball,other], [other,ball], [(.601,.5,.85)], [other])
+        self.assertTrue(game.isolated_orb_change(ball,scans,.62))
+        for after in ([],[ball],[other,other],[(.6,.5,.4)],[(.65,.5,.89)]):
+            self.assertFalse(game.isolated_orb_change(ball,(*scans[:2],after,[other]),.62))
+
+    def test_orb_terminal_evidence_drives_gate_once(self):
+        from tft_live_bridge import LiveCommanderBridge
+        bridge = LiveCommanderBridge.__new__(LiveCommanderBridge)
+        bridge._recorded_event_ids = set()
+        bridge.orb_unconfirmed_episodes = 0
+        space = game.OrbSpace("2-7")
+        ball, route = (.4,.5,.9), ((700,529),(836,529))
+        space.located(ball)
+        space.routed(ball,route)
+        self.assertIsNone(space.finish_pickup(ball,1,True,bridge,"A"))
+        space.blocked = ball
+        self.assertIsNone(space.finish_pickup(ball,2,True,bridge,"A"))
+        space.blocked = None
+        self.assertEqual(space.finish_pickup(ball,2,True,bridge,"A"),"失敗")
+        self.assertIsNone(space.finish_pickup(ball,2,True,bridge,"A"))
+        space.disappeared(ball,same_stage=True,confirmed=True)
+        self.assertEqual(space.finish_pickup(ball,1,False,bridge,"B"),"未確認")
+        # 28 overnight disappearances after only the first crossing point.
+        space.located(ball)
+        space.routed(ball,route,1)
+        space.disappeared(ball,same_stage=True,confirmed=True)
+        space.reward(ball,"候補新增第2格")
+        self.assertEqual(space.finish_pickup(ball,1,False,bridge,"C"),"成功")
+        self.assertEqual(bridge.orb_unconfirmed_episodes,2)
+
+    def test_orb_delta_needs_stable_before_and_after_and_no_anvil(self):
+        from types import SimpleNamespace
+        from tft_board import BoardPlan
+        frames=[object() for _ in range(4)]
+        slots=[[(408,690)]]*2+[[(408,690),(529,690)]]*2
+        items=[[],[],[],[]]
+        plan=SimpleNamespace(components=lambda f: items[frames.index(f)],same_tile=BoardPlan.same_tile,
+                             collapsed=lambda b:False)
+        with patch("tft_board.preparation",return_value=True), \
+             patch("tft_board.roster",side_effect=lambda f: ([(500,400)],slots[frames.index(f)])), \
+             patch.object(game,"bench_anvil_slots",return_value=set()) as anvil:
+            self.assertEqual(game.orb_reward_delta(frames,plan),"候補新增第2格")
+            anvil.return_value={1}
+            self.assertIsNone(game.orb_reward_delta(frames,plan))
+            slots[3]=slots[0]
+            self.assertIsNone(game.orb_reward_delta(frames,plan))
+            slots[2]=slots[0]
+            items[2]=items[3]=[(7,(32,330))]
+            self.assertEqual(game.orb_reward_delta(frames,plan),"散件新增=巨人腰帶")
+            slots[2]=slots[3]=[(408,690),(529,690)]
+            anvil.return_value=set()
+            self.assertEqual(game.orb_reward_delta(frames,plan),"散件新增=巨人腰帶、候補新增第2格")
+            items[0]=items[1]=[(1,(32,330))]
+            self.assertIsNone(game.orb_reward_delta(frames,plan))
+            items[0]=items[1]=[]
+            slots[2]=slots[3]=slots[0]
+            items[3]=[]
+            self.assertIsNone(game.orb_reward_delta(frames,plan))
+            self.assertIsNone(game.orb_reward_delta([frames[0]]*4,plan))
+
     def test_bench_review_before_roll_is_bounded_and_resumes_fresh_shop(self):
         from types import SimpleNamespace
         turns = game.ShopTurns()

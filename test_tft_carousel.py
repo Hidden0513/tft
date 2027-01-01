@@ -306,6 +306,33 @@ class DraftEvidenceTests(unittest.TestCase):
             panel[307:336,291:466]=(27,53,19)
             self.assertIsNone(game.draft_title((old,panel,panel.copy()),plan,None))
 
+    def test_first_frame_bridges_occlusion_without_authorizing_blind_click(self):
+        panels = object()
+        self.ev.probe = 3,0,10.,.4,panels
+        with patch.object(game,"draft_marker",side_effect=[
+                (3,True,at(.12)),None,(3,True,at(.28)),None,
+                (3,True,at(.44)),(3,True,at(.504))]):
+            for start in (10.3,10.7):
+                self.ev.track_pair(None,start,None,start+.16,None)
+                self.assertTrue(self.ev.probe_gap)
+                self.ev.clicked(at(.344),start+.16,self.item,heading=.344)
+                self.assertIsNone(self.ev.proposed)
+            self.ev.track_pair(None,11.1,None,11.26,None)
+            self.ev.clicked(at(.504),11.26,self.item,heading=.504)
+            self.assertIs(self.ev.proposed,panels)
+            self.ev.arrive(at(.504),11.45,.504,[at(.504)])
+            self.assertIn("OCR",self.ev.receipt_source(None))
+            self.assertIn("雙幀",self.ev.receipt_source("汎"))
+            self.assertIn("合星",self.ev.receipt_source("汎",merged=True))
+
+    def test_conflicting_first_marker_rejects_even_matching_last_item(self):
+        self.ev.probe = 3,0,10.,.4,object()
+        with patch.object(game,"draft_marker",side_effect=[(3,False,at(.12)),(3,True,at(.184))]):
+            self.assertIsNone(self.ev.track_pair(None,10.3,None,10.46,None))
+            self.ev.clicked(at(.184),10.46,self.item,heading=.184)
+            self.assertIsNone(self.ev.proposed)
+            self.assertIn("衝突",self.ev.receipt_source(None))
+
     def test_brief_occlusion_cannot_transfer_name_to_unconfirmed_click(self):
         panels = object()
         self.ev.probe = 3,0,10.,.4,panels

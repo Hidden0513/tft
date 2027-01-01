@@ -88,6 +88,13 @@ def scene(*bodies, color=(0, 220, 0)):
 
 
 class OrbRouteTests(unittest.TestCase):
+    def test_first_click_avoids_bench_at_recorded_669_row(self):
+        img = scene()
+        ball = orb(1112,669)
+        self.assertEqual(game.orb_route(img,img,ball,False,crossing), ((1112,659),))
+        with patch.object(game, "orb_point_blocked", side_effect=lambda f,p:p[1]==659):
+            self.assertEqual(game.orb_route(img,img,ball,False,crossing), ((1112,669),))
+
     def test_white_at_bench_after_sale_uses_ground_above_then_reverse(self):
         img = scene()
         target = orb(760,671)

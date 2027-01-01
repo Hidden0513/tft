@@ -776,7 +776,7 @@ def carousel_pair(capture, predict, safe, heading, *, locate=None, track=None):
     candidates = rotating_candidates(before, now, dt)
     tracked = None
     if track and time.monotonic() - stamps[1] < .55 and safe():
-        tracked = track(raw, stamps[1])
+        tracked = track(first_raw, stamps[0], raw, stamps[1])
         if tracked is not None:
             heading = tracked
     elapsed = time.monotonic() - start
@@ -988,6 +988,11 @@ def orb_route(frame, fresh, ball, retry, crossing, *, deferred=None, alternative
     if not retry and not any(orb_point_blocked(img, center) for img in (frame, fresh)):
         if deferred is not None:
             deferred.pop(center, None)
+        # Avoid sending the first click into the bench hitbox as well.
+        upper = (x, y-10)
+        if (648 <= y <= 684 and 480 < x < 1440
+                and not any(orb_point_blocked(img, upper) for img in (frame, fresh))):
+            return (upper,)
         return (center,)
     if not (480 < x < 1440 and 132 <= y <= 708):
         return ()
@@ -1329,8 +1334,11 @@ def draft_probe(evidence, marker, stamp, omega, refs, capture, click, safe, hue,
             # Back-project to the timestamp of the click that selected this marker.
             speed = draft_speed(angle(old), angle(pos), start-stamp, omega)
             evidence.probe = kind, angle(pos)-speed*(start-stamp), stamp, speed, (old_panel, *panels)
+            evidence.probe_gap = False
+            evidence.panel_state = "已保留面板未證實接觸"
             print(f"[選秀詳情] 保留眼睛位置={(x,y)} 組件={kind} 兩幀裝備相符，待回場比對棋名")
         else:
+            evidence.panel_state = "面板裝備覆核失敗"
             print(f"[選秀詳情] 眼睛位置={(x,y)} 組件={kind} 面板裝備無法核對，捨棄棋名")
         if safe() and carousel_visible(capture()) and safe():
             click(round(w*.5), round(h*.12), safe)
@@ -1404,11 +1412,34 @@ class DraftEvidence:
         self.probe = None
         self.probes = 0
         self.probe_gap = False
+        self.panel_state = "無可驗證面板"
         self.icons = []
         self.return_attempts = 0
         self.proposed = None
         self.reached = None
         self.retry_heading = None
+
+    def track_pair(self, first, start, last, end, refs):
+        # A marker may repeatedly be obscured on the second image only.
+        # Refresh velocity on positive evidence, but only the last frame
+        # can release the click guard. Count missing markers once per pair.
+        if not self.hold and self.probe and .045 <= end-start <= .85:
+            _, observed, when, speed, _ = self.probe
+            if 0 < start-when <= 2.4:
+                marker = draft_marker(first, observed+speed*(start-when), refs, icons=self.icons)
+                if marker is not None:
+                    self.follow(marker, start, speed)
+                    self.probe_gap = False
+        return self.track_probe(last, end, refs)
+
+    def receipt_source(self, target, *, merged=False):
+        if merged:
+            return "疑似自動合星"
+        if not self.reached:
+            return self.panel_state
+        if not target:
+            return "接觸面板棋名OCR未確認"
+        return "同一目標面板雙幀棋名與回場覆核"
 
     def track_probe(self, frame, stamp, refs):
         """Refresh the inspected target on the camera clock, even between clicks."""
@@ -1418,6 +1449,8 @@ class DraftEvidence:
         dt = stamp-when
         if not 0 < dt <= 2.4:
             self.probe = None
+            self.probe_gap = False
+            self.panel_state = "目標追蹤逾時"
             return
         marker = draft_marker(frame, observed+speed*dt, refs, icons=self.icons)
         # Keep a brief prediction for matching only, never click it blind.
@@ -1437,6 +1470,7 @@ class DraftEvidence:
         if (not marker or marker[:2] != (kind, True) or not 0 <= dt <= 2.4
                 or abs(delta(angle(marker[2]), observed+speed*dt)) >= .24):
             self.probe = None
+            self.panel_state = "目標追蹤遺失" if not marker else "目標裝備或角度衝突"
         else:
             current = angle(marker[2])
             measured = draft_speed(observed, current, dt, speed if dt < .15 else omega)
@@ -1493,6 +1527,7 @@ class DraftEvidence:
         # Contact was missed between samples. Never promote a follower to a
         # verified target, or inherit the name of a previously clicked unit.
         self.pending = self.reached = self.proposed = None
+        self.panel_state = "僅見跟隨未證實接觸"
         self.omega = 0.
         self.hold = stamp, angle(trailer), (None,False), 0, 0
 
@@ -1505,6 +1540,8 @@ class DraftEvidence:
         if self.hold is None and player is None and first_player is not None:
             self.arrive(first_player, stamp-dt, heading, [])
             self.reached = None
+            if self.hold:
+                self.panel_state = "僅前幀接觸"
 
     def after_contact(self, player, stamp, units, verify=None):
         """Do not chase another champion during pickup animation or occlusion."""
@@ -1824,6 +1861,51 @@ def carousel_receipt(before, first, second):
     return "未見單一穩定新增格"
 
 
+def isolated_orb_change(ball, scans, threshold):
+    """Other balls may remain, but none may appear, vanish or trade places."""
+    before, fresh, after, confirm = scans
+    near = OrbSpace.near
+    if not all(loot_target_present(ball, scan, near, threshold) for scan in (before, fresh)):
+        return False
+    others = [p for p in before if not near(ball, p)]
+    for scan in ([p for p in fresh if not near(ball, p)], after, confirm):
+        if (len(scan) != len(others) or any(near(ball,p) for p in scan)
+                or not all(loot_target_present(p, scan, near, threshold) for p in others)
+                or not all(loot_target_present(p, others, near, threshold) for p in scan)):
+            return False
+    return True
+
+
+def orb_reward_delta(frames, plan):
+    """Require two stable observations on each side of an isolated pickup."""
+    from collections import Counter
+    from tft_board import roster, preparation, COMPONENT_ITEMS
+    if len(frames) != 4 or len({id(f) for f in frames}) != 4:
+        return
+    readings = []
+    for img in frames:
+        if img is None or not preparation(img):
+            return
+        field, bench = roster(img)
+        slots = observed_bench_slots(bench)
+        if (not field or slots is None or plan.collapsed(bench)
+                or (readings and not _same_draft_field(readings[0][0], field, plan.same_tile))):
+            return
+        readings.append((field, slots, sorted(k for k,_ in plan.components(img))))
+    a,b,c,d = readings
+    if a[1:] != b[1:] or c[1:] != d[1:]:
+        return
+    prior, current = Counter(a[2]), Counter(c[2])
+    if prior-current or not a[1] <= c[1]:
+        return
+    gains = ["散件新增=" + COMPONENT_ITEMS[k] for k in (current-prior).elements()
+             if k in COMPONENT_ITEMS]
+    added = c[1]-a[1]
+    if added and not any(added & bench_anvil_slots(img, roster(img)[1]) for img in frames):
+        gains.extend(f"候補新增第{slot+1}格" for slot in sorted(added))
+    return "、".join(gains) or None
+
+
 class OrbSpace:
     """限當回合。記住受阻的球供比對，永遠從新幀選取落點。"""
     def __init__(self, stage):
@@ -1871,6 +1953,21 @@ class OrbSpace:
     def completed_route_near(self, ball):
         return any(row["route"] and math.hypot(ball[0]*1920-x, ball[1]*1057-y) <= 18
                    for (x,y), row in self.evidence.items())
+
+    def finish_pickup(self, ball, attempts, visible, bridge, episode_id, reason=None):
+        row = self.evidence_summary(ball)
+        if row.get("disappear") == 2:
+            outcome = "成功" if row["reward"] else "未確認"
+        elif attempts < 2 or (self.blocked is not None and self.near(self.blocked, ball)):
+            return  # retry or full-bench handoff, not an episode boundary
+        else:
+            outcome = "失敗" if visible and row.get("route") else "未確認"
+            reason = "重試耗盡原球仍在" if outcome == "失敗" else "缺少同回合完整路徑或原球證據"
+        if bridge is not None and not bridge.record_orb_episode(
+                outcome == "成功", episode_id=episode_id, flow_finished=True):
+            return
+        print(f"[晶球結算] {episode_id} 結果={outcome} 來源={reason or row.get('reward') or '僅消失'} 證據={row}")
+        return outcome
 
     def evidence_summary(self, ball):
         key = (round(ball[0]*1920), round(ball[1]*1057))
@@ -4902,7 +4999,7 @@ def main():
         from tft_board import canonical, correct_teams, BoardPlan, get_level, read_level_xp, roster, preparation, has_space, find_anvil, anvil_choice, bench_slot
         from tft_board import bench_anvils, anvil_highlight
         from tft_orbs import OrbDetector, crossing, crossing_scene, coins
-        from tft_unlock_hud import LiveObjectives, read_portrait
+        from tft_unlock_hud import LiveObjectives, read_portrait, confirm_portraits
         objectives = LiveObjectives()
         board_plan = BoardPlan(args.play_match)
         orbs = OrbDetector() if (BASE_DIR / "orb_model.npz").exists() else None
@@ -5292,7 +5389,7 @@ def main():
                                                             device=tracking_device, verbose=False),
                             carousel_safe, carousel_heading,
                             locate=(lambda image: own_tactician(image, draft_book.hue)) if session else None,
-                            track=(lambda image, stamp: draft_evidence.track_probe(image, stamp, board_plan.refs))
+                            track=(lambda a, start, b, end: draft_evidence.track_pair(a, start, b, end, board_plan.refs))
                             if session and draft_evidence.probe else None)
                         if pair is None:
                             print(f"[選秀] {stage} 畫面或控制已變，取消本次追蹤，未確認拿牌")
@@ -5645,7 +5742,9 @@ def main():
                                   f"目標組件={target_kind} 可見唯一={unique} 庫存新增={COMPONENT_ITEMS.get(gained)} "
                                   f"庫存吻合={extra_item}，未確認拿到指定棋子")
                             if not inspect_return or not snapshots or not safe():
-                                print(f"[選秀結果] {draft} 未確認：新增格不明或已中止")
+                                print(f"[選秀結果] {draft} 未確認：新增格不明或已中止 "
+                                      f"來源=回場定位 基準={bool(baseline)} 回場幀={len(snapshots or [])} "
+                                      f"接觸面板={bool(draft_evidence.reached)} 追蹤={draft_evidence.panel_state}")
                                 if live_bridge is not None:
                                     live_bridge.record_draft_outcome("未確認：新增格不明或已中止",
                                                                       event_id=str(draft))
@@ -5806,7 +5905,9 @@ def main():
                             name_status = "棋名覆核通過" if name else "棋名覆核未通過"
                             print(f"[選秀驗收] {draft} {'合星' if merged else '新增'}位置={(ux,uy)} 場上={field} 棋名={name} {name_status} "
                                   f"持裝={component} 目標組件={target_kind} 持裝吻合={matched} "
-                                  f"庫存吻合={extra_item} 目標棋名={target_name} 結果={verdict}")
+                                  f"庫存吻合={extra_item} 目標棋名={target_name} "
+                                  f"來源={draft_evidence.receipt_source(target_name, merged=merged)} "
+                                  f"棋盤完整={complete} 唯一接觸={bool(draft_evidence.hold and unique)} 結果={verdict}")
                             if live_bridge is not None:
                                 live_bridge.record_draft_outcome(verdict, event_id=str(draft))
                             continue
@@ -5999,7 +6100,8 @@ def main():
                                 continue
                             fresh = current()
                             orb_min_sim = min_sim if kind == "晶球" else None
-                            if (not can_collect(fresh) or not loot_target_present(ball, detect(fresh), near, orb_min_sim)
+                            fresh_loot = detect(fresh) if can_collect(fresh) else []
+                            if (not loot_target_present(ball, fresh_loot, near, orb_min_sim)
                                     or not safe()):
                                 if kind == "晶球":
                                     print(f"[晶球覆核] {stage} 新幀未通過，場地、目標或控制狀態已變 中心={key[:2]}")
@@ -6051,7 +6153,8 @@ def main():
                                 orb_paths[key] = route if sent_points == len(route) else ()
                             print(f"[{kind}] {stage} 嘗試 ({x},{y}) 相似度={ball[2]:.2f}")
                             used.append("LOOT_ORB")
-                            orb_confirmed = False
+                            orb_cleared = orb_visible = False
+                            orb_reason = None
                             def same_loot_stage(img):
                                 try:
                                     return safe() and match_stage(img, loot_reader.stage_reader) == stage and safe()
@@ -6070,7 +6173,9 @@ def main():
                                         break
                                     confirm = current()
                                     under_icons = kind == "晶球" and 440 <= x <= 580 and 211 <= y <= 271
-                                    clear = (can_collect(confirm) and not any(near(ball,p) for p in detect(confirm))
+                                    valid_scene = can_collect(confirm)
+                                    final_loot = detect(confirm) if valid_scene else []
+                                    clear = (valid_scene and not any(near(ball,p) for p in final_loot)
                                              and same_loot_stage(confirm))
                                     if clear and under_icons:
                                         from tft_orbs import augment_strip
@@ -6087,10 +6192,25 @@ def main():
                                     if clear:
                                         print(f"[{kind}] {stage} ({x},{y}) 同回合連續兩幀消失")
                                         if kind == "晶球":
-                                            orb_confirmed = orb_space.disappeared(ball, same_stage=True, confirmed=True)
-                                            if orb_confirmed:
-                                                orb_backoff.failed.pop((x, y, orb_sizes[ball]), None)
-                                            print(f"[晶球證據] {stage} {orb_space.evidence_summary(ball)} 獎勵未獨立確認")
+                                            orb_space.disappeared(ball, same_stage=True, confirmed=True)
+                                            orb_cleared = True
+                                            orb_backoff.failed.pop((x, y, orb_sizes[ball]), None)
+                                            gain = None
+                                            if transferring:
+                                                orb_reason = "轉場中"
+                                            elif not isolated_orb_change(
+                                                    ball, (found_orbs, fresh_loot, remaining_loot, final_loot), orb_min_sim):
+                                                orb_reason = "多球變動或目標不唯一"
+                                            elif any(coins(img) for img in (frame, fresh, after, confirm)):
+                                                orb_reason = "同時有金幣"
+                                            else:
+                                                gain = orb_reward_delta((frame, fresh, after, confirm), board_plan)
+                                                if gain:
+                                                    orb_space.reward(ball, gain)
+                                                else:
+                                                    orb_reason = "未取得穩定候補或散件增量"
+                                            print(f"[晶球證據] {stage} ({x},{y}) {orb_space.evidence_summary(ball)} "
+                                                  f"{gain or '獎勵未獨立確認'}")
                                         if kind=="金幣" and safe() and shop_open:
                                             ending = cv2.cvtColor(np.array(sct.grab(region)),cv2.COLOR_BGRA2BGR)
                                             try:
@@ -6101,10 +6221,11 @@ def main():
                                             print(f"[金幣] {stage} 餘額 {before_gold}→{balance} 增加確認={gain}")
                                             if gain:
                                                 orb_space.reward(ball, True)
-                                        if kind == "金幣" or orb_confirmed:
+                                        if kind == "金幣" or orb_cleared:
                                             orb_tries[key] = 2
                                 elif not missing and kind == "晶球":
                                     if can_collect(after) and same_loot_stage(after):
+                                        orb_visible = loot_target_present(ball, remaining_loot, near, orb_min_sim)
                                         if not board_plan.blocked:
                                             orb_backoff.visible_after_move((x, y, orb_sizes[ball]), stage, time.monotonic())
                                         elif (sent_points == len(route) and
@@ -6120,18 +6241,11 @@ def main():
                                     if orb_stuck[sk] >= 2:
                                         orb_ignore.append(ball[:2])
                                         print(f"[金幣] {stage} 連續多回合未消失，將 ({x},{y}) 加入本場假目標略過名單")
-                            if (live_bridge is not None and kind == "晶球"
-                                    and (orb_confirmed or (orb_tries[key] >= 2 and not orb_confirmed))):
-                                # orb_tries reaching the existing retry cap, or a confirmed
-                                # disappearance is the explicit end of this pickup episode.
-                                # A full-bench handoff only defers the episode.
-                                live_bridge.record_orb_episode(
-                                    orb_confirmed,
-                                    episode_id=f"{stage}:{key}",
-                                    flow_finished=True,
-                                )
+                            if kind == "晶球":
+                                orb_space.finish_pickup(ball, orb_tries[key], orb_visible, live_bridge,
+                                                        f"{stage}:{key}", orb_reason)
                             if live_bridge is not None and live_bridge.think_engine.power_search:
-                                shop_turns.picked_up(kind, orb_confirmed, orb_tries[key], board_plan.blocked)
+                                shop_turns.picked_up(kind, orb_cleared, orb_tries[key], board_plan.blocked)
                             break
                         else:
                             if not shop_turn and shop_open and stage!=resumed_stage and home and bench and safe():
@@ -7236,7 +7350,7 @@ def main():
                                             lambda x,y:user32.SetCursorPos(*screen(x,y)),safe,preparation)
                                         verify_id=os.environ.get("VERIFY_ID","")
                                         if not tiles:
-                                            print(f"[解鎖數值] {stage} {label} 未定位上鎖詳情，保留前次進度")
+                                            print(f"[解鎖數值] {stage} {label} 未定位上鎖詳情，保留前次進度 原因={objectives.inspect_status}")
                                         for n,(left,right) in enumerate(tiles):
                                             if not safe():
                                                 break
@@ -7246,10 +7360,15 @@ def main():
                                                         f"{stage}-trait-{objectives.reads}-{n}-{idx}.png"),tile)
                                             def portrait_ocr(tile):
                                                 return reader(tile,short_side=384,field="解鎖詳情")
-                                            a,lines=read_portrait(left,portrait_ocr,label)
-                                            b=read_portrait(right,portrait_ocr,label)[0] if a else {}
-                                            confirmed=tracker.confirm_objectives(cur_lv or live_bridge.last_level,a,b,stage) if safe() else {}
-                                            print(f"[解鎖數值] {stage} {label} 兩幀進度={confirmed or '未知'} 提示={lines}")
+                                            first_read = read_portrait(left,portrait_ocr,label,diagnostic=True)
+                                            second_read = (read_portrait(right,portrait_ocr,label,diagnostic=True)
+                                                           if first_read[0] and safe() else ({}, [], "not_read"))
+                                            confirmed, status = (confirm_portraits(tracker,cur_lv or live_bridge.last_level,
+                                                                                    stage,first_read,second_read)
+                                                                 if safe() else ({}, "interrupted"))
+                                            print(f"[解鎖數值] {stage} {label} 兩幀進度={confirmed or '未知'} "
+                                                  f"原因={status} 雙幀={first_read[0]}/{second_read[0]} "
+                                                  f"來源=上鎖面板 提示={first_read[1]}")
                                     except MatchFrameExpired:
                                         print(f"[解鎖數值] {stage} 提示讀取逾時，保留前次進度")
                                 break
