@@ -64,6 +64,30 @@ class TestEquipmentLearning(unittest.TestCase):
         self.assertFalse(equipment_window(b,None,field,["EQUIP_WINDOW"]*2))
         self.assertFalse(equipment_window(b,None,field,["EQUIP"]*4))
 
+    def test_pair_after_shop_can_start_before_slow_swap_without_selecting_holder(self):
+        from pc_tft_fly_v3_yolo import equipment_window
+        b = self.board
+        field = list(b.roles)
+        self.parts = [(1, (32,330)), (2, (32,383))]
+        def ready(used=(), seconds=8):
+            return equipment_window(b, None, field, used, shop_checked=True, seconds=seconds)
+        self.assertFalse(equipment_window(b, None, field, []))
+        self.assertTrue(ready())
+        self.assertIsNone(b.pending_pair)
+        self.assertIsNone(self.policy.pending)
+        self.assertFalse(ready(seconds=5))
+        self.assertFalse(ready(["EQUIP_WINDOW"]))
+        self.assertFalse(ready(["EQUIP"]))
+        self.parts = [(4, (32,330))]
+        self.assertFalse(ready())
+        self.parts.append((4, (32,383)))
+        self.assertTrue(ready())
+        b.equipment_slots = dict.fromkeys(field, 3)
+        self.assertFalse(ready())
+        b.equipment_slots.clear()
+        b.pending_pair = (4, field[0], "死神之刃")
+        self.assertTrue(ready(["EQUIP_WINDOW", "EQUIP"], seconds=3))
+
     def test_pandora_missing_piece_allows_other_holder_and_resumes_exact_pair(self):
         b = self.board
         a, tank = (700,400),(850,540)

@@ -276,6 +276,35 @@ class IdentityTests(unittest.TestCase):
         self.assertNotIn(self.slot, self.b.ghost_bench_slots)
         self.assertNotIn(self.slot, self.b.bench_unknown_misses)
 
+    def test_swap_reads_both_fresh_titles_without_full_panel_ocr(self):
+        before = np.zeros((1057, 1920, 3), np.uint8)
+        detail = before.copy()
+        panel = detail[32:812, 1390:]
+        panel[:] = 35
+        panel[339:354, 303:379] = (0, 170, 0)
+        panel[307:336, 291:466] = 180
+        engine = Mock(return_value=([], None))
+        def title(name, score=.99):
+            return [([[0, 0]] * 4, name, score)], None
+        engine.unit_title_reader.side_effect = [title("納瑟斯"), title("歐拉夫"),
+                                                title("希格斯"), title("歐拉夫")]
+        def inspect(*args, **kwargs):
+            return self.b.inspect_name(before, detail, engine, for_sale=True, swap_title=True)
+        with patch("tft_board.visible_item_border", return_value=False):
+            pair, reason = self.b.confirm_swap_pair(self.plan, 1, inspect, lambda: 2)
+            self.assertEqual(pair, (self.dst, self.src), reason)
+            pair, reason = self.b.confirm_swap_pair(self.plan, 1, inspect, lambda: 2)
+            self.assertIsNone(pair)
+            self.assertIn("希格斯", reason)
+        self.assertEqual(engine.unit_title_reader.call_count, 4)
+        engine.assert_not_called()
+        engine.unit_title_reader.side_effect = [title("歐拉夫", .75)]
+        self.assertIsNone(inspect())
+        engine.assert_called_once()
+        self.assertIsNone(self.b.inspect_name(detail, detail, engine, for_sale=True, swap_title=True))
+        self.assertIsNone(self.b.inspect_name(before, detail, engine, for_sale=True))
+        self.assertEqual(engine.unit_title_reader.call_count, 5)
+
     def test_stale_target_cancels_and_repairs_identity(self):
         read = Mock(side_effect=["納瑟斯","希格斯"])
         pair, reason = self.b.confirm_swap_pair(self.plan, 1, read, lambda: 2)

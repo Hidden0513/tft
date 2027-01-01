@@ -118,6 +118,17 @@ class OrbSpaceTests(unittest.TestCase):
 
 
 class ShopTurnTests(unittest.TestCase):
+    def test_late_shop_keeps_time_for_a_fresh_read_after_board_veto(self):
+        turns = game.ShopTurns()
+        turns.observed()
+        self.assertTrue(game.board_time_short(("SWAP",), 6))
+        self.assertTrue(turns.reserve_shop_time(6))
+        self.assertTrue(turns.reserve_shop_time(5))
+        self.assertFalse(turns.reserve_shop_time(9))
+        self.assertFalse(turns.reserve_shop_time(None))
+        self.assertFalse(turns.reserve_shop_time(6, blocked_orb=True))
+        self.assertFalse(turns.pending)
+
     def test_four_six_at_seven_hp_does_not_spend_first_turn_inspecting(self):
         t = game.ShopTurns()
         self.assertTrue(t.late_review("4-6",11,hp=7,eligible=True))

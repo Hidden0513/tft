@@ -653,7 +653,7 @@ class BoardPlan:
         if len(rows)==1 and rows[0][1]>=.90:
             return lookup.get(clean(rows[0][0]))
 
-    def inspect_name(self, before, after, engine, *, for_sale=False, zoom=False):
+    def inspect_name(self, before, after, engine, *, for_sale=False, zoom=False, swap_title=False):
         """只在新出現的詳情面板中找攻略庫已知棋名。"""
         from tft_strategy import clean
         self.panel_star = None
@@ -664,10 +664,13 @@ class BoardPlan:
         old = before[top:bottom,left:right]
         if cv2.absdiff(img,old).mean()<9:
             return
-        if zoom:
+        # A swap reads four independent names. Try the exact changed HP-title
+        # strip before scanning the entire panel, never reuse a previous name.
+        if zoom or (swap_title and for_sale):
             name=self.inspect_title_strip(old,img,engine,lookup)
             if name:
                 return name
+        if zoom:
             # 補讀小字時同步放大基準圖，讓 OCR 框仍對準同一塊變動區域。
             img = cv2.resize(img, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
             old = cv2.resize(old, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
@@ -1685,6 +1688,19 @@ class BoardPlan:
         rec = self.memory.lookup(pos, True, name)
         if name and rec.part and rec.gear_source == "component" and rec.equipped:
             return name, rec.part, rec.equipped
+
+    def can_start_recipe(self, parts, board):
+        """Check whether a two-drag window is useful without sampling the equipment policy."""
+        holders = [p for p in board if self.roles.get(p) in self.stats
+                   and not self._is_equip_blacklisted(p)
+                   and not self.memory.lookup(p, True, self.roles[p]).part]
+        counts = Counter(parts)
+        return bool(holders) and any(
+            counts[a] and counts[b] >= 1 + (a == b)
+            and self.failed.get(a, 0) < 2 and self.failed.get(b, 0) < 2
+            and self.gear_holders(item, holders)
+            for a, b, _, item in self.recipes
+        )
 
     def equip(self,frame,board,strict=False):
         """兩件已知組件交給同一隻棋子，第一件移出道具欄後才送第二件；已失敗目標本回合自動跳過換人。"""

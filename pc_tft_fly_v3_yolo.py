@@ -14,7 +14,7 @@ import time
 from collections import deque
 from contextlib import closing
 from copy import copy
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 from tft_runtime import resolve_device
@@ -620,7 +620,7 @@ def short_countdown(frame, stage):
         return digit
 
 
-def equipment_window(plan, frame, board, used):
+def equipment_window(plan, frame, board, used, *, shop_checked=False, seconds=None):
     """Prioritize one backlog craft, including its second drag, on a full field."""
     if used.count("EQUIP") >= 4 or used.count("EQUIP_WINDOW") >= 2:
         return False
@@ -629,7 +629,13 @@ def equipment_window(plan, frame, board, used):
     parts = [k for k, _ in plan.components(frame)]
     if plan.pending_pair and plan.pending_pair[0] in parts:
         return True
-    return len(parts) >= 4 and "EQUIP_WINDOW" not in used and "EQUIP" not in used
+    if "EQUIP_WINDOW" in used or "EQUIP" in used or len(parts) < 2:
+        return False
+    if len(parts) >= 4:
+        return True
+    # After the first shop read, a complete pair can fit before a slow swap.
+    # Only reserve time. The normal planner still selects the recipe and holder.
+    return shop_checked and (seconds is None or seconds > 5) and plan.can_start_recipe(parts, board)
 
 
 def board_time_short(plan, seconds, *, pair_checked=False):
@@ -878,6 +884,12 @@ class ShopTurns:
         if self.urgent(stage,hp,gold) and (not self.checked or self.xp_reviews):
             return True
         return not self.checked and (level or 0) >= 7 and self.review_balance(stage,gold)
+
+    @staticmethod
+    def reserve_shop_time(seconds, *, blocked_orb=False):
+        # Fresh HUD + purchase verification + two receipts consume about 5–6s.
+        # A nonessential detail panel also invalidates the current shop read.
+        return not blocked_orb and seconds is not None and 0 <= seconds <= 8
 
     def late_review(self, stage, last_gold, *, eligible, level=None, hp=None):
         """Prior balance schedules one fresh HUD read. It never authorizes spending."""
@@ -2915,7 +2927,11 @@ def verify_shop_result(before, slot, gold, stage, engine, capture, guard, first_
         if observed and observed != stage:
             return None, None, None, "回合已變"
         balance = None
-        visible = bool(observed) and (identical(buttons) or shop_visible(frame, engine, native=native_buttons))
+        # A changing XP strip does not invalidate two pixel-identical button labels.
+        # Only reuse a post-click observation. Debit and card checks run on both frames.
+        visible = bool(observed) and (
+            identical(buttons) or (checked is not None and unchanged_shop_buttons(checked, frame))
+            or shop_visible(frame, engine, native=native_buttons))
         if not guard():
             return stopped_at("讀取商店")
         if not visible:
@@ -5680,7 +5696,7 @@ def main():
                                 bar = locate(img)
                             return img, bar
 
-                        def inspect_slot(x,y,field=False,verify_only=False):
+                        def inspect_slot(x,y,field=False,verify_only=False,*,swap_title=False):
                             if not safe():
                                 return
                             if verify_only:
@@ -5716,7 +5732,8 @@ def main():
                                     continue
                                 try:
                                     name = board_plan.inspect_name(before, detail, panel_engine,
-                                                                   for_sale=verify_only, zoom=attempt == 2)
+                                                                   for_sale=verify_only, zoom=attempt == 2,
+                                                                   swap_title=swap_title and attempt == 0)
                                     if not name and verify_only and inspect_return:
                                         title_frames.append(detail[32:812,1390:].copy())
                                         if attempt == 2 and len(title_frames) >= 2:
@@ -5924,7 +5941,9 @@ def main():
                                        and live_bridge is not None and live_bridge.think_engine.power_search
                                        and not transferring and stage != resumed_stage and not has_space(frame)
                                        and not orb_space.retry and not orb_space.blocked
-                                       and equipment_window(board_plan, frame, board, used))
+                                       and equipment_window(board_plan, frame, board, used,
+                                           shop_checked=shop_turns.checked and not shop_turns.pending,
+                                           seconds=short_countdown(frame, stage)))
                         shop_turn = not check_deploy and not gear_window and shop_turns.take(
                             shop_open=shop_open,
                             home=home, board=board, bench=bench, transferring=transferring,
@@ -6262,7 +6281,8 @@ def main():
                                     if code == "SWAP":
                                         swap_start = time.monotonic()
                                         action_heartbeat("交換前置覆核")
-                                        pair, reason = board_plan.confirm_swap_pair(plan, fresh, inspect_slot, verified_board_frame)
+                                        inspect_swap = partial(inspect_slot, swap_title=True)
+                                        pair, reason = board_plan.confirm_swap_pair(plan, fresh, inspect_swap, verified_board_frame)
                                         print(f"[交換覆核] {stage} 送出前{'通過' if pair else '取消'} "
                                               f"耗時={time.monotonic()-swap_start:.2f}s 配對={key} 結果={reason}")
                                         if not pair:
@@ -6374,7 +6394,7 @@ def main():
                                                 return drag_frames(bench_drop=True, deploying=True, swapping=True)
 
                                         ok = board_plan.verify_swap_frames(
-                                            plan, drag_frames(bench_drop=True, deploying=True, swapping=True), inspect_slot,
+                                            plan, drag_frames(bench_drop=True, deploying=True, swapping=True), inspect_swap,
                                             verified_board_frame,
                                             retry_drag=retry_swap, before=fresh, recheck_missing=True,
                                         )
@@ -6413,7 +6433,10 @@ def main():
                                             continue
                                     print(f"[棋盤] {stage} {label} {plan} 變化符合={ok}")
                                     continue
-                                if remaining is not None and remaining <= 4:
+                                reserve_shop = (live_bridge is not None and live_bridge.think_engine.power_search
+                                                and shop_turns.reserve_shop_time(remaining, blocked_orb=orb_space.blocked)
+                                                and not has_space(frame) and not board_plan.blocked)
+                                if reserve_shop or (remaining is not None and remaining <= 4):
                                     # Do not spend the last seconds opening additional detail panels.
                                     scan_cap = 0
                                 if (remaining is None or remaining > 4) and used.count("SPECIAL_EQUIP") < 4 and board and preparation(frame) and not board_plan.collapsed(bench) and safe():
@@ -6423,6 +6446,8 @@ def main():
                                         if not safe():
                                             break
                                         if sinfo is None:
+                                            if reserve_shop:
+                                                continue  # A batch of unknown tooltips can outlive the scan budget.
                                             board_plan.special_scanned.append(ssig.copy())
                                             used.append("SPECIAL_SCAN")
                                             hover_pos = screen(sx, sy_c)
@@ -7144,6 +7169,8 @@ def main():
                                     and allow_sell and (seconds is None or seconds > 5)
                                     and not board_plan.recovery and not has_open_now
                                     and not shop_turns.defer_inspection(stage,hp,gold,cur_lv,blocked_orb)
+                                    and (board_plan.blocked or not shop_turns.reserve_shop_time(
+                                        seconds, blocked_orb=blocked_orb))
                                     and "SELL_UNCONFIRMED" not in used
                                     and used.count("SELL") < 2 and burst_idx + 1 < MAX_ECON_BURST
                                     and buy_guard() and time.monotonic() + 1.5 < buy_deadline):

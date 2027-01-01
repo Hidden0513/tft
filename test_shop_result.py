@@ -56,6 +56,20 @@ class ShopResultTests(unittest.TestCase):
                             self.assertEqual(self.capture.call_count, 3)
                             self.assertEqual(self.clock.sleep.call_args_list[-3].args, (delay,))
 
+    def test_receipt_ignores_xp_animation_but_rechecks_changed_button(self):
+        first = self.clear(2)
+        for y in (920, 1010):
+            first[y:y+6, 300:385:2] = 220
+        second = first.copy()
+        second[860:866, 310:385] = 190
+        self.assertTrue(self.verify(2, first, second)[0])
+        self.visible.assert_called_once()
+        self.assertEqual(self.balance.call_count, 2)
+        self.assertEqual(self.title.call_count, 2)
+        second[1010:1016, 300:385] = 25
+        self.visible.side_effect = [True, False, True, False]
+        self.assertIsNone(self.verify(2, first, second, first, second)[0])
+
     def test_normal_purchase_all_slots(self):
         for slot in range(5):
             empty = self.clear(slot)
