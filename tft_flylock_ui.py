@@ -3,7 +3,9 @@ import ctypes
 from ctypes import wintypes
 import json
 import math
+import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -294,6 +296,169 @@ class RankedSession:
             finally:
                 if event:
                     self.kernel.CloseHandle(wintypes.HANDLE(event))
+
+
+class FullAutoSession:
+    """控制本機全自動實戰循環 (auto_orchestrator.py --mode relay --live-ranked)。"""
+    PHASE_LABELS = {
+        "LIVE_RANKED": "實戰中",
+        "RELAY_ORDER": "反重力分析中",
+        "EDITING": "反重力分析中",
+        "CODEX_EDITING": "Codex 改碼中",
+        "OFFLINE_BASELINE": "離線驗收中",
+        "OFFLINE_FAST_VERIFY": "離線驗收中",
+        "OFFLINE_FULL_VERIFY": "離線驗收中",
+        "OFFLINE_VERIFY": "離線驗收中",
+        "IDLE": "待命",
+    }
+
+    def __init__(self, base_dir: Path | None = None):
+        self.lock = threading.Lock()
+        self.base_dir = Path(base_dir) if base_dir is not None else BASE_DIR
+        self.phase_lock = self.base_dir / "reports" / "auto_exp" / "phase.lock"
+        self.session_env = self.base_dir / "reports" / "auto_exp" / "session.env"
+        self.child = None
+        self.error = ""
+
+    def _build_env(self):
+        env = os.environ.copy()
+        if (not env.get("ANTIGRAVITY_LS_ADDRESS") or not env.get("ANTIGRAVITY_CSRF_TOKEN")) and self.session_env.is_file():
+            try:
+                for raw in self.session_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if k and k not in env:
+                        env[k] = v
+            except OSError:
+                pass
+        return env
+
+    def _read_phase(self):
+        if not self.phase_lock.is_file():
+            return None, None
+        try:
+            text = self.phase_lock.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None, None
+        m_pid = re.search(r"PID=(\d+)", text)
+        m_phase = re.search(r"PHASE=([A-Z0-9_]+)", text)
+        pid = int(m_pid.group(1)) if m_pid else None
+        phase = m_phase.group(1) if m_phase else None
+        return pid, phase
+
+    def _pid_alive(self, pid):
+        if not pid or pid <= 0:
+            return False
+        try:
+            return psutil.pid_exists(int(pid))
+        except Exception:
+            return False
+
+    def _external_orchestrator_pids(self):
+        pids = []
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                name = (proc.info.get("name") or "").lower()
+                cmd = " ".join(proc.info.get("cmdline") or [])
+                if "python" in name and "auto_orchestrator.py" in cmd and proc.info["pid"] != os.getpid():
+                    pids.append(proc.info["pid"])
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.Error):
+                continue
+        return pids
+
+    def _stop_live_agents(self):
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                name = (proc.info.get("name") or "").lower()
+                cmd = " ".join(proc.info.get("cmdline") or [])
+                if proc.info["pid"] == os.getpid():
+                    continue
+                if ("python" in name and ("auto_orchestrator.py" in cmd or "pc_tft_fly_v3_yolo.py" in cmd)) or (
+                    "powershell" in name and "Start-Ranked.ps1" in cmd
+                ):
+                    proc.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.Error):
+                continue
+
+    def _launch_cmd(self):
+        return [
+            sys.executable, "-u", str(self.base_dir / "scripts" / "auto_orchestrator.py"),
+            "--mode", "relay", "--live-ranked", "--live-games", "1",
+            "--brain-batch", "5", "--max-rounds", "99", "--sleep-sec", "15",
+        ]
+
+    def is_running(self):
+        with self.lock:
+            if self.child is not None and self.child.poll() is None:
+                return True
+            pid, _ = self._read_phase()
+            if pid and self._pid_alive(pid):
+                return True
+            return bool(self._external_orchestrator_pids())
+
+    def update(self, action=None, *, ranked_active=False):
+        with self.lock:
+            if self.child is not None:
+                code = self.child.poll()
+                if code is not None:
+                    self.child = None
+                    if code not in (0, -15, 1):
+                        self.error = f"全自動循環已退出（代碼 {code}）"
+
+            lock_pid, lock_phase = self._read_phase()
+            ext_pids = self._external_orchestrator_pids()
+            active_pid = None
+            if self.child is not None and self.child.poll() is None:
+                active_pid = self.child.pid
+            elif lock_pid and self._pid_alive(lock_pid):
+                active_pid = lock_pid
+            elif ext_pids:
+                active_pid = ext_pids[0]
+
+            if action == "start":
+                if active_pid is not None:
+                    stage = self.PHASE_LABELS.get(lock_phase or "", "執行中")
+                    return {"phase": "running", "stage_label": stage, "detail": f"PID {active_pid} 運行中", "running": True, "pid": active_pid}
+                if ranked_active:
+                    return {"phase": "error", "stage_label": "已鎖定", "detail": "手動連戰進行中，請先停止連戰", "running": False, "pid": None}
+                try:
+                    self.child = subprocess.Popen(
+                        self._launch_cmd(),
+                        cwd=str(self.base_dir),
+                        env=self._build_env(),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    self.error = ""
+                    active_pid = self.child.pid
+                    return {"phase": "starting", "stage_label": "離線驗收中", "detail": f"已啟動 PID {active_pid}", "running": True, "pid": active_pid}
+                except OSError as exc:
+                    self.error = f"無法啟動全自動循環（系統錯誤 {exc.errno}）"
+                    return {"phase": "error", "stage_label": "異常", "detail": self.error, "running": False, "pid": None}
+
+            if action == "stop":
+                if self.child is not None and self.child.poll() is None:
+                    try:
+                        self.child.terminate()
+                    except OSError:
+                        pass
+                self._stop_live_agents()
+                self.child = None
+                self.error = ""
+                return {"phase": "idle", "stage_label": "待命", "detail": "已送出停止，總控與果蠅進程清理中", "running": False, "pid": None}
+
+            if active_pid is not None:
+                stage = self.PHASE_LABELS.get(lock_phase or "", "執行中")
+                detail = f"PID {active_pid} · {lock_phase or 'RUNNING'}"
+                return {"phase": "running", "stage_label": stage, "detail": detail, "running": True, "pid": active_pid}
+            if self.error:
+                return {"phase": "error", "stage_label": "異常", "detail": self.error, "running": False, "pid": None}
+            return {"phase": "idle", "stage_label": "待命", "detail": "點擊啟動全自動實戰循環", "running": False, "pid": None}
 
 
 def scale_norm_boxes(norm_boxes, out_w=1280, out_h=720):
@@ -1012,21 +1177,56 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div id="ranked-state" role="status" aria-live="polite">
     <strong id="ranked-phase">連線中</strong><span id="ranked-detail"></span>
   </div>
+  <button type="button" id="full-auto-toggle" disabled style="margin-left:auto;background:#1e293b;color:#fbbf24;border:1px solid #fbbf24;">
+    啟動全自動實戰循環
+  </button>
+  <div id="full-auto-state" role="status" aria-live="polite" style="font-size:12px;color:#cbd5e1;display:flex;align-items:center;gap:6px;">
+    <strong id="full-auto-stage" style="color:#fbbf24;">待命</strong><span id="full-auto-detail" style="color:#94a3b8;"></span>
+  </div>
 </section>
 <script>
 (() => {
   const start = document.getElementById('ranked-start'), stop = document.getElementById('ranked-stop');
   const state = document.getElementById('ranked-state'), phase = document.getElementById('ranked-phase');
   const detail = document.getElementById('ranked-detail');
+  const autoBtn = document.getElementById('full-auto-toggle');
+  const autoStage = document.getElementById('full-auto-stage');
+  const autoDetail = document.getElementById('full-auto-detail');
   const labels = {idle:'待命', starting:'啟動中', running:'執行中', paused:'已暫停',
                   stopping:'停止中', error:'連戰異常', offline:'未連線', waiting:'等待回報'};
-  let sequence = 0, sending = false, reading = false;
-  function show(status, message, control) {
+  let sequence = 0, sending = false, reading = false, fullAutoActive = false;
+  function show(status, message, control, autoActive = false) {
+    fullAutoActive = !!autoActive;
     state.dataset.phase = status;
     phase.textContent = labels[status] || '狀態未知';
     detail.textContent = detail.title = message;
-    start.disabled = !control || !['idle','error'].includes(status);
+    start.disabled = !control || fullAutoActive || !['idle','error'].includes(status);
     stop.disabled = !control || !['starting','running','paused','waiting'].includes(status);
+  }
+  function showAuto(res) {
+    const running = !!res.running;
+    fullAutoActive = running;
+    autoStage.textContent = res.stage_label || (running ? '執行中' : '待命');
+    autoStage.style.color = running ? '#34d399' : (res.phase === 'error' ? '#f87171' : '#fbbf24');
+    autoDetail.textContent = autoDetail.title = res.detail || '';
+    autoBtn.disabled = !res.control;
+    autoBtn.textContent = running ? '停止全自動實戰循環' : '啟動全自動實戰循環';
+    autoBtn.style.background = running ? '#7f1d1d' : '#1e293b';
+    autoBtn.style.borderColor = running ? '#f87171' : '#fbbf24';
+    autoBtn.style.color = running ? '#fecaca' : '#fbbf24';
+    if (running) start.disabled = true;
+  }
+  async function refreshAuto(action = '') {
+    try {
+      const response = await fetch('/api/full_auto' + (action ? '/' + action : ''), {
+        method: action ? 'POST' : 'GET', cache: 'no-store',
+        headers: {'X-Flylock-Control': '1'}
+      });
+      if (!response.ok) return;
+      const res = await response.json();
+      showAuto(res);
+      if (action) refresh();
+    } catch {}
   }
   async function refresh(action = '') {
     // 讀取較慢時不可讓下一次輪詢把尚未回來的結果作廢。手動操作仍可優先。
@@ -1035,7 +1235,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const id = ++sequence;
     if (action) {
       sending = true;
-      show(action === 'start' ? 'starting' : 'stopping', '正在送出要求', false);
+      show(action === 'start' ? 'starting' : 'stopping', '正在送出要求', false, fullAutoActive);
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
@@ -1046,9 +1246,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
       if (!response.ok) throw new Error();
       const result = await response.json();
-      if (id === sequence) show(result.phase, result.detail, result.control);
+      if (id === sequence) show(result.phase, result.detail, result.control, result.full_auto_active);
     } catch {
-      if (id === sequence) show('offline', '正在重新連線，恢復後會自動更新狀態', false);
+      if (id === sequence) show('offline', '正在重新連線，恢復後會自動更新狀態', false, fullAutoActive);
     } finally {
       clearTimeout(timer);
       if (action) sending = false;
@@ -1057,10 +1257,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   start.onclick = () => refresh('start');
   stop.onclick = () => refresh('stop');
+  autoBtn.onclick = () => refreshAuto(fullAutoActive ? 'stop' : 'start');
   refresh();
+  refreshAuto();
   setInterval(() => refresh(), 1200);
-  window.addEventListener('online', () => refresh());
-  window.addEventListener('pageshow', event => { if (event.persisted) refresh(); });
+  setInterval(() => refreshAuto(), 1500);
+  window.addEventListener('online', () => { refresh(); refreshAuto(); });
+  window.addEventListener('pageshow', event => { if (event.persisted) { refresh(); refreshAuto(); } });
 })();
 </script>
 
@@ -1842,13 +2045,45 @@ class FlylockHandler(BaseHTTPRequestHandler):
                        or self.headers.get("X-Flylock-Control") != "1"):
             self.send_error(403)
             return
+        full_auto = getattr(self.server, "full_auto", None)
+        auto_active = bool(full_auto and full_auto.is_running())
+        if action == "start" and auto_active:
+            phase, detail = "error", "全自動實戰循環運行中，已鎖定手動開局"
+        else:
+            try:
+                phase, detail = self.server.ranked.update(action)
+                if not local:
+                    detail = "請從本機 127.0.0.1 開啟儀表板以操作連戰"
+            except OSError as exc:
+                phase, detail = "offline", f"無法執行連戰控制（系統錯誤 {getattr(exc, 'winerror', exc.errno)}）"
+        body = json.dumps(dict(phase=phase, detail=detail, control=local, full_auto_active=auto_active), ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def full_auto_control(self, action=None):
+        port = self.server.server_port
+        host = self.headers.get("Host", "").lower()
+        local = self.client_address[0] == "127.0.0.1" and host in (f"127.0.0.1:{port}", f"localhost:{port}")
+        if action and (not local or self.headers.get("Origin") != f"http://{host}"
+                       or self.headers.get("X-Flylock-Control") != "1"):
+            self.send_error(403)
+            return
+        ranked_active = False
         try:
-            phase, detail = self.server.ranked.update(action)
-            if not local:
-                detail = "請從本機 127.0.0.1 開啟儀表板以操作連戰"
-        except OSError as exc:
-            phase, detail = "offline", f"無法執行連戰控制（系統錯誤 {getattr(exc, 'winerror', exc.errno)}）"
-        body = json.dumps(dict(phase=phase, detail=detail, control=local), ensure_ascii=False).encode("utf-8")
+            r_phase, _ = self.server.ranked.update(None)
+            ranked_active = r_phase in ("starting", "running", "paused", "waiting", "stopping")
+        except Exception:
+            ranked_active = False
+        res = self.server.full_auto.update(action, ranked_active=ranked_active)
+        res["control"] = local
+        res["ranked_active"] = ranked_active
+        if not local:
+            res["detail"] = "請從本機 127.0.0.1 開啟儀表板以操作全自動循環"
+        body = json.dumps(res, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -1871,6 +2106,8 @@ class FlylockHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif self.path == "/api/ranked":
             self.ranked_control()
+        elif self.path == "/api/full_auto":
+            self.full_auto_control()
         elif self.path == "/api/state":
             with state_lock:
                 payload = json.dumps(LIVE_STATE, ensure_ascii=False).encode("utf-8")
@@ -1930,6 +2167,9 @@ class FlylockHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path in ("/api/ranked/start", "/api/ranked/stop"):
             self.ranked_control(self.path.rsplit("/", 1)[1])
+            return
+        if self.path in ("/api/full_auto/start", "/api/full_auto/stop"):
+            self.full_auto_control(self.path.rsplit("/", 1)[1])
             return
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length > 0 else b"{}"
@@ -2062,6 +2302,7 @@ def main():
                      daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), FlylockHandler)
     server.ranked = RankedSession(args.device)
+    server.full_auto = FullAutoSession()
     print(f"=== TFT-FLYLOCK 儀表板已啟動 ===")
     print(f"請用 Chrome 打開：http://127.0.0.1:{PORT}")
     print("（按 Ctrl + C 可關閉）")

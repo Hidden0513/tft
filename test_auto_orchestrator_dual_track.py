@@ -78,6 +78,111 @@ class TestAutoOrchestratorDualTrack(unittest.TestCase):
             self.assertEqual(dec_slow["batch_summary"]["games"], 5)
             self.assertEqual(dec_slow["batch_summary"]["avg_rank"], 2.0)
 
+    def test_extract_conversation_id_nested_agentapi_response(self):
+        import json
+
+        payload = json.dumps({
+            "response": {
+                "newConversation": {
+                    "prompt": "[AUTO-EXP RELAY Round 1 - WORK ORDER ONLY]",
+                    "conversationId": "11111111-2222-3333-4444-555555555555",
+                }
+            }
+        })
+        self.assertEqual(ao._extract_conversation_id(payload), "11111111-2222-3333-4444-555555555555")
+
+    def test_dual_track_acceptance_thresholds(self):
+        base = {
+            "passed": True,
+            "tracks": {"free_mode": {"avg_rank": 2.0}},
+            "summary": {"composite_score": 8.2072},
+        }
+        same = {
+            "passed": True,
+            "tracks": {"free_mode": {"avg_rank": 2.0}},
+            "summary": {"composite_score": 8.2072},
+        }
+        better = {
+            "passed": True,
+            "tracks": {"free_mode": {"avg_rank": 2.0}},
+            "summary": {"composite_score": 8.25},
+        }
+        # Perception/exec passes on non-regression (==)
+        acc, free_ok, score_ok, kind = ao.evaluate_acceptance(base, same, ["pc_tft_fly_v3_yolo.py"])
+        self.assertTrue(acc and free_ok and score_ok)
+        self.assertEqual(kind, "perception_exec")
+        # Brain/strategy rejects on == and requires >
+        acc_b, _, score_b, kind_b = ao.evaluate_acceptance(base, same, ["tft_think_engine.py"])
+        self.assertFalse(acc_b)
+        self.assertFalse(score_b)
+        self.assertEqual(kind_b, "brain_strategy")
+        acc_b2, _, score_b2, _ = ao.evaluate_acceptance(base, better, ["tft_think_engine.py"])
+        self.assertTrue(acc_b2 and score_b2)
+
+    def test_dashboard_full_auto_api_and_mutex(self):
+        from http.server import ThreadingHTTPServer
+        import json
+        import threading
+        from unittest import mock
+        from urllib.request import Request, urlopen
+        import tft_flylock_ui as ui
+
+        class DummyProc:
+            pid = 42424
+
+            def __init__(self):
+                self._stopped = False
+
+            def poll(self):
+                return 0 if self._stopped else None
+
+            def terminate(self):
+                self._stopped = True
+
+        class DummyRanked:
+            def update(self, action=None):
+                return ("idle", "等待啟動")
+
+        with tempfile.TemporaryDirectory() as td:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), ui.FlylockHandler)
+            server.ranked = DummyRanked()
+            server.full_auto = ui.FullAutoSession(base_dir=Path(td))
+            port = server.server_port
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                def req(path, method="GET"):
+                    r = Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        method=method,
+                        headers={
+                            "Host": f"127.0.0.1:{port}",
+                            "Origin": f"http://127.0.0.1:{port}",
+                            "X-Flylock-Control": "1",
+                        },
+                    )
+                    with urlopen(r, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                st0 = req("/api/full_auto")
+                self.assertFalse(st0["running"])
+                self.assertEqual(st0["stage_label"], "待命")
+
+                dummy = DummyProc()
+                with mock.patch.object(ui.subprocess, "Popen", return_value=dummy), \
+                     mock.patch.object(server.full_auto, "_stop_live_agents", return_value=None):
+                    st1 = req("/api/full_auto/start", method="POST")
+                    self.assertTrue(st1["running"])
+                    # Manual ranked start must be locked while full-auto is running
+                    rk = req("/api/ranked/start", method="POST")
+                    self.assertEqual(rk["phase"], "error")
+                    self.assertTrue(rk["full_auto_active"])
+                    st2 = req("/api/full_auto/stop", method="POST")
+                    self.assertFalse(st2["running"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

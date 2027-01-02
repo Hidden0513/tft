@@ -893,7 +893,7 @@ def run_live_ranked_session(
             remaining = max(0.5, min(float(heartbeat_sec), deadline - now))
             time.sleep(remaining)
     finally:
-        unlocked = ensure_no_live_agents(timeout_sec=15.0, include_ui=True, log_path=log_path)
+        unlocked = ensure_no_live_agents(timeout_sec=15.0, include_ui=False, log_path=log_path)
         _set_phase("IDLE")
         print(f"[LIVE-RANKED] Clean shutdown complete (agents_stopped_and_unlocked={unlocked}).")
 
@@ -985,9 +985,9 @@ def run_live_with_watchdog(
     if riot_state.get("updating"):
         wait_for_riot_update(poll_sec=update_poll_sec, max_min=update_max_min)
 
-    # Tier (b): Cleanly stop python processes and retry ONCE
+    # Tier (b): Cleanly stop python live agents (preserve dashboard UI) and retry ONCE
     print("[WATCHDOG] Tier (b): Cleaning live python processes and retrying once...")
-    ensure_no_live_agents(timeout_sec=15.0, include_ui=True)
+    ensure_no_live_agents(timeout_sec=15.0, include_ui=False)
     retry_report = run_live_ranked_session(
         games=games,
         timeout_min=timeout_min,
@@ -1262,6 +1262,86 @@ def _append_history(record: dict[str, Any]) -> None:
         fp.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _extract_conversation_id(raw_stdout: str) -> str | None:
+    """Extract conversationId from nested agentapi JSON (e.g. response.newConversation.conversationId)."""
+    def _walk(obj: Any) -> str | None:
+        if isinstance(obj, dict):
+            for key in ("conversationId", "conversation_id"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            conv = obj.get("conversation")
+            if isinstance(conv, dict) and isinstance(conv.get("id"), str) and conv["id"].strip():
+                return conv["id"].strip()
+            for val in obj.values():
+                hit = _walk(val)
+                if hit:
+                    return hit
+        elif isinstance(obj, list):
+            for item in obj:
+                hit = _walk(item)
+                if hit:
+                    return hit
+        return None
+
+    text = (raw_stdout or "").strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            hit = _walk(parsed)
+            if hit:
+                return hit
+        except json.JSONDecodeError:
+            # Handle JSON embedded after wrapper text
+            brace = text.find("{")
+            if brace >= 0:
+                try:
+                    parsed = json.loads(text[brace:])
+                    hit = _walk(parsed)
+                    if hit:
+                        return hit
+                except json.JSONDecodeError:
+                    pass
+    m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", text, re.IGNORECASE)
+    return m.group(0) if m else None
+
+
+def is_brain_or_strategy_edit(changed_files: list[str]) -> bool:
+    """Return True if any modified file touches brain/PPO/reward/strategy layers."""
+    for rel in changed_files:
+        name = Path(rel).name
+        if name in BRAIN_REWARD_FILES or name.startswith("tft_ppo_"):
+            return True
+    return False
+
+
+def evaluate_acceptance(
+    baseline: dict[str, Any],
+    cand: dict[str, Any],
+    changed_files: list[str],
+    *,
+    live_ranked: bool = False,
+) -> tuple[bool, bool, bool, str]:
+    """Dual-track acceptance gate:
+    - Perception/exec ("手腳／感知") edits: tests pass + anti-cheat pass + free_mode rank <= base
+      + composite_score >= base (non-regression).
+    - Brain/strategy edits: tests pass + anti-cheat pass + free_mode rank <= base
+      + composite_score > base (strict improvement).
+    Returns `(accepted, free_ok, score_ok, track_kind)`.
+    """
+    free_ok = cand["tracks"]["free_mode"]["avg_rank"] <= baseline["tracks"]["free_mode"]["avg_rank"]
+    base_score = baseline["summary"]["composite_score"]
+    cand_score = cand["summary"]["composite_score"]
+    if is_brain_or_strategy_edit(changed_files):
+        score_ok = cand_score > base_score
+        track_kind = "brain_strategy"
+    else:
+        score_ok = cand_score >= base_score
+        track_kind = "perception_exec"
+    accepted = bool(cand["passed"]) and free_ok and score_ok
+    return accepted, free_ok, score_ok, track_kind
+
+
 def _invoke_agentapi(agentapi_path: str, prompt: str, round_idx: int, timeout_sec: int = 600) -> tuple[bool, str]:
     proc = subprocess.run(
         [agentapi_path, "new-conversation", "--model=flash", f"--title=auto-exp-r{round_idx}", prompt],
@@ -1274,14 +1354,9 @@ def _invoke_agentapi(agentapi_path: str, prompt: str, round_idx: int, timeout_se
     )
     if proc.returncode != 0:
         return False, f"agentapi new-conversation failed: {(proc.stderr or proc.stdout).strip()[:300]}"
-    try:
-        data = json.loads(proc.stdout)
-        conv_id = data.get("conversationId") or (data.get("conversation") or {}).get("id")
-    except json.JSONDecodeError:
-        m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", proc.stdout)
-        conv_id = m.group(0) if m else None
+    conv_id = _extract_conversation_id(proc.stdout)
     if not conv_id:
-        return False, f"agentapi did not return conversationId: {proc.stdout[:200]}"
+        return False, f"agentapi did not return conversationId: {proc.stdout[:240]}"
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         time.sleep(5)
@@ -1297,7 +1372,7 @@ def _invoke_agentapi(agentapi_path: str, prompt: str, round_idx: int, timeout_se
         if meta.returncode != 0:
             continue
         txt = meta.stdout.lower()
-        if any(tok in txt for tok in ('"idle"', '"completed"', '"done"', '"finished"', '"stopped"')):
+        if any(tok in txt for tok in ('"idle"', '"completed"', '"done"', '"finished"', '"stopped"', "run_state_idle")):
             return True, f"agentapi conversation {conv_id} finished"
     return False, f"agentapi conversation {conv_id} timed out after {timeout_sec}s"
 
@@ -1572,7 +1647,16 @@ def run_dry_run(args: argparse.Namespace, clis: dict[str, Any]) -> int:
         assert is_codex_rate_limited("HTTP 429 rate limit exceeded")
         assert is_codex_rate_limited("insufficient_quota: usage limit reached")
         assert not is_codex_rate_limited("Successfully edited tft_think_engine.py")
-        print("[DRY-RUN] Codex rate-limit failover detector verified.")
+        nested_sample = json.dumps({
+            "response": {
+                "newConversation": {
+                    "prompt": "test",
+                    "conversationId": "11111111-2222-3333-4444-555555555555",
+                }
+            }
+        })
+        assert _extract_conversation_id(nested_sample) == "11111111-2222-3333-4444-555555555555"
+        print("[DRY-RUN] Codex rate-limit failover & nested agentapi JSON parser verified.")
 
     dry_games = args.games
     print(f"[DRY-RUN] Running real eval_gate.py --fast (games={dry_games}, device={args.device})...")
@@ -1593,8 +1677,19 @@ def run_dry_run(args: argparse.Namespace, clis: dict[str, Any]) -> int:
 
     diagnostics = scan_live_diagnostics()
     bottleneck = select_bottleneck(baseline, diagnostics)
+    # Dual-track threshold verification: perception/exec allows score == base, brain requires score > base
+    same_cand = json.loads(json.dumps(baseline))
+    acc_hand, _, _, kind_hand = evaluate_acceptance(baseline, same_cand, ["pc_tft_fly_v3_yolo.py"], live_ranked=args.live_ranked)
+    acc_brain, _, _, kind_brain = evaluate_acceptance(baseline, same_cand, ["tft_think_engine.py"], live_ranked=args.live_ranked)
+    assert acc_hand is True and kind_hand == "perception_exec", f"Expected perception_exec >= pass, got {(acc_hand, kind_hand)}"
+    assert acc_brain is False and kind_brain == "brain_strategy", f"Expected brain_strategy == reject, got {(acc_brain, kind_brain)}"
+    print("[DRY-RUN] Dual-track acceptance thresholds verified (perception_exec >= pass, brain_strategy > required).")
+
     if args.mode == "relay":
-        wo = build_fallback_work_order(1, baseline, bottleneck, [])
+        if clis.get("primary_kind") == "agentapi" and clis.get("agentapi_env_ready"):
+            wo = draft_relay_work_order(clis, 1, baseline, bottleneck, diagnostics, [])
+        else:
+            wo = build_fallback_work_order(1, baseline, bottleneck, [])
         wo_lines = wo.splitlines()
         assert len(wo_lines) <= 10, f"Work order exceeded 10 lines: {len(wo_lines)}"
         print(f"[DRY-RUN] Relay work order preview ({len(wo_lines)} lines):\n  " + "\n  ".join(wo_lines))
@@ -1698,7 +1793,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n=== [AUTO-EXP] Round {r}/{args.max_rounds} ({_now_str()}) ===")
             ensure_auto_exp_branch(require_clean=True)
             if list_live_agent_pids():
-                ensure_no_live_agents(timeout_sec=15.0, include_ui=True)
+                ensure_no_live_agents(timeout_sec=15.0, include_ui=False)
             pre_untracked = _untracked_snapshot()
 
             _set_phase("OFFLINE_BASELINE")
@@ -1769,9 +1864,11 @@ def main(argv: list[str] | None = None) -> int:
             codex_budget_ok = args.max_codex_calls == 0 or codex_calls_used < args.max_codex_calls
 
             if args.mode == "relay":
+                _set_phase("RELAY_ORDER")
                 work_order = draft_relay_work_order(clis, r, baseline, bottleneck, diagnostics, failure_reasons)
                 print(f"[RELAY] Work order:\n{work_order}")
                 if codex_ready and codex_budget_ok:
+                    _set_phase("CODEX_EDITING")
                     codex_calls_used += 1
                     agent_label = f"relay-codex#{codex_calls_used}"
                     ok_call, call_msg = invoke_codex(clis["codex"], work_order, r)
@@ -1781,18 +1878,21 @@ def main(argv: list[str] | None = None) -> int:
                             f"[RELAY] Codex rate-limited! Cooling down {args.codex_cooldown_min:.0f}m "
                             "and seamlessly handing off to Antigravity..."
                         )
+                        _set_phase("EDITING")
                         prompt = build_primary_prompt(r, baseline, bottleneck, diagnostics, live_report) + "\n\nWork order:\n" + work_order
                         ok_call, p_label, call_msg = invoke_primary(clis, prompt, r, REPORTS_DIR / f"round_{r}_prompt.txt")
                         agent_label = f"relay-fallback-{p_label}"
                 else:
                     rem = max(0, int(codex_cooldown_until - time.monotonic()))
                     print(f"[RELAY] Codex cooling down ({rem}s remaining) or unavailable -> using Antigravity directly.")
+                    _set_phase("EDITING")
                     prompt = build_primary_prompt(r, baseline, bottleneck, diagnostics, live_report) + "\n\nWork order:\n" + work_order
                     ok_call, p_label, call_msg = invoke_primary(clis, prompt, r, REPORTS_DIR / f"round_{r}_prompt.txt")
                     agent_label = f"relay-{p_label}"
             else:
                 use_codex = consecutive_failures >= 2 and codex_ready and codex_budget_ok
                 if use_codex:
+                    _set_phase("CODEX_EDITING")
                     codex_calls_used += 1
                     agent_label = f"codex#{codex_calls_used}"
                     prompt = build_codex_prompt(r, baseline, bottleneck, failure_reasons, live_report)
@@ -1800,6 +1900,7 @@ def main(argv: list[str] | None = None) -> int:
                     if not ok_call and is_codex_rate_limited(call_msg):
                         codex_cooldown_until = time.monotonic() + args.codex_cooldown_min * 60.0
                 else:
+                    _set_phase("EDITING")
                     prompt = build_primary_prompt(r, baseline, bottleneck, diagnostics, live_report)
                     ok_call, agent_label, call_msg = invoke_primary(clis, prompt, r, REPORTS_DIR / f"round_{r}_prompt.txt")
 
@@ -1838,12 +1939,12 @@ def main(argv: list[str] | None = None) -> int:
                         out_path=REPORTS_DIR / f"round_{r}_candidate_fast.json",
                         fast=True,
                     )
-                    free_ok = cand["tracks"]["free_mode"]["avg_rank"] <= baseline["tracks"]["free_mode"]["avg_rank"]
-                    score_ok = cand["summary"]["composite_score"] > baseline["summary"]["composite_score"]
-                    fast_accepted = bool(cand["passed"]) and free_ok and (True if args.live_ranked else score_ok)
+                    fast_accepted, free_ok, score_ok, track_kind = evaluate_acceptance(
+                        baseline, cand, changed, live_ranked=args.live_ranked
+                    )
 
                     if fast_accepted:
-                        print("[AUTO-EXP] --fast passed & improved! Running FULL unittest commit gate...")
+                        print(f"[AUTO-EXP] --fast passed ({track_kind})! Running FULL unittest commit gate...")
                         _set_phase("OFFLINE_FULL_VERIFY")
                         cand_full = run_eval_gate(
                             games=args.games,
@@ -1852,11 +1953,10 @@ def main(argv: list[str] | None = None) -> int:
                             out_path=REPORTS_DIR / f"round_{r}_candidate_full.json",
                             fast=False,
                         )
-                        full_free_ok = cand_full["tracks"]["free_mode"]["avg_rank"] <= baseline["tracks"]["free_mode"]["avg_rank"]
-                        full_score_ok = cand_full["summary"]["composite_score"] > baseline["summary"]["composite_score"]
-                        accepted = bool(cand_full["passed"]) and full_free_ok and (True if args.live_ranked else full_score_ok)
+                        accepted, free_ok, score_ok, track_kind = evaluate_acceptance(
+                            baseline, cand_full, changed, live_ranked=args.live_ranked
+                        )
                         cand = cand_full
-                        free_ok, score_ok = full_free_ok, full_score_ok
 
                     if accepted:
                         prepend_handoff(r, agent_label, bottleneck, baseline, cand, live_report)
@@ -1903,9 +2003,10 @@ def main(argv: list[str] | None = None) -> int:
                                 f"free_mode rank regressed ({baseline['tracks']['free_mode']['avg_rank']} -> "
                                 f"{cand['tracks']['free_mode']['avg_rank']})"
                             )
-                        if not args.live_ranked and not score_ok:
+                        if not score_ok:
+                            op = ">" if is_brain_or_strategy_edit(changed) else ">="
                             reasons.append(
-                                f"composite_score did not improve ({baseline['summary']['composite_score']} -> "
+                                f"composite_score failed {op} threshold ({baseline['summary']['composite_score']} -> "
                                 f"{cand['summary']['composite_score']})"
                             )
                         reason = "; ".join(reasons)
