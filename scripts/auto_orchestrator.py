@@ -1342,7 +1342,13 @@ def evaluate_acceptance(
     return accepted, free_ok, score_ok, track_kind
 
 
-def _invoke_agentapi(agentapi_path: str, prompt: str, round_idx: int, timeout_sec: int = 600) -> tuple[bool, str]:
+def _invoke_agentapi(
+    agentapi_path: str,
+    prompt: str,
+    round_idx: int,
+    timeout_sec: int = 600,
+    expected_file: Path | None = None,
+) -> tuple[bool, str]:
     proc = subprocess.run(
         [agentapi_path, "new-conversation", "--model=flash", f"--title=auto-exp-r{round_idx}", prompt],
         cwd=str(REPO_ROOT),
@@ -1359,7 +1365,13 @@ def _invoke_agentapi(agentapi_path: str, prompt: str, round_idx: int, timeout_se
         return False, f"agentapi did not return conversationId: {proc.stdout[:240]}"
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        time.sleep(5)
+        time.sleep(3)
+        if expected_file is not None and expected_file.is_file():
+            try:
+                if expected_file.read_text(encoding="utf-8", errors="ignore").strip():
+                    return True, f"agentapi conversation {conv_id} wrote {expected_file.name}"
+            except OSError:
+                pass
         meta = subprocess.run(
             [agentapi_path, "get-conversation-metadata", conv_id],
             cwd=str(REPO_ROOT),
@@ -1377,7 +1389,15 @@ def _invoke_agentapi(agentapi_path: str, prompt: str, round_idx: int, timeout_se
     return False, f"agentapi conversation {conv_id} timed out after {timeout_sec}s"
 
 
-def invoke_primary(clis: dict[str, Any], prompt: str, round_idx: int, prompt_file: Path) -> tuple[bool, str, str]:
+def invoke_primary(
+    clis: dict[str, Any],
+    prompt: str,
+    round_idx: int,
+    prompt_file: Path,
+    *,
+    timeout_sec: int = 600,
+    expected_file: Path | None = None,
+) -> tuple[bool, str, str]:
     if list_live_agent_pids():
         raise RuntimeError("Mutual-exclusion violation: cannot invoke code-editing agent while live ranked agent is running!")
     kind = clis.get("primary_kind")
@@ -1385,21 +1405,21 @@ def invoke_primary(clis: dict[str, Any], prompt: str, round_idx: int, prompt_fil
     prompt_file.parent.mkdir(parents=True, exist_ok=True)
     prompt_file.write_text(prompt, encoding="utf-8")
     if kind == "agy" and path:
-        proc = subprocess.run([path, "--print", prompt], cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+        proc = subprocess.run([path, "--print", prompt], cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec)
         return proc.returncode == 0, "agy", (proc.stdout or proc.stderr).strip()[:300]
     if kind == "gemini" and path:
-        proc = subprocess.run([path, "-p", prompt], cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+        proc = subprocess.run([path, "-p", prompt], cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec)
         return proc.returncode == 0, "gemini", (proc.stdout or proc.stderr).strip()[:300]
     if kind == "agentapi" and path:
-        ok, msg = _invoke_agentapi(path, prompt, round_idx)
+        ok, msg = _invoke_agentapi(path, prompt, round_idx, timeout_sec=timeout_sec, expected_file=expected_file)
         return ok, "agentapi", msg
     if kind == "custom" and path:
         if "{prompt_file}" in path:
             cmd = shlex.split(path.replace("{prompt_file}", str(prompt_file)))
-            proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+            proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec)
         else:
             cmd = shlex.split(path)
-            proc = subprocess.run(cmd, cwd=str(REPO_ROOT), input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+            proc = subprocess.run(cmd, cwd=str(REPO_ROOT), input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec)
         return proc.returncode == 0, "custom", (proc.stdout or proc.stderr).strip()[:300]
     return False, str(kind or "none"), "No usable primary CLI available in this environment."
 
@@ -1467,6 +1487,8 @@ def draft_relay_work_order(
     bottleneck: dict[str, Any],
     diagnostics: dict[str, Any],
     failure_reasons: list[str],
+    *,
+    timeout_sec: int = 180,
 ) -> str:
     order_file = REPORTS_DIR / f"round_{round_idx}_order.txt"
     order_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1474,7 +1496,7 @@ def draft_relay_work_order(
         order_file.unlink(missing_ok=True)
     prompt = build_relay_order_prompt(round_idx, baseline, bottleneck, diagnostics, order_file, failure_reasons)
     prompt_file = REPORTS_DIR / f"round_{round_idx}_order_prompt.txt"
-    ok, label, msg = invoke_primary(clis, prompt, round_idx, prompt_file)
+    ok, label, msg = invoke_primary(clis, prompt, round_idx, prompt_file, timeout_sec=timeout_sec, expected_file=order_file)
     print(f"[RELAY] Work-order step ({label}) ok={ok}: {msg[:160]}")
     if order_file.is_file():
         lines = [ln.strip() for ln in order_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()][:10]
