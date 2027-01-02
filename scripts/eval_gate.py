@@ -116,10 +116,72 @@ def _resolve_device(requested: str) -> str:
     return requested
 
 
-def run_unit_tests(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
-    """Run unittest suite and return structured summary."""
+def select_fast_test_modules(repo_root: Path = REPO_ROOT, base_ref: str = "HEAD") -> list[str]:
+    """Select unit test modules impacted by modified/untracked `.py` files, else core smoke set."""
+    changed_py: set[str] = set()
+    for git_args in (
+        ["diff", "--name-only", base_ref],
+        ["ls-files", "--others", "--exclude-standard"],
+    ):
+        proc = subprocess.run(
+            ["git", *git_args],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0:
+            for ln in proc.stdout.splitlines():
+                rel = ln.strip()
+                if rel.endswith(".py"):
+                    changed_py.add(Path(rel).name)
+
+    selected: set[str] = set()
+    all_tests = sorted(repo_root.glob("test_*.py"))
+    for fname in changed_py:
+        stem = Path(fname).stem
+        if stem.startswith("test_") and (repo_root / fname).is_file():
+            selected.add(stem)
+            continue
+        for tf in all_tests:
+            if stem in tf.stem:
+                selected.add(tf.stem)
+                continue
+            try:
+                if stem in tf.read_text(encoding="utf-8", errors="ignore"):
+                    selected.add(tf.stem)
+            except OSError:
+                pass
+
+    if not selected:
+        smoke = (
+            "test_five_routes",
+            "test_tft_ppo",
+            "test_offline_action_flow",
+            "test_live_blackbox",
+            "test_auto_orchestrator_dual_track",
+        )
+        selected = {m for m in smoke if (repo_root / f"{m}.py").is_file()}
+    return sorted(selected)
+
+
+def run_unit_tests(
+    repo_root: Path = REPO_ROOT,
+    *,
+    fast: bool = False,
+    base_ref: str = "HEAD",
+) -> dict[str, Any]:
+    """Run unittest suite (full discovery or fast targeted subset) and return structured summary."""
     start = time.monotonic()
-    cmd = [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
+    selected_modules: list[str] = []
+    if fast:
+        selected_modules = select_fast_test_modules(repo_root, base_ref)
+        cmd = [sys.executable, "-m", "unittest", *selected_modules] if selected_modules else [
+            sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"
+        ]
+    else:
+        cmd = [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
     proc = subprocess.run(
         cmd,
         cwd=str(repo_root),
@@ -134,6 +196,8 @@ def run_unit_tests(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     tests_run = int(matches[-1]) if matches else 0
     lines = [ln for ln in combined.splitlines() if ln.strip()]
     return {
+        "mode": "fast" if fast else "full",
+        "selected_modules": selected_modules if fast else [],
         "passed": proc.returncode == 0,
         "returncode": proc.returncode,
         "tests_run": tests_run,
@@ -584,6 +648,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scale", type=float, default=1.18, help="Opponent scale (default: 1.18)")
     parser.add_argument("--device", default="auto", help="Device: auto, cuda, or cpu (default: auto)")
     parser.add_argument("--base-ref", default="HEAD", help="Git ref for anti-cheat diff (default: HEAD)")
+    parser.add_argument("--fast", action="store_true", help="Run only unit tests related to changed files (+ smoke fallback)")
     parser.add_argument("--skip-tests", action="store_true", help="Skip unittest suite (debugging only)")
     parser.add_argument("--output", type=Path, default=None, help="Optional path to write JSON report")
     args = parser.parse_args(argv)
@@ -599,9 +664,9 @@ def main(argv: list[str] | None = None) -> int:
 
     anti_cheat = run_anti_cheat(REPO_ROOT, args.base_ref)
     if args.skip_tests:
-        tests = {"passed": True, "returncode": 0, "tests_run": 0, "elapsed_sec": 0.0, "skipped": True, "tail": []}
+        tests = {"mode": "skip", "selected_modules": [], "passed": True, "returncode": 0, "tests_run": 0, "elapsed_sec": 0.0, "skipped": True, "tail": []}
     else:
-        tests = run_unit_tests(REPO_ROOT)
+        tests = run_unit_tests(REPO_ROOT, fast=args.fast, base_ref=args.base_ref)
 
     sim = run_dual_track_sim(
         REPO_ROOT,

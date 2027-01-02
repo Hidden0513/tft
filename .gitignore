@@ -9,6 +9,7 @@ __pycache__/
 # 實戰日誌、巡檢暫存與歷次本機備份
 *.log
 reports/
+debug_snapshots/
 backup_before_*/
 *.backup.npz
 fly_population_choko/
