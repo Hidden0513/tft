@@ -1,3 +1,7 @@
+### [2027-01-02 11:30:32 UTC+8] auto-exp Round 2 — 連續 2 輪未過關（進度同步）
+- 目前基準：free 2.00 | gold 0.021 | idle 0.009 | inv 0.132 | score 8.2072
+- 失敗原因：composite_score did not improve (8.2072 -> 8.2072) | composite_score did not improve (8.2072 -> 8.2072)
+
 # TFT 自動化視覺與果蠅代理 — 專案交接文件 (HANDOFF)
 
 ## 2026-12-31（UTC+8）｜24576 單場積分、配裝與選秀
