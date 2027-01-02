@@ -1,3 +1,7 @@
+### [2027-01-02 11:37:24 UTC+8] auto-exp Round 6 — 連續 6 輪未過關（進度同步）
+- 目前基準：free 2.00 | gold 0.021 | idle 0.009 | inv 0.132 | score 8.2072
+- 失敗原因：composite_score did not improve (8.2072 -> 8.2072) | composite_score did not improve (8.2072 -> 8.2072)
+
 ### [2027-01-02 11:33:45 UTC+8] auto-exp Round 4 — 連續 4 輪未過關（進度同步）
 - 目前基準：free 2.00 | gold 0.021 | idle 0.009 | inv 0.132 | score 8.2072
 - 失敗原因：composite_score did not improve (8.2072 -> 8.2072) | composite_score did not improve (8.2072 -> 8.2072)
