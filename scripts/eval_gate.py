@@ -177,11 +177,16 @@ def run_unit_tests(
     selected_modules: list[str] = []
     if fast:
         selected_modules = select_fast_test_modules(repo_root, base_ref)
-        cmd = [sys.executable, "-m", "unittest", *selected_modules] if selected_modules else [
-            sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"
-        ]
+        if selected_modules:
+            ut_argv = ["unittest", *selected_modules]
+        else:
+            ut_argv = ["unittest", "discover", "-s", ".", "-p", "test_*.py"]
     else:
-        cmd = [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
+        ut_argv = ["unittest", "discover", "-s", ".", "-p", "test_*.py"]
+    # Import tft_runtime first so embedded .cuda/.onnx_gpu/.deps (e.g. cv2, torch) are mounted
+    # even when running a small subset of test modules in --fast mode.
+    bootstrap = f"import tft_runtime, unittest; unittest.main(module=None, argv={ut_argv!r})"
+    cmd = [sys.executable, "-c", bootstrap]
     proc = subprocess.run(
         cmd,
         cwd=str(repo_root),
