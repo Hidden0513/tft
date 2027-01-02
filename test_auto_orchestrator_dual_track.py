@@ -164,21 +164,22 @@ class TestAutoOrchestratorDualTrack(unittest.TestCase):
                     with urlopen(r, timeout=5) as resp:
                         return json.loads(resp.read().decode("utf-8"))
 
-                st0 = req("/api/full_auto")
-                self.assertFalse(st0["running"])
-                self.assertEqual(st0["stage_label"], "待命")
-
-                dummy = DummyProc()
-                with mock.patch.object(ui.subprocess, "Popen", return_value=dummy), \
+                with mock.patch.object(server.full_auto, "_external_orchestrator_pids", return_value=[]), \
                      mock.patch.object(server.full_auto, "_stop_live_agents", return_value=None):
-                    st1 = req("/api/full_auto/start", method="POST")
-                    self.assertTrue(st1["running"])
-                    # Manual ranked start must be locked while full-auto is running
-                    rk = req("/api/ranked/start", method="POST")
-                    self.assertEqual(rk["phase"], "error")
-                    self.assertTrue(rk["full_auto_active"])
-                    st2 = req("/api/full_auto/stop", method="POST")
-                    self.assertFalse(st2["running"])
+                    st0 = req("/api/full_auto")
+                    self.assertFalse(st0["running"])
+                    self.assertEqual(st0["stage_label"], "待命")
+
+                    dummy = DummyProc()
+                    with mock.patch.object(ui.subprocess, "Popen", return_value=dummy):
+                        st1 = req("/api/full_auto/start", method="POST")
+                        self.assertTrue(st1["running"])
+                        # Manual ranked start must be locked while full-auto is running
+                        rk = req("/api/ranked/start", method="POST")
+                        self.assertEqual(rk["phase"], "error")
+                        self.assertTrue(rk["full_auto_active"])
+                        st2 = req("/api/full_auto/stop", method="POST")
+                        self.assertFalse(st2["running"])
             finally:
                 server.shutdown()
                 server.server_close()
